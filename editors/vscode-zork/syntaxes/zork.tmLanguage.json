@@ -1,0 +1,67 @@
+{
+  "$schema": "https://raw.githubusercontent.com/martinring/tmlanguage/master/tmlanguage.json",
+  "name": "Zork",
+  "scopeName": "source.zork",
+  "patterns": [
+    { "include": "#comments" },
+    { "include": "#strings" },
+    { "include": "#numbers" },
+    { "include": "#attributes" },
+    { "include": "#keywords" },
+    { "include": "#clauses" },
+    { "include": "#types" },
+    { "include": "#constants" }
+  ],
+  "repository": {
+    "comments": {
+      "patterns": [
+        { "name": "comment.line.number-sign.zork", "match": "#.*$" }
+      ]
+    },
+    "strings": {
+      "patterns": [
+        { "name": "string.quoted.double.zork", "begin": "\"", "end": "\"", "patterns": [{ "name": "constant.character.escape.zork", "match": "\\\\." }] }
+      ]
+    },
+    "numbers": {
+      "patterns": [
+        { "name": "constant.numeric.hex.zork", "match": "\\b0x[0-9a-fA-F_]+\\b" },
+        { "name": "constant.numeric.zork", "match": "\\b[0-9][0-9_]*(\\.[0-9_]+)?\\b" }
+      ]
+    },
+    "attributes": {
+      "patterns": [
+        { "name": "meta.attribute.zork", "match": "@[a-zA-Z_][a-zA-Z0-9_]*" }
+      ]
+    },
+    "keywords": {
+      "patterns": [
+        {
+          "name": "keyword.control.zork",
+          "match": "\\b(contract|version|upgradeable|import|interface|implements|const|role|struct|enum|entity|resource|seed|event|error|invariant|init|action|view|helper|let|mut|if|else|match|for|in|return|fail|transfer|mint|burn|create|destroy|from|to|call|and|or|not|old)\\b"
+        }
+      ]
+    },
+    "clauses": {
+      "patterns": [
+        {
+          "name": "keyword.other.clause.zork",
+          "match": "\\b(by|anyone|caller|owner|automated|every|when|requires|ensures|does|emits)\\b"
+        }
+      ]
+    },
+    "types": {
+      "patterns": [
+        {
+          "name": "support.type.zork",
+          "match": "\\b(Bool|Address|String|Bytes|Hash|Timestamp|Bps|Duration|Amount|Option|Result|List|Array|Map|u8|u16|u32|u64|u128|u256|i8|i16|i32|i64|i128|i256)\\b"
+        }
+      ]
+    },
+    "constants": {
+      "patterns": [
+        { "name": "constant.language.zork", "match": "\\b(true|false|some|none|ok|err)\\b" }
+      ]
+    }
+  }
+}

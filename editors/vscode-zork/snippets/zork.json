@@ -1,0 +1,67 @@
+{
+  "Zork Contract": {
+    "prefix": "contract",
+    "body": [
+      "contract ${1:MyContract}",
+      "  version 2",
+      "",
+      "  entity ${2:Config}",
+      "    admin: Address",
+      "    paused: Bool = false",
+      "",
+      "  init(config: mut ${2:Config}, admin: Address)",
+      "    does",
+      "      config.admin = admin",
+      "      config.paused = false",
+      "",
+      "  action pause(config: mut ${2:Config})",
+      "    by config.admin",
+      "    requires not config.paused",
+      "    does",
+      "      config.paused = true"
+    ],
+    "description": "Scaffold a flat Zork smart contract with init and auth-guarded action"
+  },
+  "Zork Action": {
+    "prefix": "action",
+    "body": [
+      "action ${1:name}(${2:state: mut State})",
+      "  by ${3:caller}",
+      "  requires ${4:true}",
+      "  does",
+      "    ${0:return}"
+    ],
+    "description": "State-changing Zork action with mandatory by clause"
+  },
+  "Zork Automated Action": {
+    "prefix": "automated",
+    "body": [
+      "action ${1:run}(${2:sub: mut Subscription})",
+      "  by anyone",
+      "  automated every ${3:sub.interval} when ${4:sub.active}",
+      "  requires ${4:sub.active}",
+      "  does",
+      "    ${0:return}"
+    ],
+    "description": "Keeper-triggered automated action (Chainlink checkUpkeep/performUpkeep + Solana Clock)"
+  },
+  "Zork Init": {
+    "prefix": "init",
+    "body": [
+      "init(${1:config: mut Config, admin: Address})",
+      "  requires ${2:true}",
+      "  does",
+      "    ${0:config.admin = admin}"
+    ],
+    "description": "Deploy-time constructor initialization"
+  },
+  "Zork Resource": {
+    "prefix": "resource",
+    "body": [
+      "resource ${1:TokenBalance}",
+      "  owner: Address",
+      "  amount: Amount<u128, decimals: ${2:6}>"
+    ],
+    "description": "Linear Move-style resource (cannot be copied, dropped, or double-spent)"
+  }
+}

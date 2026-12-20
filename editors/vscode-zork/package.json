@@ -1,0 +1,35 @@
+{
+  "name": "vscode-zork",
+  "displayName": "Zork Smart Contract Language",
+  "description": "Syntax highlighting, snippets, and real-time E0001-E0209 safety diagnostics for Zork (.zork) smart contracts.",
+  "version": "0.2.0",
+  "publisher": "dhotnetworks",
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": ["Programming Languages"],
+  "icon": "icon.png",
+  "contributes": {
+    "languages": [
+      {
+        "id": "zork",
+        "aliases": ["Zork", "zork"],
+        "extensions": [".zork"],
+        "configuration": "./language-configuration.json"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "zork",
+        "scopeName": "source.zork",
+        "path": "./syntaxes/zork.tmLanguage.json"
+      }
+    ],
+    "snippets": [
+      {
+        "language": "zork",
+        "path": "./snippets/zork.json"
+      }
+    ]
+  }
+}

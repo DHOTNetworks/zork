@@ -10,6 +10,7 @@
 *.so
 *.abi.json
 *.idl.json
+*.vsix
 
 # OS / Editor
 .DS_Store

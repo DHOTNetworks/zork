@@ -9,6 +9,7 @@ members = [
     "crates/zork-backend-evm",
     "crates/zork-backend-solana",
     "crates/zork-fmt",
+    "crates/zork-lsp",
     "crates/zorkc",
 ]
 

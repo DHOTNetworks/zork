@@ -46,6 +46,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "zork-lsp"
+version = "0.1.0"
+dependencies = [
+ "zork-checker",
+ "zork-diagnostics",
+ "zork-syntax",
+]
+
+[[package]]
 name = "zork-syntax"
 version = "0.1.0"
 dependencies = [
