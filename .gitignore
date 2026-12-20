@@ -1,0 +1,19 @@
+# Rust build artifacts
+/target/
+
+# Compiler outputs
+/out/
+*.bin
+*.yul
+*.ll
+*.o
+*.so
+*.abi.json
+*.idl.json
+
+# OS / Editor
+.DS_Store
+.vscode/
+.idea/
+*.swp
+*.swo

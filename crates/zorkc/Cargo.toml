@@ -1,0 +1,19 @@
+[package]
+name = "zorkc"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "zorkc"
+path = "src/main.rs"
+
+[dependencies]
+zork-diagnostics.workspace = true
+zork-syntax.workspace = true
+zork-ir.workspace = true
+zork-checker.workspace = true
+zork-verify.workspace = true
+zork-backend-evm.workspace = true
+zork-backend-solana.workspace = true
+zork-fmt.workspace = true

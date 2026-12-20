@@ -1,0 +1,9 @@
+[package]
+name = "zork-backend-solana"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+zork-diagnostics.workspace = true
+zork-ir.workspace = true

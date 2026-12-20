@@ -1,0 +1,108 @@
+import std::token
+import std::access
+import std::dao
+import std::autopay
+
+contract ProductionDao
+  version 1
+  upgradeable by governance
+
+  role Member = config.member_registry
+  role Guardian = config.guardian
+  role Timelock = config.timelock
+  role Governance = config.governance
+
+  resource TokenBalance
+    owner: Address
+    amount: Amount<u128, decimals: 6>
+
+  entity Config
+    member_registry: Address
+    guardian: Address
+    timelock: Address
+    governance: Address
+    quorum: u128
+    timelock_delay: u64 = 172800
+    paused: Bool = false
+
+  entity Proposal
+    id: u64
+    proposer: Address
+    amount: Amount<u128, decimals: 6>
+    votes_for: u128 = 0
+    eta: u64 = 0
+    executed: Bool = false
+
+  entity Payroll
+    recipient: Address
+    amount: Amount<u128, decimals: 6>
+    interval: u64 = 2592000
+    last_paid: u64 = 0
+    active: Bool = true
+
+  event Paused(by: Address)
+  event Unpaused(by: Address)
+  event ProposalCreated(id: u64, proposer: Address, amount: Amount<u128, decimals: 6>)
+  event Voted(id: u64, voter: Address, weight: u128)
+  event ProposalExecuted(id: u64, amount: Amount<u128, decimals: 6>)
+  event PayrollPaid(recipient: Address, amount: Amount<u128, decimals: 6>)
+
+  invariant quorum_non_negative
+    config.quorum >= 0
+
+  invariant payroll_non_negative
+    payroll.amount >= 0
+
+  action pause(config: mut Config)
+    by config.guardian
+    requires not config.paused
+    does
+      config.paused = true
+    emits Paused(caller)
+
+  action unpause(config: mut Config)
+    by config.governance
+    requires config.paused
+    does
+      config.paused = false
+    emits Unpaused(caller)
+
+  action propose(config: Config, proposal: mut Proposal, amount: Amount<u128, decimals: 6>)
+    by caller
+    requires not config.paused
+    requires amount > 0
+    does
+      proposal.proposer = caller
+      proposal.amount = amount
+      proposal.executed = false
+    emits ProposalCreated(proposal.id, caller, amount)
+
+  action vote(config: Config, proposal: mut Proposal, weight: u128)
+    by caller
+    requires not config.paused
+    requires not proposal.executed
+    requires weight > 0
+    does
+      proposal.votes_for = proposal.votes_for + weight
+    emits Voted(proposal.id, caller, weight)
+
+  action execute_proposal(config: Config, proposal: mut Proposal, treasury: mut TokenBalance, dest: mut TokenBalance)
+    by config.governance
+    requires not config.paused
+    requires not proposal.executed
+    requires proposal.votes_for >= config.quorum
+    does
+      proposal.executed = true
+      transfer proposal.amount from treasury to dest
+    emits ProposalExecuted(proposal.id, proposal.amount)
+
+  action run_payroll(config: Config, payroll: mut Payroll, treasury: mut TokenBalance, dest: mut TokenBalance)
+    by anyone
+    automated every payroll.interval when payroll.active
+    requires not config.paused
+    requires payroll.active
+    requires treasury.amount >= payroll.amount
+    does
+      payroll.last_paid = payroll.last_paid + payroll.interval
+      transfer payroll.amount from treasury to dest
+    emits PayrollPaid(payroll.recipient, payroll.amount)

@@ -1,0 +1,37 @@
+contract Vault
+  version 1
+
+  resource TokenBalance
+    owner: Address
+    amount: Amount<u128, decimals: 6>
+
+  entity Pool
+    authority: Address
+    total_deposited: Amount<u128, decimals: 6> = 0
+    paused: Bool = false
+
+  event Deposited(user: Address, amount: Amount<u128, decimals: 6>)
+  event Withdrawn(user: Address, amount: Amount<u128, decimals: 6>)
+
+  invariant pool_solvency
+    pool.total_deposited >= 0
+
+  action deposit(pool: mut Pool, vault: mut TokenBalance, amount: Amount<u128, decimals: 6>)
+    by caller
+    requires not pool.paused
+    requires amount > 0
+    requires vault.owner == caller
+    does
+      pool.total_deposited = pool.total_deposited + amount
+      transfer amount from caller to vault
+    emits Deposited(caller, amount)
+
+  action withdraw(pool: mut Pool, vault: mut TokenBalance, amount: Amount<u128, decimals: 6>)
+    by vault.owner
+    requires not pool.paused
+    requires amount > 0
+    requires vault.amount >= amount
+    does
+      pool.total_deposited = pool.total_deposited - amount
+      transfer amount from vault to caller
+    emits Withdrawn(caller, amount)

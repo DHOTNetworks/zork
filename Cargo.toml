@@ -1,0 +1,28 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/zork-diagnostics",
+    "crates/zork-syntax",
+    "crates/zork-ir",
+    "crates/zork-checker",
+    "crates/zork-verify",
+    "crates/zork-backend-evm",
+    "crates/zork-backend-solana",
+    "crates/zork-fmt",
+    "crates/zorkc",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+zork-diagnostics = { path = "crates/zork-diagnostics" }
+zork-syntax = { path = "crates/zork-syntax" }
+zork-ir = { path = "crates/zork-ir" }
+zork-checker = { path = "crates/zork-checker" }
+zork-verify = { path = "crates/zork-verify" }
+zork-backend-evm = { path = "crates/zork-backend-evm" }
+zork-backend-solana = { path = "crates/zork-backend-solana" }
+zork-fmt = { path = "crates/zork-fmt" }

@@ -1,0 +1,90 @@
+use zork_syntax::parse_source;
+
+#[test]
+fn parses_token_escrow_vault_examples() {
+    let token = include_str!("../../../examples/token.zork");
+    let escrow = include_str!("../../../examples/escrow.zork");
+    let vault = include_str!("../../../examples/vault.zork");
+
+    let p_token = parse_source(token).expect("token.zork should parse");
+    assert_eq!(p_token.contracts.len(), 1);
+    assert_eq!(p_token.contracts[0].name, "Token");
+
+    let p_escrow = parse_source(escrow).expect("escrow.zork should parse");
+    assert_eq!(p_escrow.contracts[0].name, "Escrow");
+
+    let p_vault = parse_source(vault).expect("vault.zork should parse");
+    assert_eq!(p_vault.contracts[0].name, "Vault");
+}
+
+#[test]
+fn rejects_tab_indentation() {
+    let src = "contract Bad\n\tversion 1\n";
+    let err = parse_source(src).unwrap_err();
+    assert_eq!(err.code, "E0001");
+}
+
+#[test]
+fn rejects_bang_operator() {
+    let src = "contract Bad\n  invariant ok\n    !true\n";
+    let err = parse_source(src).unwrap_err();
+    assert_eq!(err.code, "E0003");
+}
+
+#[test]
+fn rejects_unterminated_string() {
+    let src = "contract Bad\n  error Oops(\"oops\n";
+    let err = parse_source(src).unwrap_err();
+    assert_eq!(err.code, "E0004");
+}
+
+#[test]
+fn rejects_inconsistent_indentation() {
+    let src = "contract Bad\n    version 1\n  invariant ok\n    true\n";
+    let err = parse_source(src).unwrap_err();
+    assert_eq!(err.code, "E0002");
+}
+
+#[test]
+fn parses_role_enum_upgradeable_and_for() {
+    let src = r#"
+contract Governance
+  version 2
+  upgradeable by admin
+  role Admin = pool.authority
+  enum Status
+    Open
+    Closed
+  entity Pool
+    authority: Address
+  action sweep(pool: mut Pool, items: List<u128>)
+    by caller
+    does
+      for x in items
+        return
+"#;
+    let prog = parse_source(src).expect("should parse extended syntax");
+    assert_eq!(prog.contracts[0].name, "Governance");
+}
+
+#[test]
+fn parses_import_interface_attr_map_and_list() {
+    let src = r#"
+import std::token
+interface Fungible
+  view total_supply() -> u128
+contract Ledger
+  version 1
+  @evm(slot: 0)
+  entity State
+    balances: Map<Address, u128>
+    holders: List<Address>
+  action noop(s: State)
+    by anyone
+    does
+      return
+"#;
+    let prog = parse_source(src).expect("should parse import/interface/@attr/Map/List");
+    assert_eq!(prog.imports.len(), 1);
+    assert_eq!(prog.contracts[0].name, "Ledger");
+}

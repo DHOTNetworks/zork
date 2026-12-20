@@ -1,0 +1,13 @@
+contract StdMath
+  version 1
+
+  entity MathState
+    result: u128 = 0
+
+  helper apply_bps(amount: u128, bps: u128) -> u128
+    return (amount * bps) / 10000
+
+  action noop(s: MathState)
+    by anyone
+    does
+      return
