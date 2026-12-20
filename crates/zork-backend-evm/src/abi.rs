@@ -55,6 +55,8 @@ pub fn abi_type_name(ty: &MirType) -> String {
         MirType::Address => "address".to_string(),
         MirType::String => "string".to_string(),
         MirType::Bytes => "bytes".to_string(),
+        MirType::List(elem) => format!("{}[]", abi_type_name(elem)),
+        MirType::Array { elem, len } => format!("{}[{len}]", abi_type_name(elem)),
         MirType::Record(_) => "bytes32".to_string(),
         MirType::Unit => "".to_string(),
     }

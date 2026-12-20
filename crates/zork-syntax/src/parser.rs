@@ -750,7 +750,10 @@ impl Parser {
         if matches!(self.peek().kind, TokenKind::Lt) {
             self.bump();
             while !matches!(self.peek().kind, TokenKind::Gt) {
-                if let TokenKind::Ident(k) = self.peek().kind.clone() {
+                if let TokenKind::Int(n) = self.peek().kind.clone() {
+                    self.bump();
+                    args.push(TypeExpr { name: n, args: Vec::new(), decimals: None, span });
+                } else if let TokenKind::Ident(k) = self.peek().kind.clone() {
                     if k == "decimals" {
                         self.bump();
                         self.expect(TokenKind::Colon)?;
@@ -868,6 +871,12 @@ impl Parser {
                 let (field, fspan) = self.expect_ident()?;
                 let span = Span { start: expr.span().start, end: fspan.end };
                 expr = Expr::FieldAccess { base: Box::new(expr), field, span };
+            } else if matches!(self.peek().kind, TokenKind::LBracket) {
+                self.bump();
+                let index = self.parse_expr()?;
+                let rspan = self.expect(TokenKind::RBracket)?.span;
+                let span = Span { start: expr.span().start, end: rspan.end };
+                expr = Expr::Index { base: Box::new(expr), index: Box::new(index), span };
             } else {
                 break;
             }

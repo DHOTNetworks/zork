@@ -4,9 +4,41 @@ use zork_ir::mir::*;
 use zork_syntax::ast::*;
 
 pub fn lower_contract_to_mir(contract: &Contract) -> MirModule {
+    let mut init_fn = None;
     let mut functions = Vec::new();
     for item in &contract.items {
-        if let ContractItem::Action(action) = item {
+        if let ContractItem::Init(init) = item {
+            let params = init
+                .params
+                .iter()
+                .map(|p| (p.name.clone(), lower_type(&p.ty), p.is_mut))
+                .collect();
+            let mut stmts = Vec::new();
+            for req in &init.requires {
+                stmts.push(MirStmt::Require {
+                    cond: lower_value(&req.condition),
+                    reason: None,
+                });
+            }
+            for s in &init.body {
+                if let Some(ms) = lower_stmt(s) {
+                    stmts.push(ms);
+                }
+            }
+            init_fn = Some(MirFunction {
+                name: "init".into(),
+                is_action: false,
+                automated: false,
+                auth_check: None,
+                params,
+                ret_ty: MirType::Unit,
+                blocks: vec![MirBlock {
+                    id: 0,
+                    stmts,
+                    terminator: MirTerminator::Return(None),
+                }],
+            });
+        } else if let ContractItem::Action(action) = item {
             let params = action
                 .params
                 .iter()
@@ -27,8 +59,11 @@ pub fn lower_contract_to_mir(contract: &Contract) -> MirModule {
                     reason: None,
                 });
             }
+            let mut ret_val = None;
             for s in &action.body {
-                if let Some(ms) = lower_stmt(s) {
+                if let Stmt::Return { value: Some(v), .. } = s {
+                    ret_val = Some(lower_value(v));
+                } else if let Some(ms) = lower_stmt(s) {
                     stmts.push(ms);
                 }
             }
@@ -49,7 +84,7 @@ pub fn lower_contract_to_mir(contract: &Contract) -> MirModule {
                 blocks: vec![MirBlock {
                     id: 0,
                     stmts,
-                    terminator: MirTerminator::Return(None),
+                    terminator: MirTerminator::Return(ret_val),
                 }],
             });
         }
@@ -58,6 +93,7 @@ pub fn lower_contract_to_mir(contract: &Contract) -> MirModule {
     MirModule {
         name: contract.name.clone(),
         version: contract.version.unwrap_or(1),
+        init: init_fn,
         functions,
     }
 }
@@ -84,12 +120,37 @@ fn lower_type(ty: &TypeExpr) -> MirType {
             bits: 128,
             decimals: ty.decimals.unwrap_or(0),
         },
+        "List" => {
+            let elem = ty.args.first().map(lower_type).unwrap_or(MirType::Uint(256));
+            MirType::List(Box::new(elem))
+        }
+        "Array" => {
+            let elem = ty.args.first().map(lower_type).unwrap_or(MirType::Uint(256));
+            let len = ty.args.get(1).and_then(|t| t.name.parse::<u64>().ok()).unwrap_or(0);
+            MirType::Array { elem: Box::new(elem), len }
+        }
         other => MirType::Record(other.to_string()),
     }
 }
 
 fn lower_stmt(stmt: &Stmt) -> Option<MirStmt> {
     match stmt {
+        Stmt::Let { name, value, .. } => {
+            if let Expr::Binary { op, left, right, .. } = value {
+                Some(MirStmt::CheckedBinOp {
+                    dst: name.clone(),
+                    op: lower_binop(op),
+                    lhs: lower_value(left),
+                    rhs: lower_value(right),
+                    ty: MirType::Uint(128),
+                })
+            } else {
+                Some(MirStmt::Assign {
+                    target: MirValue::Local(name.clone()),
+                    value: lower_value(value),
+                })
+            }
+        }
         Stmt::Assign { target, value, .. } => Some(MirStmt::Assign {
             target: lower_value(target),
             value: lower_value(value),
@@ -121,6 +182,24 @@ fn lower_stmt(stmt: &Stmt) -> Option<MirStmt> {
     }
 }
 
+fn lower_binop(op: &BinOp) -> MirBinOp {
+    match op {
+        BinOp::Add => MirBinOp::Add,
+        BinOp::Sub => MirBinOp::Sub,
+        BinOp::Mul => MirBinOp::Mul,
+        BinOp::Div => MirBinOp::Div,
+        BinOp::Rem => MirBinOp::Rem,
+        BinOp::Eq => MirBinOp::Eq,
+        BinOp::NotEq => MirBinOp::NotEq,
+        BinOp::Lt => MirBinOp::Lt,
+        BinOp::LtEq => MirBinOp::LtEq,
+        BinOp::Gt => MirBinOp::Gt,
+        BinOp::GtEq => MirBinOp::GtEq,
+        BinOp::And => MirBinOp::And,
+        BinOp::Or => MirBinOp::Or,
+    }
+}
+
 fn lower_value(expr: &Expr) -> MirValue {
     match expr {
         Expr::Ident(n, _) => MirValue::Local(n.clone()),
@@ -139,6 +218,10 @@ fn lower_value(expr: &Expr) -> MirValue {
                 field: field.clone(),
             }
         }
+        Expr::Index { base, index, .. } => MirValue::Index {
+            base: Box::new(lower_value(base)),
+            index: Box::new(lower_value(index)),
+        },
         _ => MirValue::Local("expr".to_string()),
     }
 }

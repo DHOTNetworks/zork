@@ -1,0 +1,35 @@
+contract Voting
+  version 2
+
+  entity Election
+    admin: Address
+    title: String
+    total_votes: u128 = 0
+    closed: Bool = false
+
+  entity Candidate
+    id: u64
+    name: String
+    votes: u128 = 0
+
+  event VoteCast(election_title: String, candidate_id: u64, voter: Address, weight: u128)
+  event ElectionClosed(by: Address, total_votes: u128)
+
+  invariant votes_non_negative
+    election.total_votes >= 0
+
+  action cast_vote(election: mut Election, candidate: mut Candidate, weight: u128)
+    by caller
+    requires not election.closed
+    requires weight > 0
+    does
+      candidate.votes = candidate.votes + weight
+      election.total_votes = election.total_votes + weight
+    emits VoteCast(election.title, candidate.id, caller, weight)
+
+  action close_election(election: mut Election)
+    by election.admin
+    requires not election.closed
+    does
+      election.closed = true
+    emits ElectionClosed(caller, election.total_votes)

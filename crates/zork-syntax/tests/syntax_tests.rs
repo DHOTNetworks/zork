@@ -88,3 +88,10 @@ contract Ledger
     assert_eq!(prog.imports.len(), 1);
     assert_eq!(prog.contracts[0].name, "Ledger");
 }
+
+#[test]
+fn parses_arrays_and_indexing() {
+    let src = include_str!("../../../examples/registry.zork");
+    let prog = parse_source(src).expect("registry.zork with Array<u128, 4> and indexing should parse");
+    assert_eq!(prog.contracts[0].name, "Registry");
+}

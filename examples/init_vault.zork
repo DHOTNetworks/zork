@@ -1,0 +1,23 @@
+contract InitVault
+  version 2
+
+  entity Config
+    admin: Address
+    quorum: u128
+    paused: Bool = false
+
+  event Paused(by: Address)
+
+  init(config: mut Config, admin: Address, quorum: u128)
+    requires quorum > 0
+    does
+      config.admin = admin
+      config.quorum = quorum
+      config.paused = false
+
+  action pause(config: mut Config)
+    by config.admin
+    requires not config.paused
+    does
+      config.paused = true
+    emits Paused(caller)

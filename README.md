@@ -1,8 +1,17 @@
-# Zork
+<p align="center">
+  <img src="assets/zork-logo.svg" alt="Zork Logo" width="120" height="120" />
+</p>
 
-**A flat, declarative, safety-first smart contract language that compiles directly to both EVM (Yul / bytecode) and Solana (SBF / LLVM IR).**
+<h1 align="center">Zork</h1>
+
+<p align="center">
+  <strong>A flat, declarative, safety-first smart contract language that compiles directly to both EVM (Yul / bytecode) and Solana (SBF / LLVM IR).</strong>
+</p>
 
 Zork reads like a real contract — no inheritance mazes, no `#[derive(Accounts)]` boilerplate, and no silent missing auth checks — while enforcing Move-like resource safety, compile-time Checks-Effects-Interactions (CEI), checked arithmetic with decimal units, mandatory authorization, and Z3 SMT invariant proofs.
+
+- Full specification & EBNF grammar: [SYNTAX.md](SYNTAX.md)
+- AI agent skill for writing `.zork` contracts: [skills/zork-contracts/SKILL.md](skills/zork-contracts/SKILL.md)
 
 ---
 
@@ -92,8 +101,10 @@ contract Vault
 - `std/access.zork` — two-step ownership (`propose_owner` / `accept_owner`), `Guardian` `pause`
 - `std/dao.zork` — `Config`, `Proposal`, `vote`, CEI-safe `execute_proposal`
 - `std/autopay.zork` — `Subscription` with `automated every ... when ...`
-- `std/math.zork` — basis-points and fixed-point helpers
+- `std/math.zork` — checked arithmetic (`checked_add`, `checked_sub`, `checked_mul`, `checked_div`) and basis-point helpers
 - `std/escrow.zork` — two-party atomic escrow
+- `std/vesting.zork` — cliff + `automated` periodic release
+- `std/multisig.zork` — M-of-N `approve` and CEI-safe `execute`
 
 ---
 
@@ -107,7 +118,7 @@ contract Vault
 
 ### Commands
 ```bash
-# Run the workspace test suite (21 tests)
+# Run the workspace test suite (23 tests)
 cargo test --workspace
 
 # Type & Web3 safety check

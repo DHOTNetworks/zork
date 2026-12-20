@@ -37,6 +37,28 @@ fn main() {
         }
     };
 
+    // Resolve and check all imported modules (e.g. `import std::token` -> `std/token.zork`)
+    for imp in &program.imports {
+        let rel = imp.replace("::", "/") + ".zork";
+        let imp_path = Path::new(&rel);
+        let candidate = if imp_path.exists() {
+            imp_path.to_path_buf()
+        } else {
+            Path::new(file).parent().unwrap_or(Path::new(".")).join(&rel)
+        };
+        if candidate.exists() {
+            let imp_src = fs::read_to_string(&candidate).unwrap_or_default();
+            if let Ok(imp_prog) = zork_syntax::parse_source(&imp_src) {
+                if let Err(diags) = zork_checker::check_program(&imp_prog) {
+                    for d in diags {
+                        eprintln!("error in import '{}' [{}]: {}", imp, d.code, d.message);
+                    }
+                    process::exit(1);
+                }
+            }
+        }
+    }
+
     let modules = match zork_checker::check_program(&program) {
         Ok(m) => m,
         Err(diags) => {
@@ -99,7 +121,7 @@ fn main() {
                 if target == "evm" || target == "all" {
                     let mir = zork_checker::lower_mir::lower_contract_to_mir(&program.contracts[idx]);
                     let yul = zork_backend_evm::emit_yul_from_mir(&mir);
-                    let abi = zork_backend_evm::emit_abi_json(m);
+                    let abi = zork_backend_evm::emit_abi_json_from_mir(&mir);
                     let yul_path = Path::new(out_dir).join(format!("{stem}.yul"));
                     let abi_path = Path::new(out_dir).join(format!("{stem}.abi.json"));
                     fs::write(&yul_path, yul).unwrap();

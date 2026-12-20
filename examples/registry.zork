@@ -1,0 +1,23 @@
+contract Registry
+  version 2
+
+  entity Board
+    admin: Address
+    scores: Array<u128, 4>
+    members: List<Address>
+
+  init(board: mut Board, admin: Address)
+    does
+      board.admin = admin
+
+  action set_score(board: mut Board, idx: u64, value: u128)
+    by board.admin
+    requires idx < 4
+    does
+      board.scores[idx] = value
+
+  action get_score(board: Board, idx: u64) -> u128
+    by anyone
+    requires idx < 4
+    does
+      return board.scores[idx]

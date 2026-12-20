@@ -6,6 +6,7 @@ fn emits_solana_sbf_llvm_ir_and_idl_from_mir() {
     let mir = MirModule {
         name: "ProductionDao".into(),
         version: 1,
+        init: None,
         functions: vec![MirFunction {
             name: "execute_proposal".into(),
             is_action: true,

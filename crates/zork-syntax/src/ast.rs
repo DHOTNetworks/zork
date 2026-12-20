@@ -292,6 +292,11 @@ pub enum Expr {
         field: String,
         span: Span,
     },
+    Index {
+        base: Box<Expr>,
+        index: Box<Expr>,
+        span: Span,
+    },
     Binary {
         op: BinOp,
         left: Box<Expr>,
@@ -319,6 +324,7 @@ impl Expr {
             | Expr::Bool(_, s)
             | Expr::Hex(_, s)
             | Expr::FieldAccess { span: s, .. }
+            | Expr::Index { span: s, .. }
             | Expr::Binary { span: s, .. }
             | Expr::Not(_, s)
             | Expr::Old(_, s)

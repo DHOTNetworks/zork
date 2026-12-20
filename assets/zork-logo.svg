@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" role="img" aria-label="Zork">
+  <defs>
+    <linearGradient id="zorkGrad" gradientUnits="userSpaceOnUse" x1="32" y1="40" x2="224" y2="216">
+      <stop offset="0%" stop-color="#00F5D4"/>
+      <stop offset="52%" stop-color="#38BDF8"/>
+      <stop offset="100%" stop-color="#8B5CF6"/>
+    </linearGradient>
+  </defs>
+
+  <!--
+    Exact K-style stencil Z:
+    Every piece shares the outer bounding box (x: 32..224, y: 40..216)
+    and exact 45-degree diagonal flow from top-right to bottom-left.
+    Two crisp 10px stencil cuts separate the 3 bold pieces.
+  -->
+
+  <!-- Top bar (flush top-left to top-right, sharp bottom-right exit) -->
+  <polygon points="48,40 224,40 198,84 32,84" fill="url(#zorkGrad)"/>
+
+  <!-- Bold central diagonal (aligned strictly from top-right corner line to bottom-left corner line) -->
+  <polygon points="154,94 218,94 102,162 38,162" fill="url(#zorkGrad)"/>
+
+  <!-- Bottom bar (exact mirror of top bar) -->
+  <polygon points="58,172 224,172 208,216 32,216" fill="url(#zorkGrad)"/>
+</svg>

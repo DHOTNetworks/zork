@@ -6,6 +6,7 @@ fn emits_strict_yul_from_mir() {
     let mir = MirModule {
         name: "Vault".into(),
         version: 1,
+        init: None,
         functions: vec![MirFunction {
             name: "withdraw".into(),
             is_action: true,
@@ -57,4 +58,14 @@ fn keccak256_matches_ethereum_mainnet_selectors() {
     assert_eq!(function_selector("transfer(address,uint256)"), 0xa9059cbb);
     assert_eq!(function_selector("balanceOf(address)"), 0x70a08231);
     assert_eq!(function_selector("approve(address,uint256)"), 0x095ea7b3);
+}
+
+#[test]
+fn abi_maps_list_and_fixed_array() {
+    use zork_backend_evm::abi::abi_type_name;
+    assert_eq!(abi_type_name(&MirType::List(Box::new(MirType::Address))), "address[]");
+    assert_eq!(
+        abi_type_name(&MirType::Array { elem: Box::new(MirType::Uint(128)), len: 4 }),
+        "uint128[4]"
+    );
 }

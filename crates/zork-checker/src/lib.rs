@@ -311,6 +311,7 @@ pub fn fmt_expr(expr: &Expr) -> String {
         Expr::Str(v, _) => format!("\"{v}\""),
         Expr::Bool(b, _) => b.to_string(),
         Expr::FieldAccess { base, field, .. } => format!("{}.{field}", fmt_expr(base)),
+        Expr::Index { base, index, .. } => format!("{}[{}]", fmt_expr(base), fmt_expr(index)),
         Expr::Binary { op, left, right, .. } => {
             let s = match op {
                 BinOp::Add => "+",

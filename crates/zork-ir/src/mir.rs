@@ -12,6 +12,8 @@ pub enum MirType {
     Address,
     String,
     Bytes,
+    List(Box<MirType>),
+    Array { elem: Box<MirType>, len: u64 },
     Record(String),
     Unit,
 }
@@ -20,6 +22,7 @@ pub enum MirType {
 pub struct MirModule {
     pub name: String,
     pub version: u64,
+    pub init: Option<MirFunction>,
     pub functions: Vec<MirFunction>,
 }
 
@@ -45,6 +48,7 @@ pub struct MirBlock {
 pub enum MirValue {
     Local(String),
     Field { base: String, field: String },
+    Index { base: Box<MirValue>, index: Box<MirValue> },
     Bool(bool),
     Int(String),
     Str(String),

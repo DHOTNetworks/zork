@@ -1,0 +1,45 @@
+contract NamedToken
+  version 2
+
+  entity TokenMetadata
+    authority: Address
+    name: String
+    symbol: String
+    decimals: u8 = 6
+    total_supply: Amount<u128, decimals: 6> = 0
+
+  resource TokenBalance
+    owner: Address
+    amount: Amount<u128, decimals: 6>
+
+  event Minted(symbol: String, to: Address, amount: Amount<u128, decimals: 6>)
+  event Transferred(symbol: String, from: Address, to: Address, amount: Amount<u128, decimals: 6>)
+  event Burned(symbol: String, from: Address, amount: Amount<u128, decimals: 6>)
+
+  invariant supply_non_negative
+    tokenmetadata.total_supply >= 0
+
+  action mint(meta: mut TokenMetadata, recipient: mut TokenBalance, amount: Amount<u128, decimals: 6>)
+    by meta.authority
+    requires amount > 0
+    does
+      meta.total_supply = meta.total_supply + amount
+      mint amount to recipient
+    emits Minted(meta.symbol, recipient.owner, amount)
+
+  action transfer(meta: TokenMetadata, sender: mut TokenBalance, recipient: mut TokenBalance, amount: Amount<u128, decimals: 6>)
+    by sender.owner
+    requires amount > 0
+    requires sender.amount >= amount
+    does
+      transfer amount from sender to recipient
+    emits Transferred(meta.symbol, sender.owner, recipient.owner, amount)
+
+  action burn(meta: mut TokenMetadata, sender: mut TokenBalance, amount: Amount<u128, decimals: 6>)
+    by sender.owner
+    requires amount > 0
+    requires sender.amount >= amount
+    does
+      meta.total_supply = meta.total_supply - amount
+      burn amount from sender
+    emits Burned(meta.symbol, sender.owner, amount)
