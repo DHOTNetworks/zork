@@ -23,6 +23,13 @@ pub enum MirType {
 pub struct MirEvent {
     pub name: String,
     pub params: Vec<(String, MirType)>,
+    pub indexed: Vec<bool>,
+}
+
+impl MirEvent {
+    pub fn is_indexed(&self, idx: usize) -> bool {
+        self.indexed.get(idx).copied().unwrap_or(false)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -128,3 +128,24 @@ contract BadDict
     let err = parse_source(src).unwrap_err();
     assert_eq!(err.code, "E0100");
 }
+
+#[test]
+fn parses_indexed_event_params() {
+    let src = "\
+contract EvTest
+  version 1
+  event Transfer(from: indexed Address, to: indexed Address, amount: Amount<u128, decimals: 6>)
+";
+    let program = parse_source(src).expect("indexed event should parse");
+    match &program.contracts[0].items[0] {
+        zork_syntax::ast::ContractItem::Event(ev) => {
+            assert_eq!(ev.name, "Transfer");
+            assert_eq!(ev.params.len(), 3);
+            assert_eq!(ev.indexed, vec![true, true, false]);
+            assert!(ev.is_indexed(0));
+            assert!(ev.is_indexed(1));
+            assert!(!ev.is_indexed(2));
+        }
+        other => panic!("expected Event, got {other:?}"),
+    }
+}

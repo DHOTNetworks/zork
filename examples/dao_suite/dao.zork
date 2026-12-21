@@ -231,6 +231,12 @@ contract Web3Dao
       transfer amount from sender to treasury
     emits TreasuryDeposited(caller, amount)
 
+  action set_token_owner(config: DaoConfig, balance: mut TokenBalance, new_owner: Address)
+    by config.governance
+    requires not config.paused
+    does
+      balance.owner = new_owner
+
   # --- Governance & Timelock ---
   action create_proposal(config: mut DaoConfig, proposal: mut Proposal, amount: Amount<u128, decimals: 6>)
     by caller
@@ -328,6 +334,13 @@ contract Web3Dao
     emits PayrollPaid(stream.recipient, stream.amount)
 
   # --- Contributor Vesting ---
+  action set_vesting_total(config: DaoConfig, schedule: mut VestingSchedule, total_amount: Amount<u128, decimals: 6>)
+    by config.governance
+    requires not config.paused
+    requires total_amount >= schedule.released
+    does
+      schedule.total_amount = total_amount
+
   action release_vesting(config: DaoConfig, schedule: mut VestingSchedule, treasury: mut TokenBalance, dest: mut TokenBalance, amount: Amount<u128, decimals: 6>)
     by anyone
     automated every schedule.interval when schedule.total_amount > schedule.released
@@ -344,6 +357,12 @@ contract Web3Dao
     emits VestingReleased(schedule.beneficiary, amount)
 
   # --- Grant Escrow ---
+  action set_grant_arbiter(config: DaoConfig, deal: mut GrantDeal, arbiter: Address)
+    by config.governance
+    requires not config.paused
+    does
+      deal.arbiter = arbiter
+
   action release_grant(config: DaoConfig, deal: mut GrantDeal, escrow_vault: mut GrantDeposit, recipient_vault: mut GrantDeposit)
     by deal.arbiter
     requires not config.paused

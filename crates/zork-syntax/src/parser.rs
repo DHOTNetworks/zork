@@ -340,9 +340,28 @@ impl Parser {
     fn parse_event(&mut self) -> Result<EventDecl, Diagnostic> {
         let start = self.expect(TokenKind::Event)?.span;
         let (name, _) = self.expect_ident()?;
-        let params = self.parse_param_list()?;
+        self.expect(TokenKind::LParen)?;
+        let mut params = Vec::new();
+        let mut indexed = Vec::new();
+        while !matches!(self.peek().kind, TokenKind::RParen) {
+            let (pname, pspan) = self.expect_ident()?;
+            self.expect(TokenKind::Colon)?;
+            let is_indexed = if matches!(&self.peek().kind, TokenKind::Ident(s) if s == "indexed") {
+                self.bump();
+                true
+            } else {
+                false
+            };
+            let ty = self.parse_type()?;
+            params.push(Param { name: pname, is_mut: false, ty, span: pspan });
+            indexed.push(is_indexed);
+            if matches!(self.peek().kind, TokenKind::Comma) {
+                self.bump();
+            }
+        }
+        self.expect(TokenKind::RParen)?;
         self.expect(TokenKind::Newline)?;
-        Ok(EventDecl { name, params, span: start })
+        Ok(EventDecl { name, params, indexed, span: start })
     }
 
     fn parse_error(&mut self) -> Result<ErrorDecl, Diagnostic> {

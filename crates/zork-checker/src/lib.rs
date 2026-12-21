@@ -107,6 +107,18 @@ pub fn check_contract(contract: &Contract) -> Result<ZirModule, Vec<Diagnostic>>
                 }
             }
             ContractItem::Event(ev) => {
+                let indexed_count = ev.indexed.iter().filter(|&&b| b).count();
+                if indexed_count > 3 {
+                    diags.push(Diagnostic {
+                        severity: Severity::Error,
+                        code: "E0309",
+                        message: format!(
+                            "event '{}' has {indexed_count} indexed parameters; at most 3 are allowed",
+                            ev.name
+                        ),
+                        span: ev.span,
+                    });
+                }
                 events.push(ZirEvent {
                     name: ev.name.clone(),
                     fields: ev

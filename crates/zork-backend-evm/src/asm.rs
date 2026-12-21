@@ -8,7 +8,10 @@ use std::collections::HashMap;
 
 use zork_ir::mir::{MirBinOp, MirModule, MirStmt, MirTerminator, MirType, MirValue};
 
-use crate::abi::{abi_type_name, event_signature, event_topic, function_selector, StorageLayout, REENTRANCY_GUARD_SLOT};
+use crate::abi::{
+    abi_encode_dynamic_words, abi_type_name, event_signature, event_topic, function_selector,
+    is_dynamic_abi_type, StorageLayout, REENTRANCY_GUARD_SLOT,
+};
 
 /// Latest EVM opcode subset (includes Shanghai `PUSH0` and Cancun `TLOAD`/`TSTORE`/`MCOPY`).
 #[derive(Debug, Clone)]
@@ -61,6 +64,9 @@ pub enum Op {
     Dup4,
     Swap1,
     Log1,
+    Log2,
+    Log3,
+    Log4,
     Return,
     Revert,
     // Symbolic assembler pseudo-ops resolved in pass 2
@@ -140,6 +146,9 @@ impl Op {
             Op::Dup4 => out.push(0x83),
             Op::Swap1 => out.push(0x90),
             Op::Log1 => out.push(0xa1),
+            Op::Log2 => out.push(0xa2),
+            Op::Log3 => out.push(0xa3),
+            Op::Log4 => out.push(0xa4),
             Op::Return => out.push(0xf3),
             Op::Revert => out.push(0xfd),
             Op::Label(_) | Op::LabelDyn(_) => {}
@@ -796,13 +805,79 @@ pub fn assemble_mir_to_evm_with_options(mir: &MirModule, use_transient_guard: bo
                         emit_res_slot_ops(from, &mut env, &mut layout, &mut rt);
                         rt.push(Op::SStore);
                     }
-                    MirStmt::Emit { event_name, .. } => {
+                    MirStmt::Emit { event_name, args } => {
                         let sig = event_signature(event_name, mir);
                         let topic = event_topic(&sig);
+                        let ev_decl = mir.events.iter().find(|e| e.name == *event_name);
+                        let mut indexed_args = Vec::new();
+                        let mut data_args: Vec<(&MirValue, bool)> = Vec::new();
+                        for (i, arg) in args.iter().enumerate() {
+                            if ev_decl.is_some_and(|e| e.is_indexed(i)) && indexed_args.len() < 3 {
+                                indexed_args.push(arg);
+                            } else {
+                                let is_dyn = ev_decl
+                                    .and_then(|e| e.params.get(i))
+                                    .is_some_and(|(_, t)| is_dynamic_abi_type(t));
+                                data_args.push((arg, is_dyn));
+                            }
+                        }
+                        // ABI-encode non-indexed arguments at mem[0x80..] with dynamic head/tail offsets
+                        let mut tail_off = (data_args.len() as u64) * 32;
+                        for (i, (arg, is_dyn)) in data_args.iter().enumerate() {
+                            let head_off = 0x80 + (i as u64) * 32;
+                            if *is_dyn {
+                                rt.push(push_u64(tail_off));
+                                rt.push(push_u64(head_off));
+                                rt.push(Op::MStore);
+                                let tail_abs = 0x80 + tail_off;
+                                match arg {
+                                    MirValue::Str(s) => {
+                                        let (len, words) = abi_encode_dynamic_words(s.as_bytes());
+                                        rt.push(push_u64(len as u64));
+                                        rt.push(push_u64(tail_abs));
+                                        rt.push(Op::MStore);
+                                        for (wi, word) in words.iter().enumerate() {
+                                            rt.push(push_bytes_trimmed(word));
+                                            rt.push(push_u64(tail_abs + 32 + (wi as u64) * 32));
+                                            rt.push(Op::MStore);
+                                        }
+                                        tail_off += 32 + (words.len() as u64) * 32;
+                                    }
+                                    _ => {
+                                        rt.push(push_u64(32));
+                                        rt.push(push_u64(tail_abs));
+                                        rt.push(Op::MStore);
+                                        emit_val_ops(arg, &mut env, &mut layout, &mut rt);
+                                        rt.push(push_u64(tail_abs + 32));
+                                        rt.push(Op::MStore);
+                                        tail_off += 64;
+                                    }
+                                }
+                            } else {
+                                emit_val_ops(arg, &mut env, &mut layout, &mut rt);
+                                rt.push(push_u64(head_off));
+                                rt.push(Op::MStore);
+                            }
+                        }
+                        // Push indexed topics in reverse order, then topic0, size, offset
+                        for arg in indexed_args.iter().rev() {
+                            emit_val_ops(arg, &mut env, &mut layout, &mut rt);
+                        }
                         rt.push(push_bytes_trimmed(&topic));
-                        rt.push(Op::Push0);
-                        rt.push(Op::Push0);
-                        rt.push(Op::Log1);
+                        if data_args.is_empty() {
+                            rt.push(Op::Push0);
+                            rt.push(Op::Push0);
+                        } else {
+                            rt.push(push_u64(tail_off));
+                            rt.push(push_u64(0x80));
+                        }
+                        let log_op = match indexed_args.len() {
+                            0 => Op::Log1,
+                            1 => Op::Log2,
+                            2 => Op::Log3,
+                            _ => Op::Log4,
+                        };
+                        rt.push(log_op);
                     }
                     _ => {}
                 }

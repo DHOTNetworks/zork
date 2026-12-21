@@ -315,6 +315,59 @@ contract App
 }
 
 #[test]
+fn lowers_resource_custom_balance_field_for_mint_burn_transfer() {
+    let src = "\
+contract CustomVault
+  version 1
+  resource Vault
+    owner: Address
+    funds: Amount<u128, decimals: 6>
+  action move_funds(src: mut Vault, dst: mut Vault, amt: Amount<u128, decimals: 6>)
+    by src.owner
+    requires src.funds >= amt
+    does
+      mint amt to dst
+      burn amt from src
+      transfer amt from src to dst
+";
+    let program = parse_source(src).expect("parse ok");
+    let res = check_program(&program);
+    assert!(res.is_ok(), "check errors: {:?}", res.err());
+    let mir = zork_checker::lower_mir::lower_contract_to_mir(&program.contracts[0]);
+    let stmts = &mir.functions[0].blocks[0].stmts;
+    assert!(stmts.iter().any(|s| matches!(
+        s,
+        zork_ir::mir::MirStmt::Mint { to: zork_ir::mir::MirValue::Field { base, field }, .. }
+        if base == "dst" && field == "funds"
+    )));
+    assert!(stmts.iter().any(|s| matches!(
+        s,
+        zork_ir::mir::MirStmt::Burn { from: zork_ir::mir::MirValue::Field { base, field }, .. }
+        if base == "src" && field == "funds"
+    )));
+    assert!(stmts.iter().any(|s| matches!(
+        s,
+        zork_ir::mir::MirStmt::Transfer {
+            from: zork_ir::mir::MirValue::Field { base: fb, field: ff },
+            to: zork_ir::mir::MirValue::Field { base: tb, field: tf },
+            ..
+        } if fb == "src" && ff == "funds" && tb == "dst" && tf == "funds"
+    )));
+}
+
+#[test]
+fn rejects_event_with_more_than_three_indexed_params() {
+    let src = "\
+contract TooManyIndexed
+  version 1
+  event Bad(a: indexed Address, b: indexed Address, c: indexed u64, d: indexed u64)
+";
+    let program = parse_source(src).expect("parse ok");
+    let diags = check_program(&program).expect_err("should reject >3 indexed params");
+    assert!(diags.iter().any(|d| d.code == "E0309"));
+}
+
+#[test]
 fn scopes_dict_fields_and_checks_nested_expr_and_local_keys() {
     // Same field name `data` in two entities with different key types must not collide.
     let ok_src = r#"

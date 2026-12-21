@@ -459,6 +459,7 @@ fn canonical_event_topic_and_abi_match_declared_signature() {
                     ("to".into(), MirType::Address),
                     ("value".into(), MirType::Uint(256)),
                 ],
+                indexed: vec![],
             },
             MirEvent {
                 name: "Approval".into(),
@@ -467,6 +468,7 @@ fn canonical_event_topic_and_abi_match_declared_signature() {
                     ("spender".into(), MirType::Address),
                     ("amount".into(), MirType::Amount { bits: 256, decimals: 18 }),
                 ],
+                indexed: vec![],
             },
         ],
         init: None,
@@ -521,8 +523,8 @@ fn canonical_event_topic_and_abi_match_declared_signature() {
 
     let yul = emit_yul_from_mir(&mir);
     assert!(
-        yul.contains(&format!("log1(0, 0, {transfer_hex})")),
-        "Yul must emit canonical Transfer topic0:\n{yul}"
+        yul.contains(&format!("log1(0x80, 96, {transfer_hex})")),
+        "Yul must emit canonical Transfer topic0 with 3 ABI-encoded non-indexed args:\n{yul}"
     );
 
     let bc = zork_backend_evm::asm::assemble_mir_to_evm(&mir);
@@ -548,4 +550,134 @@ fn canonical_event_topic_and_abi_match_declared_signature() {
         !abi.contains("arg0"),
         "ABI must not contain arg0 placeholders for declared events:\n{abi}"
     );
+}
+
+#[test]
+fn emits_indexed_topics_and_abi_encoded_data_in_yul_and_native() {
+    let mir = MirModule {
+        name: "IndexedEv".into(),
+        version: 1,
+        events: vec![MirEvent {
+            name: "Transfer".into(),
+            params: vec![
+                ("from".into(), MirType::Address),
+                ("to".into(), MirType::Address),
+                ("value".into(), MirType::Uint(256)),
+            ],
+            indexed: vec![true, true, false],
+        }],
+        init: None,
+        functions: vec![MirFunction {
+            name: "send".into(),
+            is_action: true,
+            automated: false,
+            automated_interval: None,
+            auth_check: Some(MirValue::Bool(true)),
+            params: vec![
+                ("to".into(), MirType::Address, false),
+                ("value".into(), MirType::Uint(256), false),
+            ],
+            ret_ty: MirType::Unit,
+            blocks: vec![MirBlock {
+                id: 0,
+                stmts: vec![MirStmt::Emit {
+                    event_name: "Transfer".into(),
+                    args: vec![
+                        MirValue::Caller,
+                        MirValue::Local("to".into()),
+                        MirValue::Local("value".into()),
+                    ],
+                }],
+                terminator: MirTerminator::Return(None),
+            }],
+        }],
+    };
+
+    let yul = emit_yul_from_mir(&mir);
+    assert!(yul.contains("mstore(0x80, _ev_d0)"), "non-indexed arg must be stored at 0x80:\n{yul}");
+    assert!(yul.contains("log3(0x80, 32,"), "2 indexed + topic0 must emit log3 with 32-byte data:\n{yul}");
+
+    let abi = zork_backend_evm::emit_abi_json_from_mir(&mir);
+    assert!(abi.contains(r#"{"name":"from","type":"address","indexed":true}"#));
+    assert!(abi.contains(r#"{"name":"to","type":"address","indexed":true}"#));
+    assert!(abi.contains(r#"{"name":"value","type":"uint256","indexed":false}"#));
+
+    let bc = zork_backend_evm::asm::assemble_mir_to_evm(&mir);
+    assert!(bc.contains(&0xa3), "native bytecode must emit LOG3 (0xa3) for 2 indexed params");
+}
+
+#[test]
+fn dynamic_string_bytes_event_abi_head_tail_encoding() {
+    use zork_ir::mir::{MirBlock, MirEvent, MirFunction, MirModule, MirStmt, MirTerminator, MirType, MirValue};
+
+    let long_msg = "abcdefghijklmnopqrstuvwxyz0123456789"; // 36 bytes -> 2 padded data words
+    let mir = MirModule {
+        name: "DynEvents".into(),
+        version: 1,
+        events: vec![MirEvent {
+            name: "MemoLogged".into(),
+            params: vec![
+                ("tag".into(), MirType::String),     // indexed -> keccak256 topic
+                ("memo".into(), MirType::String),    // dynamic head offset 96 -> len 5 + 1 word (64B)
+                ("amount".into(), MirType::Uint(128)), // static word at head offset 32
+                ("payload".into(), MirType::Bytes),  // dynamic head offset 160 -> len 36 + 2 words (96B)
+            ],
+            indexed: vec![true, false, false, false],
+        }],
+        init: None,
+        functions: vec![MirFunction {
+            name: "log_memo".into(),
+            is_action: true,
+            automated: false,
+            automated_interval: None,
+            auth_check: None,
+            params: vec![("amount".into(), MirType::Uint(128), false)],
+            ret_ty: MirType::Unit,
+            blocks: vec![MirBlock {
+                id: 0,
+                stmts: vec![MirStmt::Emit {
+                    event_name: "MemoLogged".into(),
+                    args: vec![
+                        MirValue::Str("audit".into()),
+                        MirValue::Str("hello".into()),
+                        MirValue::Local("amount".into()),
+                        MirValue::Str(long_msg.into()),
+                    ],
+                }],
+                terminator: MirTerminator::Return(None),
+            }],
+        }],
+    };
+
+    let yul = emit_yul_from_mir(&mir);
+    // Head: 3 words (96 bytes): [96, amount, 160]
+    assert!(yul.contains("mstore(0x80, 96)"), "memo head offset must be 96:\n{yul}");
+    assert!(yul.contains("mstore(0xa0, _ev_d1)"), "amount must sit in head word 1:\n{yul}");
+    assert!(yul.contains("mstore(0xc0, 160)"), "payload head offset must be 160:\n{yul}");
+    // Tail 1 (memo = "hello"): abs 0x80+96 = 0xe0, len = 5, word = "hello" right-padded
+    assert!(yul.contains("mstore(0xe0, 5)"), "memo tail length must be 5:\n{yul}");
+    assert!(
+        yul.contains("mstore(0x100, 0x68656c6c6f000000000000000000000000000000000000000000000000000000)"),
+        "memo tail word must be right-padded UTF-8:\n{yul}"
+    );
+    // Tail 2 (payload = 36 bytes): abs 0x80+160 = 0x120, len = 36, 2 words
+    assert!(yul.contains("mstore(0x120, 36)"), "payload tail length must be 36:\n{yul}");
+    // Total data length: 96 (head) + 64 (memo) + 96 (payload) = 256 bytes, 1 indexed topic + topic0 => log2
+    assert!(yul.contains("log2(0x80, 256,"), "log2 must emit 256-byte dynamic ABI payload:\n{yul}");
+
+    // Indexed string topic must be keccak256("audit")
+    let audit_hash = zork_backend_evm::abi::keccak256(b"audit");
+    let mut audit_hex = String::from("0x");
+    for b in audit_hash {
+        audit_hex.push_str(&format!("{b:02x}"));
+    }
+    assert!(yul.contains(&audit_hex), "indexed String topic must use keccak256:\n{yul}");
+
+    // Native bytecode must assemble and emit LOG2 (0xa2)
+    let bc = zork_backend_evm::asm::assemble_mir_to_evm(&mir);
+    assert!(bc.contains(&0xa2), "native bytecode must emit LOG2 (0xa2)");
+    // Check helper for empty string/bytes
+    let (empty_len, empty_words) = zork_backend_evm::abi::abi_encode_dynamic_words(b"");
+    assert_eq!(empty_len, 0);
+    assert!(empty_words.is_empty());
 }

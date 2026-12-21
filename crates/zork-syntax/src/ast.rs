@@ -96,7 +96,14 @@ pub struct Param {
 pub struct EventDecl {
     pub name: String,
     pub params: Vec<Param>,
+    pub indexed: Vec<bool>,
     pub span: Span,
+}
+
+impl EventDecl {
+    pub fn is_indexed(&self, idx: usize) -> bool {
+        self.indexed.get(idx).copied().unwrap_or(false)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

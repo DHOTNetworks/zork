@@ -8,10 +8,19 @@ use zork_syntax::ast::*;
 pub fn lower_contract_to_mir(contract: &Contract) -> MirModule {
     let mut entity_map: HashMap<String, &EntityDecl> = HashMap::new();
     let mut entity_order: Vec<&EntityDecl> = Vec::new();
+    let mut res_balance_fields: HashMap<String, String> = HashMap::new();
     let mut used_entity_types: HashSet<String> = HashSet::new();
     for item in &contract.items {
         match item {
+            ContractItem::Resource(r) => {
+                if let Some(bf) = pick_balance_field(&r.fields) {
+                    res_balance_fields.insert(r.name.clone(), bf);
+                }
+            }
             ContractItem::Entity(e) => {
+                if let Some(bf) = pick_balance_field(&e.fields) {
+                    res_balance_fields.insert(e.name.clone(), bf);
+                }
                 entity_map.insert(e.name.clone(), e);
                 entity_order.push(e);
             }
@@ -46,6 +55,7 @@ pub fn lower_contract_to_mir(contract: &Contract) -> MirModule {
                     .iter()
                     .map(|p| (p.name.clone(), lower_type(&p.ty)))
                     .collect(),
+                indexed: ev.indexed.clone(),
             });
         } else if let ContractItem::Init(init) = item {
             let params: Vec<(String, MirType, bool)> = init
@@ -92,8 +102,13 @@ pub fn lower_contract_to_mir(contract: &Contract) -> MirModule {
                     }
                 }
             }
+            let param_types: HashMap<String, String> = init
+                .params
+                .iter()
+                .map(|p| (p.name.clone(), p.ty.name.clone()))
+                .collect();
             for s in &init.body {
-                lower_stmt_into(s, has_owner_param, &mut stmts);
+                lower_stmt_into(s, has_owner_param, &param_types, &res_balance_fields, &mut stmts);
             }
             init_fn = Some(MirFunction {
                 name: "init".into(),
@@ -144,12 +159,17 @@ pub fn lower_contract_to_mir(contract: &Contract) -> MirModule {
                     reason: None,
                 });
             }
+            let param_types: HashMap<String, String> = action
+                .params
+                .iter()
+                .map(|p| (p.name.clone(), p.ty.name.clone()))
+                .collect();
             let mut ret_val = None;
             for s in &action.body {
                 if let Stmt::Return { value: Some(v), .. } = s {
                     ret_val = Some(lower_value_scoped(v, has_owner_param));
                 } else {
-                    lower_stmt_into(s, has_owner_param, &mut stmts);
+                    lower_stmt_into(s, has_owner_param, &param_types, &res_balance_fields, &mut stmts);
                 }
             }
             for em in &action.emits {
@@ -180,13 +200,18 @@ pub fn lower_contract_to_mir(contract: &Contract) -> MirModule {
                 .map(|p| (p.name.clone(), lower_type(&p.ty), p.is_mut))
                 .collect();
             let has_owner_param = params.iter().any(|(n, _, _)| n == "owner");
+            let param_types: HashMap<String, String> = view
+                .params
+                .iter()
+                .map(|p| (p.name.clone(), p.ty.name.clone()))
+                .collect();
             let mut stmts = Vec::new();
             let mut ret_val = None;
             for s in &view.body {
                 if let Stmt::Return { value: Some(v), .. } = s {
                     ret_val = Some(lower_value_scoped(v, has_owner_param));
                 } else {
-                    lower_stmt_into(s, has_owner_param, &mut stmts);
+                    lower_stmt_into(s, has_owner_param, &param_types, &res_balance_fields, &mut stmts);
                 }
             }
             functions.push(MirFunction {
@@ -321,7 +346,60 @@ fn push_assign_stmts(out: &mut Vec<MirStmt>, target: MirValue, value: MirValue) 
     }
 }
 
-fn lower_stmt_into(stmt: &Stmt, has_owner_param: bool, out: &mut Vec<MirStmt>) {
+fn pick_balance_field(fields: &[Field]) -> Option<String> {
+    if let Some(f) = fields
+        .iter()
+        .find(|f| f.ty.name == "Amount" && (f.name == "amount" || f.name == "balance"))
+    {
+        return Some(f.name.clone());
+    }
+    if let Some(f) = fields.iter().find(|f| f.ty.name == "Amount") {
+        return Some(f.name.clone());
+    }
+    if let Some(f) = fields
+        .iter()
+        .find(|f| f.name == "amount" || f.name == "balance")
+    {
+        return Some(f.name.clone());
+    }
+    fields
+        .iter()
+        .find(|f| {
+            matches!(
+                f.ty.name.as_str(),
+                "u8" | "u16" | "u32" | "u64" | "u128" | "u256" | "i8" | "i16" | "i32" | "i64"
+                    | "i128" | "i256"
+            )
+        })
+        .map(|f| f.name.clone())
+}
+
+fn lower_resource_target(
+    expr: &Expr,
+    has_owner_param: bool,
+    param_types: &HashMap<String, String>,
+    res_balance_fields: &HashMap<String, String>,
+) -> MirValue {
+    if let Expr::Ident(name, _) = expr {
+        if let Some(rec_ty) = param_types.get(name) {
+            if let Some(field) = res_balance_fields.get(rec_ty) {
+                return MirValue::Field {
+                    base: name.clone(),
+                    field: field.clone(),
+                };
+            }
+        }
+    }
+    lower_value_scoped(expr, has_owner_param)
+}
+
+fn lower_stmt_into(
+    stmt: &Stmt,
+    has_owner_param: bool,
+    param_types: &HashMap<String, String>,
+    res_balance_fields: &HashMap<String, String>,
+    out: &mut Vec<MirStmt>,
+) {
     match stmt {
         Stmt::Let { name, value, .. } => {
             if let Expr::Binary { op, left, right, .. } = value {
@@ -349,16 +427,16 @@ fn lower_stmt_into(stmt: &Stmt, has_owner_param: bool, out: &mut Vec<MirStmt>) {
         }
         Stmt::Transfer { amount, from, to, .. } => out.push(MirStmt::Transfer {
             amount: lower_value_scoped(amount, has_owner_param),
-            from: lower_value_scoped(from, has_owner_param),
-            to: lower_value_scoped(to, has_owner_param),
+            from: lower_resource_target(from, has_owner_param, param_types, res_balance_fields),
+            to: lower_resource_target(to, has_owner_param, param_types, res_balance_fields),
         }),
         Stmt::Mint { amount, to, .. } => out.push(MirStmt::Mint {
             amount: lower_value_scoped(amount, has_owner_param),
-            to: lower_value_scoped(to, has_owner_param),
+            to: lower_resource_target(to, has_owner_param, param_types, res_balance_fields),
         }),
         Stmt::Burn { amount, from, .. } => out.push(MirStmt::Burn {
             amount: lower_value_scoped(amount, has_owner_param),
-            from: lower_value_scoped(from, has_owner_param),
+            from: lower_resource_target(from, has_owner_param, param_types, res_balance_fields),
         }),
         Stmt::Create { type_name, .. } => out.push(MirStmt::Create {
             type_name: type_name.clone(),

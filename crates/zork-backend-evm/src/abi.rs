@@ -97,6 +97,11 @@ impl StorageLayout {
                         self.preallocate_val(amount, &rec_params);
                         self.preallocate_res(from, &rec_params);
                     }
+                    MirStmt::Emit { args, .. } => {
+                        for arg in args {
+                            self.preallocate_val(arg, &rec_params);
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -200,6 +205,23 @@ pub fn event_signature(event_name: &str, mir: &MirModule) -> String {
 /// Standard Ethereum 32-byte event topic: `keccak256(signature)`.
 pub fn event_topic(signature: &str) -> [u8; 32] {
     keccak256(signature.as_bytes())
+}
+
+/// Returns `true` for ABI types encoded with head/tail offsets in non-indexed event data.
+pub fn is_dynamic_abi_type(ty: &MirType) -> bool {
+    matches!(ty, MirType::String | MirType::Bytes)
+}
+
+/// ABI-encodes a dynamic byte payload (`string` / `bytes`) into right-zero-padded 32-byte words.
+/// Returns `(byte_length, data_words)`.
+pub fn abi_encode_dynamic_words(bytes: &[u8]) -> (usize, Vec<[u8; 32]>) {
+    let mut words = Vec::with_capacity((bytes.len() + 31) / 32);
+    for chunk in bytes.chunks(32) {
+        let mut word = [0u8; 32];
+        word[..chunk.len()].copy_from_slice(chunk);
+        words.push(word);
+    }
+    (bytes.len(), words)
 }
 
 // Pure-Rust Ethereum Keccak-256 (0x01 padding, NOT SHA3-256 0x06 padding).

@@ -8,7 +8,10 @@ use std::collections::HashMap;
 use zork_ir::mir::{MirBinOp, MirModule, MirStmt, MirTerminator, MirType, MirValue};
 use zork_ir::ZirModule;
 
-use crate::abi::{abi_type_name, event_signature, event_topic, function_selector, StorageLayout, REENTRANCY_GUARD_SLOT};
+use crate::abi::{
+    abi_encode_dynamic_words, abi_type_name, event_signature, event_topic, function_selector,
+    is_dynamic_abi_type, StorageLayout, REENTRANCY_GUARD_SLOT,
+};
 
 struct YulEnv<'a> {
     rec_params: &'a HashMap<String, String>,
@@ -215,7 +218,7 @@ pub fn emit_yul_from_mir(mir: &MirModule) -> String {
                             "        let _from_slot := {from_slot}\n        sstore(_from_slot, safeSub(sload(_from_slot), {amt}))\n"
                         ));
                     }
-                    MirStmt::Emit { event_name, .. } => {
+                    MirStmt::Emit { event_name, args } => {
                         let sig = event_signature(event_name, mir);
                         let topic = event_topic(&sig);
                         let mut topic_hex = String::with_capacity(66);
@@ -223,7 +226,82 @@ pub fn emit_yul_from_mir(mir: &MirModule) -> String {
                         for b in topic {
                             topic_hex.push_str(&format!("{b:02x}"));
                         }
-                        out.push_str(&format!("        log1(0, 0, {topic_hex}) // event {sig}\n"));
+                        let ev_decl = mir.events.iter().find(|e| e.name == *event_name);
+                        let mut indexed_args = Vec::new();
+                        let mut data_args: Vec<(&MirValue, bool)> = Vec::new();
+                        for (i, arg) in args.iter().enumerate() {
+                            if ev_decl.is_some_and(|e| e.is_indexed(i)) && indexed_args.len() < 3 {
+                                indexed_args.push(arg);
+                            } else {
+                                let is_dyn = ev_decl
+                                    .and_then(|e| e.params.get(i))
+                                    .is_some_and(|(_, t)| is_dynamic_abi_type(t));
+                                data_args.push((arg, is_dyn));
+                            }
+                        }
+                        if indexed_args.is_empty() && data_args.is_empty() {
+                            out.push_str(&format!("        log1(0, 0, {topic_hex}) // event {sig}\n"));
+                        } else {
+                            out.push_str("        {\n");
+                            let mut topics = vec![topic_hex];
+                            for (i, arg) in indexed_args.iter().enumerate() {
+                                let v = emit_val(arg, &env, &mut layout, false);
+                                out.push_str(&format!("          let _ev_t{i} := {v}\n"));
+                                topics.push(format!("_ev_t{i}"));
+                            }
+                            let (data_off, data_len) = if data_args.is_empty() {
+                                ("0".to_string(), "0".to_string())
+                            } else {
+                                let mut tail_off = data_args.len() * 32;
+                                for (i, (arg, is_dyn)) in data_args.iter().enumerate() {
+                                    let head_off = 0x80 + i * 32;
+                                    if *is_dyn {
+                                        // Head stores relative byte offset into the tail region
+                                        out.push_str(&format!("          mstore(0x{head_off:x}, {tail_off})\n"));
+                                        let tail_abs = 0x80 + tail_off;
+                                        match arg {
+                                            MirValue::Str(s) => {
+                                                let (len, words) = abi_encode_dynamic_words(s.as_bytes());
+                                                out.push_str(&format!("          mstore(0x{tail_abs:x}, {len})\n"));
+                                                for (wi, word) in words.iter().enumerate() {
+                                                    let woff = tail_abs + 32 + wi * 32;
+                                                    let mut hex = String::with_capacity(66);
+                                                    hex.push_str("0x");
+                                                    for b in word {
+                                                        hex.push_str(&format!("{b:02x}"));
+                                                    }
+                                                    out.push_str(&format!("          mstore(0x{woff:x}, {hex})\n"));
+                                                }
+                                                tail_off += 32 + words.len() * 32;
+                                            }
+                                            _ => {
+                                                let v = emit_val(arg, &env, &mut layout, false);
+                                                out.push_str(&format!("          let _ev_d{i} := {v}\n"));
+                                                out.push_str(&format!("          mstore(0x{tail_abs:x}, 32)\n"));
+                                                let woff = tail_abs + 32;
+                                                out.push_str(&format!("          mstore(0x{woff:x}, _ev_d{i})\n"));
+                                                tail_off += 64;
+                                            }
+                                        }
+                                    } else {
+                                        let v = emit_val(arg, &env, &mut layout, false);
+                                        out.push_str(&format!("          let _ev_d{i} := {v}\n"));
+                                        out.push_str(&format!("          mstore(0x{head_off:x}, _ev_d{i})\n"));
+                                    }
+                                }
+                                ("0x80".to_string(), tail_off.to_string())
+                            };
+                            let log_op = match topics.len() {
+                                1 => "log1",
+                                2 => "log2",
+                                3 => "log3",
+                                _ => "log4",
+                            };
+                            out.push_str(&format!(
+                                "          {log_op}({data_off}, {data_len}, {}) // event {sig}\n        }}\n",
+                                topics.join(", ")
+                            ));
+                        }
                     }
                     MirStmt::ExternalCall { target, .. } => {
                         out.push_str(&format!("        // external call: {target}\n"));
@@ -450,10 +528,12 @@ pub fn emit_abi_json_from_mir(mir: &MirModule) -> String {
                             if let Some(ev) = mir.events.iter().find(|e| e.name == *event_name) {
                                 ev.params
                                     .iter()
-                                    .map(|(n, t)| {
+                                    .enumerate()
+                                    .map(|(i, (n, t))| {
                                         format!(
-                                            r#"{{"name":"{n}","type":"{}","indexed":false}}"#,
-                                            abi_type_name(t)
+                                            r#"{{"name":"{n}","type":"{}","indexed":{}}}"#,
+                                            abi_type_name(t),
+                                            ev.is_indexed(i)
                                         )
                                     })
                                     .collect()
@@ -482,10 +562,12 @@ pub fn emit_abi_json_from_mir(mir: &MirModule) -> String {
             let ev_inputs: Vec<String> = ev
                 .params
                 .iter()
-                .map(|(n, t)| {
+                .enumerate()
+                .map(|(i, (n, t))| {
                     format!(
-                        r#"{{"name":"{n}","type":"{}","indexed":false}}"#,
-                        abi_type_name(t)
+                        r#"{{"name":"{n}","type":"{}","indexed":{}}}"#,
+                        abi_type_name(t),
+                        ev.is_indexed(i)
                     )
                 })
                 .collect();
