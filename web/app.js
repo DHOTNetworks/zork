@@ -152,6 +152,47 @@ let signer = null;
 const $ = (id) => document.getElementById(id);
 const editor = $("code-editor");
 const lineNumbers = $("line-numbers");
+const highlightLayer = $("highlight-layer");
+
+const KW_RE = /^(contract|version|upgradeable|import|interface|implements|const|role|struct|enum|entity|resource|seed|event|error|invariant|init|action|view|helper|let|mut|if|else|match|for|in|return|fail|transfer|mint|burn|create|destroy|from|to|call|and|or|not|old)$/;
+const CL_RE = /^(by|anyone|caller|owner|automated|every|when|requires|ensures|does|emits)$/;
+const TY_RE = /^(Bool|Address|String|Bytes|Hash|Timestamp|Bps|Duration|Amount|Option|Result|List|Array|Map|u8|u16|u32|u64|u128|u256|i8|i16|i32|i64|i128|i256)$/;
+const BOOL_RE = /^(true|false)$/;
+
+function escHtml(s) {
+  return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+}
+
+function highlightZork(src) {
+  const tokenRe = /(#.*$)|("(?:\\.|[^"\\])*")|(@[a-zA-Z_][a-zA-Z0-9_]*)|(0x[0-9a-fA-F_]+|\b\d[\d_]*(?:\.\d+)?\b)|(\b[a-zA-Z_][a-zA-Z0-9_]*\b)/gm;
+  let out = "";
+  let last = 0;
+  let m;
+  while ((m = tokenRe.exec(src)) !== null) {
+    out += escHtml(src.slice(last, m.index));
+    const [full, cmt, str, attr, num, word] = m;
+    if (cmt) out += `<span class="tk-cmt">${escHtml(cmt)}</span>`;
+    else if (str) out += `<span class="tk-str">${escHtml(str)}</span>`;
+    else if (attr) out += `<span class="tk-attr">${escHtml(attr)}</span>`;
+    else if (num) out += `<span class="tk-num">${escHtml(num)}</span>`;
+    else if (word) {
+      if (KW_RE.test(word)) out += `<span class="tk-kw">${word}</span>`;
+      else if (CL_RE.test(word)) out += `<span class="tk-cl">${word}</span>`;
+      else if (TY_RE.test(word)) out += `<span class="tk-ty">${word}</span>`;
+      else if (BOOL_RE.test(word)) out += `<span class="tk-bool">${word}</span>`;
+      else out += escHtml(word);
+    } else {
+      out += escHtml(full);
+    }
+    last = tokenRe.lastIndex;
+  }
+  out += escHtml(src.slice(last));
+  return out + "\n";
+}
+
+function syncHighlight() {
+  highlightLayer.innerHTML = highlightZork(editor.value);
+}
 
 function log(msg, level = "info") {
   const el = document.createElement("div");
@@ -164,6 +205,7 @@ function log(msg, level = "info") {
 function updateLineNumbers() {
   const count = editor.value.split("\n").length;
   lineNumbers.textContent = Array.from({ length: count }, (_, i) => i + 1).join("\n");
+  syncHighlight();
 }
 
 function renderFiles() {
@@ -378,6 +420,8 @@ editor.addEventListener("keydown", (e) => {
 editor.addEventListener("input", updateLineNumbers);
 editor.addEventListener("scroll", () => {
   lineNumbers.scrollTop = editor.scrollTop;
+  highlightLayer.scrollTop = editor.scrollTop;
+  highlightLayer.scrollLeft = editor.scrollLeft;
 });
 
 $("compile-btn").onclick = compileCurrent;
