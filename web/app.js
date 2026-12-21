@@ -430,15 +430,28 @@ function addDeployedCard(name, addr, abi, contract) {
       sendBtn.onclick = async () => {
         try {
           const args = parseArgs();
+          const data = contract.interface.encodeFunctionData(fn.name, args);
+          // Pre-simulate via eth_call so we can display the actual return value alongside the tx receipt
+          let retPreview = "";
+          try {
+            const rawRet = await signer.call({ to: addr, data });
+            if (rawRet && rawRet !== "0x") {
+              retPreview = rawRet.length === 66
+                ? `return: ${BigInt(rawRet).toString()} (${rawRet})\n`
+                : `return: ${rawRet}\n`;
+            }
+          } catch (_) {}
+
           const tx = await contract[fn.name](...args);
           resultBox.className = "fn-result show";
-          resultBox.textContent = `tx: ${tx.hash}\nwaiting for confirmation…`;
+          resultBox.textContent = `${retPreview}tx: ${tx.hash}\nwaiting for confirmation…`;
           log(`Sent ${fn.name} → ${tx.hash}`, "ok");
           const receipt = await tx.wait();
           const logsCount = receipt.logs ? receipt.logs.length : 0;
+          const gasUsed = receipt.gasUsed ? receipt.gasUsed.toString() : "?";
           resultBox.className = "fn-result show ok";
-          resultBox.textContent = `tx: ${tx.hash}\nblock: ${receipt.blockNumber} | logs: ${logsCount}`;
-          log(`Confirmed ${fn.name} in block ${receipt.blockNumber} (${logsCount} log(s)) ✓`, "ok");
+          resultBox.textContent = `${retPreview}tx: ${tx.hash}\nblock: ${receipt.blockNumber} | gas: ${gasUsed} | logs: ${logsCount}`;
+          log(`Confirmed ${fn.name} in block ${receipt.blockNumber} (gas: ${gasUsed}, logs: ${logsCount})${retPreview ? " → " + retPreview.trim() : ""} ✓`, "ok");
         } catch (e) {
           resultBox.className = "fn-result show err";
           resultBox.textContent = `REVERTED: ${e.shortMessage || e.message}`;
