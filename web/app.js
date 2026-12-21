@@ -430,28 +430,44 @@ function addDeployedCard(name, addr, abi, contract) {
       sendBtn.onclick = async () => {
         try {
           const args = parseArgs();
-          const data = contract.interface.encodeFunctionData(fn.name, args);
-          // Pre-simulate via eth_call so we can display the actual return value alongside the tx receipt
-          let retPreview = "";
-          try {
-            const rawRet = await signer.call({ to: addr, data });
-            if (rawRet && rawRet !== "0x") {
-              retPreview = rawRet.length === 66
-                ? `return: ${BigInt(rawRet).toString()} (${rawRet})\n`
-                : `return: ${rawRet}\n`;
-            }
-          } catch (_) {}
-
           const tx = await contract[fn.name](...args);
           resultBox.className = "fn-result show";
-          resultBox.textContent = `${retPreview}tx: ${tx.hash}\nwaiting for confirmation…`;
+          resultBox.textContent = `tx: ${tx.hash}\nwaiting for confirmation…`;
           log(`Sent ${fn.name} → ${tx.hash}`, "ok");
           const receipt = await tx.wait();
           const logsCount = receipt.logs ? receipt.logs.length : 0;
           const gasUsed = receipt.gasUsed ? receipt.gasUsed.toString() : "?";
+
+          // Read REAL executed return value via debug_traceTransaction (same mechanism Remix uses on nodes that support it)
+          let tracedOutput = "";
+          try {
+            const trace = await provider.send("debug_traceTransaction", [tx.hash, {}]);
+            if (trace && trace.returnValue && trace.returnValue !== "") {
+              const hex = trace.returnValue.startsWith("0x") ? trace.returnValue : "0x" + trace.returnValue;
+              tracedOutput = hex.length === 66
+                ? `\noutput: ${BigInt(hex).toString()} (${hex})`
+                : `\noutput: ${hex}`;
+            }
+          } catch (_) {
+            // Public RPCs like Sepolia disable debug_traceTransaction
+          }
+
+          // Display actual on-chain emitted event logs from the mined receipt
+          let logsDetail = "";
+          if (receipt.logs && receipt.logs.length > 0) {
+            logsDetail = receipt.logs
+              .map((l, i) => `\nlog[${i}] topic0: ${l.topics[0] || "none"}${l.data && l.data !== "0x" ? ` data: ${l.data}` : ""}`)
+              .join("");
+          }
+
           resultBox.className = "fn-result show ok";
-          resultBox.textContent = `${retPreview}tx: ${tx.hash}\nblock: ${receipt.blockNumber} | gas: ${gasUsed} | logs: ${logsCount}`;
-          log(`Confirmed ${fn.name} in block ${receipt.blockNumber} (gas: ${gasUsed}, logs: ${logsCount})${retPreview ? " → " + retPreview.trim() : ""} ✓`, "ok");
+          resultBox.textContent =
+            `status: ${receipt.status === 1 ? "success" : "reverted"}\n` +
+            `tx: ${tx.hash}\n` +
+            `block: ${receipt.blockNumber} | gas: ${gasUsed} | logs: ${logsCount}` +
+            tracedOutput +
+            logsDetail;
+          log(`Confirmed ${fn.name} | block ${receipt.blockNumber} | gas ${gasUsed} | logs ${logsCount}${tracedOutput ? " | " + tracedOutput.trim() : ""}`, "ok");
         } catch (e) {
           resultBox.className = "fn-result show err";
           resultBox.textContent = `REVERTED: ${e.shortMessage || e.message}`;
