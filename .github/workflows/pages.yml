@@ -30,7 +30,7 @@ jobs:
           targets: wasm32-unknown-unknown
 
       - name: Install wasm-pack
-        run: curl https://rustwasm.github.io/wasm-pack/installer/init-wasm-pack.sh -sSf | sh
+        uses: taiki-e/install-action@wasm-pack
 
       - name: Build zork-wasm
         run: wasm-pack build crates/zork-wasm --target web --release --out-dir ../../web/pkg
