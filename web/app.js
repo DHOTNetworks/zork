@@ -304,7 +304,7 @@ function compileCurrent() {
 
   const abi = JSON.parse(res.abi);
   renderConstructor(abi);
-  log(`Compiled ${res.name} → ${res.bytes} bytes (${cancun ? "Cancun TLOAD/TSTORE" : "Shanghai PUSH0"}).`, "ok");
+  log(`Compiled ${res.name} → ${res.bytes} bytes (${cancun ? "Osaka TLOAD/TSTORE + CLZ" : "Shanghai PUSH0"}).`, "ok");
 }
 
 async function connectWallet() {

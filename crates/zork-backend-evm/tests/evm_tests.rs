@@ -100,8 +100,13 @@ fn assembles_direct_evm_bytecode_with_push0_no_solc() {
     let cancun = assemble(&[Op::Push0, Op::TStore, Op::Push0, Op::TLoad, Op::MCopy]);
     assert_eq!(cancun, vec![0x5f, 0x5d, 0x5f, 0x5c, 0x5e]);
 
-    // Verify Cancun transient-storage guard emits TLOAD (0x5c) and TSTORE (0x5d)
+    // Verify Cancun/Osaka transient-storage guard emits TLOAD (0x5c) and TSTORE (0x5d)
     let t_bytecode = zork_backend_evm::asm::assemble_mir_to_evm_with_options(&mir, true);
     assert!(t_bytecode.contains(&0x5c));
     assert!(t_bytecode.contains(&0x5d));
+
+    // Verify Osaka EIP-7939 CLZ (0x1e) opcode encoding & version enum
+    assert_eq!(assemble(&[Op::Clz]), vec![0x1e]);
+    assert!(zork_backend_evm::asm::EvmVersion::Osaka.uses_transient_guard());
+    assert!(!zork_backend_evm::asm::EvmVersion::Shanghai.uses_transient_guard());
 }

@@ -26,6 +26,8 @@ pub enum Op {
     And,
     Or,
     Shr,
+    /// EIP-7939 count leading zeros (Osaka)
+    Clz,
     CalldataLoad,
     CalldataSize,
     CodeSize,
@@ -94,6 +96,7 @@ impl Op {
             Op::And => out.push(0x16),
             Op::Or => out.push(0x17),
             Op::Shr => out.push(0x1c),
+            Op::Clz => out.push(0x1e),
             Op::Caller => out.push(0x33),
             Op::CalldataLoad => out.push(0x35),
             Op::CalldataSize => out.push(0x36),
@@ -236,6 +239,28 @@ fn emit_val_ops(
             ops.push(Op::SLoad);
         }
         MirValue::Str(_) => ops.push(Op::Push0),
+    }
+}
+
+/// Supported EVM hardfork targets (latest: Osaka).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EvmVersion {
+    Shanghai,
+    Cancun,
+    Osaka,
+}
+
+impl EvmVersion {
+    pub fn uses_transient_guard(self) -> bool {
+        matches!(self, EvmVersion::Cancun | EvmVersion::Osaka)
+    }
+
+    pub fn from_str_name(s: &str) -> Self {
+        match s.to_ascii_lowercase().as_str() {
+            "shanghai" => EvmVersion::Shanghai,
+            "cancun" => EvmVersion::Cancun,
+            _ => EvmVersion::Osaka,
+        }
     }
 }
 

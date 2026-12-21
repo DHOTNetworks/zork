@@ -110,7 +110,8 @@ fn main() {
                         i += 2;
                     }
                     "--evm-version" if i + 1 < args.len() => {
-                        evm_cancun = args[i + 1].eq_ignore_ascii_case("cancun");
+                        let ver = zork_backend_evm::asm::EvmVersion::from_str_name(&args[i + 1]);
+                        evm_cancun = ver.uses_transient_guard();
                         i += 2;
                     }
                     "-o" if i + 1 < args.len() => {
