@@ -262,8 +262,8 @@ html, body {
 .tk-cmt { color: #64748b; font-style: italic; }
 .tk-attr { color: #f472b6; }
 
-.inspector-pane { display: flex; flex-direction: column; background: var(--surface); overflow: hidden; }
-.tabs { display: flex; border-bottom: 1px solid var(--border); background: var(--surface); }
+.inspector-pane { display: flex; flex-direction: column; background: var(--surface); overflow: hidden; min-height: 0; }
+.tabs { display: flex; flex-shrink: 0; border-bottom: 1px solid var(--border); background: var(--surface); }
 .tab {
   flex: 1;
   padding: 12px 8px;
@@ -285,7 +285,7 @@ html, body {
   margin-left: 4px;
 }
 
-.tab-content { flex: 1; overflow: auto; padding: 14px; }
+.tab-content { flex: 1; min-height: 0; overflow: auto; padding: 14px; }
 .tab-view { display: none; }
 .tab-view.active { display: block; }
 .code-out {
@@ -316,7 +316,7 @@ html, body {
 .diag-loc { color: var(--muted); font-size: 10.5px; margin-top: 3px; }
 .empty-hint { color: var(--muted); font-size: 12px; }
 
-.console-panel { height: 170px; border-top: 1px solid var(--border); display: flex; flex-direction: column; background: var(--bg); }
+.console-panel { height: 180px; flex-shrink: 0; border-top: 1px solid var(--border); display: flex; flex-direction: column; background: var(--bg); }
 .console-log { flex: 1; overflow-y: auto; padding: 8px 10px; font-family: var(--mono); font-size: 11px; line-height: 1.5; }
 .log-info { color: var(--muted); }
 .log-ok { color: var(--ok); }
