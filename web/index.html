@@ -1,0 +1,101 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Zork Studio — Web3 Smart Contract IDE</title>
+  <link rel="icon" href="assets/zork-logo.svg" type="image/svg+xml" />
+  <link rel="stylesheet" href="style.css" />
+  <script src="https://cdn.jsdelivr.net/npm/ethers@6.13.4/dist/ethers.umd.min.js" defer></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <img src="assets/zork-logo.svg" alt="Zork" class="logo" />
+      <span class="brand-name">Zork <span class="brand-tag">Studio</span></span>
+      <span id="compiler-badge" class="badge badge-warn">Loading compiler…</span>
+    </div>
+    <div class="topbar-actions">
+      <label class="toggle" title="Use EIP-1153 TLOAD/TSTORE reentrancy guard (Cancun)">
+        <input type="checkbox" id="cancun-toggle" />
+        <span>Cancun (TLOAD/TSTORE)</span>
+      </label>
+      <span id="network-badge" class="badge badge-muted">No Wallet</span>
+      <button id="connect-btn" class="btn btn-secondary">Connect Wallet</button>
+      <button id="compile-btn" class="btn btn-primary">Compile (⌘↵)</button>
+    </div>
+  </header>
+
+  <main class="workspace">
+    <!-- Left Sidebar: Contracts + Deploy & Interact -->
+    <aside class="sidebar">
+      <section class="panel">
+        <div class="panel-header">
+          <span>CONTRACTS</span>
+          <button id="new-file-btn" class="icon-btn" title="New contract">+</button>
+        </div>
+        <ul id="file-list" class="file-list"></ul>
+      </section>
+
+      <section class="panel deploy-panel">
+        <div class="panel-header">
+          <span>DEPLOY &amp; RUN (EVM)</span>
+        </div>
+        <div class="deploy-body">
+          <div id="constructor-fields" class="field-group">
+            <div class="empty-hint">Compile a contract to render constructor inputs.</div>
+          </div>
+          <button id="deploy-btn" class="btn btn-accent full" disabled>Deploy to Connected Wallet</button>
+          <div id="deployed-list" class="deployed-list"></div>
+        </div>
+      </section>
+    </aside>
+
+    <!-- Center Pane: Code Editor -->
+    <section class="editor-pane">
+      <div class="editor-toolbar">
+        <span id="active-file" class="active-file">init_vault.zork</span>
+        <div class="toolbar-right">
+          <button id="copy-bin-btn" class="btn-ghost" disabled>Copy .bin</button>
+          <button id="dl-abi-btn" class="btn-ghost" disabled>Download .abi</button>
+          <span id="size-badge" class="badge badge-muted">0 B</span>
+        </div>
+      </div>
+      <div class="editor-wrap">
+        <pre id="line-numbers" class="line-numbers" aria-hidden="true">1</pre>
+        <textarea id="code-editor" spellcheck="false" autocomplete="off" autocapitalize="off"></textarea>
+      </div>
+    </section>
+
+    <!-- Right Pane: Inspector Tabs & Console -->
+    <section class="inspector-pane">
+      <div class="tabs">
+        <button class="tab active" data-tab="diagnostics">Diagnostics <span id="diag-count" class="pill">0</span></button>
+        <button class="tab" data-tab="bytecode">Bytecode</button>
+        <button class="tab" data-tab="abi">ABI</button>
+        <button class="tab" data-tab="yul">Yul IR</button>
+        <button class="tab" data-tab="solana">Solana IR</button>
+      </div>
+      <div class="tab-content">
+        <div id="tab-diagnostics" class="tab-view active">
+          <div class="empty-hint">Click Compile to run Zork safety checks (E0001–E0209).</div>
+        </div>
+        <pre id="tab-bytecode" class="tab-view code-out"></pre>
+        <pre id="tab-abi" class="tab-view code-out"></pre>
+        <pre id="tab-yul" class="tab-view code-out"></pre>
+        <pre id="tab-solana" class="tab-view code-out"></pre>
+      </div>
+
+      <div class="console-panel">
+        <div class="panel-header">
+          <span>CONSOLE</span>
+          <button id="clear-console-btn" class="icon-btn" title="Clear console">⌫</button>
+        </div>
+        <div id="console-log" class="console-log"></div>
+      </div>
+    </section>
+  </main>
+
+  <script type="module" src="app.js"></script>
+</body>
+</html>

@@ -3,6 +3,7 @@
 
 # Compiler outputs
 /out/
+/web/pkg/
 *.bin
 *.yul
 *.ll
