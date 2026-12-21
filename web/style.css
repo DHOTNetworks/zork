@@ -78,8 +78,10 @@ html, body {
 
 .workspace {
   display: grid;
-  grid-template-columns: 296px 1fr 410px;
+  grid-template-columns: 296px minmax(0, 1fr) 430px;
+  grid-template-rows: minmax(0, 1fr);
   height: calc(100vh - 52px);
+  overflow: hidden;
 }
 
 .sidebar {
@@ -87,6 +89,8 @@ html, body {
   border-right: 1px solid var(--border);
   display: flex;
   flex-direction: column;
+  min-height: 0;
+  min-width: 0;
   overflow-y: auto;
 }
 
@@ -186,7 +190,7 @@ html, body {
 .fn-result.ok { border-color: rgba(52, 211, 153, 0.35); color: var(--ok); background: rgba(52, 211, 153, 0.06); }
 .fn-result.err { border-color: rgba(248, 113, 113, 0.35); color: var(--danger); background: rgba(248, 113, 113, 0.06); }
 
-.editor-pane { display: flex; flex-direction: column; background: var(--bg); border-right: 1px solid var(--border); }
+.editor-pane { display: flex; flex-direction: column; background: var(--bg); border-right: 1px solid var(--border); min-height: 0; min-width: 0; overflow: hidden; }
 .editor-toolbar {
   height: 44px;
   display: flex;
@@ -266,15 +270,19 @@ html, body {
 .tabs { display: flex; flex-shrink: 0; border-bottom: 1px solid var(--border); background: var(--surface); }
 .tab {
   flex: 1;
-  padding: 12px 8px;
+  padding: 11px 6px;
   background: transparent;
   color: var(--muted);
   border: none;
   border-bottom: 2px solid transparent;
   cursor: pointer;
-  font-size: 11.5px;
+  font-size: 11px;
   font-weight: 600;
   white-space: nowrap;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
 }
 .tab.active { color: var(--cyan); border-bottom-color: var(--cyan); }
 .pill {
