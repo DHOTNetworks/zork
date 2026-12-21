@@ -78,7 +78,7 @@ html, body {
 
 .workspace {
   display: grid;
-  grid-template-columns: 260px 1fr 380px;
+  grid-template-columns: 296px 1fr 410px;
   height: calc(100vh - 52px);
 }
 
@@ -128,42 +128,71 @@ html, body {
 .file-item.active { background: rgba(0, 245, 212, 0.1); color: var(--cyan); }
 
 .deploy-panel { flex: 1; border-top: 1px solid var(--border); }
-.deploy-body { padding: 12px; display: flex; flex-direction: column; gap: 10px; }
-.field-group { display: flex; flex-direction: column; gap: 8px; }
-.field label { display: block; font-size: 11px; color: var(--muted); margin-bottom: 3px; font-family: var(--mono); }
+.deploy-body { padding: 14px; display: flex; flex-direction: column; gap: 14px; }
+.field-group { display: flex; flex-direction: column; gap: 10px; }
+.field label { display: block; font-size: 11px; color: var(--muted); margin-bottom: 4px; font-family: var(--mono); }
 .field input {
   width: 100%;
   background: var(--bg);
   color: var(--text);
   border: 1px solid var(--border);
-  border-radius: 5px;
-  padding: 6px 8px;
+  border-radius: 6px;
+  padding: 7px 10px;
   font-family: var(--mono);
   font-size: 12px;
 }
 .field input:focus { outline: none; border-color: var(--cyan); }
 
+.deployed-list { display: flex; flex-direction: column; gap: 12px; }
 .deployed-card {
   background: var(--bg);
   border: 1px solid var(--border);
   border-radius: 8px;
-  padding: 10px;
+  padding: 12px;
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 10px;
 }
-.deployed-title { font-weight: 700; color: var(--cyan); font-size: 12px; }
-.deployed-addr { font-family: var(--mono); font-size: 11px; color: var(--muted); word-break: break-all; }
-.fn-card { border-top: 1px solid var(--border); padding-top: 8px; display: flex; flex-direction: column; gap: 6px; }
-.fn-name { font-family: var(--mono); font-size: 11px; color: var(--sky); }
+.deployed-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.deployed-title { font-weight: 700; color: var(--cyan); font-size: 12.5px; }
+.deployed-addr { font-family: var(--mono); font-size: 11px; color: var(--muted); word-break: break-all; line-height: 1.4; }
+.fn-card { border-top: 1px solid var(--border); padding-top: 10px; display: flex; flex-direction: column; gap: 8px; }
+.fn-name { font-family: var(--mono); font-size: 11.5px; color: var(--sky); font-weight: 600; }
+.fn-input {
+  width: 100%;
+  background: var(--surface);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  padding: 6px 8px;
+  font-family: var(--mono);
+  font-size: 11.5px;
+}
+.fn-input:focus { outline: none; border-color: var(--sky); }
+.fn-result {
+  font-family: var(--mono);
+  font-size: 11px;
+  line-height: 1.45;
+  padding: 6px 8px;
+  border-radius: 5px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  color: var(--muted);
+  word-break: break-all;
+  white-space: pre-wrap;
+  display: none;
+}
+.fn-result.show { display: block; }
+.fn-result.ok { border-color: rgba(52, 211, 153, 0.35); color: var(--ok); background: rgba(52, 211, 153, 0.06); }
+.fn-result.err { border-color: rgba(248, 113, 113, 0.35); color: var(--danger); background: rgba(248, 113, 113, 0.06); }
 
 .editor-pane { display: flex; flex-direction: column; background: var(--bg); border-right: 1px solid var(--border); }
 .editor-toolbar {
-  height: 38px;
+  height: 44px;
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 0 12px;
+  padding: 0 16px;
   background: var(--surface);
   border-bottom: 1px solid var(--border);
 }
@@ -237,25 +266,26 @@ html, body {
 .tabs { display: flex; border-bottom: 1px solid var(--border); background: var(--surface); }
 .tab {
   flex: 1;
-  padding: 10px 6px;
+  padding: 12px 8px;
   background: transparent;
   color: var(--muted);
   border: none;
   border-bottom: 2px solid transparent;
   cursor: pointer;
-  font-size: 11px;
+  font-size: 11.5px;
   font-weight: 600;
+  white-space: nowrap;
 }
 .tab.active { color: var(--cyan); border-bottom-color: var(--cyan); }
 .pill {
   background: var(--surface-2);
-  padding: 1px 5px;
+  padding: 1px 6px;
   border-radius: 999px;
   font-size: 10px;
-  margin-left: 3px;
+  margin-left: 4px;
 }
 
-.tab-content { flex: 1; overflow: auto; padding: 10px; }
+.tab-content { flex: 1; overflow: auto; padding: 14px; }
 .tab-view { display: none; }
 .tab-view.active { display: block; }
 .code-out {

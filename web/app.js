@@ -353,41 +353,103 @@ async function deployContract() {
 function addDeployedCard(name, addr, abi, contract) {
   const card = document.createElement("div");
   card.className = "deployed-card";
-  card.innerHTML = `<div class="deployed-title">${name}</div><div class="deployed-addr">${addr}</div>`;
+
+  const head = document.createElement("div");
+  head.className = "deployed-head";
+  head.innerHTML = `<span class="deployed-title">${name}</span>`;
+  const copyAddr = document.createElement("button");
+  copyAddr.className = "btn-ghost";
+  copyAddr.textContent = "Copy";
+  copyAddr.onclick = async () => {
+    await navigator.clipboard.writeText(addr);
+    log(`Copied contract address ${addr}`, "ok");
+  };
+  head.appendChild(copyAddr);
+  card.appendChild(head);
+
+  const addrEl = document.createElement("div");
+  addrEl.className = "deployed-addr";
+  addrEl.textContent = addr;
+  card.appendChild(addrEl);
+
   abi
     .filter((x) => x.type === "function")
     .forEach((fn) => {
       const wrap = document.createElement("div");
       wrap.className = "fn-card";
-      wrap.innerHTML = `<div class="fn-name">${fn.name}(${fn.inputs.map((i) => i.type).join(", ")})</div>`;
+      wrap.innerHTML = `<div class="fn-name">${fn.name}(${fn.inputs.map((i) => `${i.name}: ${i.type}`).join(", ")})</div>`;
       const argInputs = fn.inputs.map((inp) => {
         const el = document.createElement("input");
+        el.className = "fn-input";
         el.placeholder = `${inp.name}: ${inp.type}`;
         el.value = inp.type === "bytes32" ? "0x" + "0".repeat(64) : "";
-        el.style.cssText =
-          "width:100%;background:#0f1526;color:#e2e8f0;border:1px solid #1f2a44;border-radius:4px;padding:4px 6px;font-family:monospace;font-size:11px;";
         wrap.appendChild(el);
         return { el, type: inp.type };
       });
-      const btn = document.createElement("button");
-      btn.className = "btn btn-secondary";
-      btn.textContent = `Call ${fn.name}`;
-      btn.onclick = async () => {
+
+      const resultBox = document.createElement("div");
+      resultBox.className = "fn-result";
+
+      const btnRow = document.createElement("div");
+      btnRow.style.cssText = "display:flex;gap:6px;";
+
+      const callStaticBtn = document.createElement("button");
+      callStaticBtn.className = "btn btn-ghost";
+      callStaticBtn.style.flex = "1";
+      callStaticBtn.textContent = "Call (read)";
+
+      const sendBtn = document.createElement("button");
+      sendBtn.className = "btn btn-secondary";
+      sendBtn.style.flex = "1";
+      sendBtn.textContent = `Transact`;
+
+      const parseArgs = () =>
+        argInputs.map(({ el, type }) =>
+          type.startsWith("uint") ? BigInt(el.value.trim() || "0") : el.value.trim()
+        );
+
+      callStaticBtn.onclick = async () => {
         try {
-          const args = argInputs.map(({ el, type }) =>
-            type.startsWith("uint") ? BigInt(el.value.trim() || "0") : el.value.trim()
-          );
-          const tx = await contract[fn.name](...args);
-          log(`Sent ${fn.name} → ${tx.hash || tx}`, "ok");
-          if (tx.wait) {
-            await tx.wait();
-            log(`Confirmed ${fn.name} ✓`, "ok");
-          }
+          const args = parseArgs();
+          const data = contract.interface.encodeFunctionData(fn.name, args);
+          const rawRet = await signer.call({ to: addr, data });
+          const text =
+            rawRet && rawRet !== "0x"
+              ? `raw: ${rawRet}\ndec: ${rawRet.length === 66 ? BigInt(rawRet).toString() : rawRet}`
+              : "0x (empty return / success)";
+          resultBox.className = "fn-result show ok";
+          resultBox.textContent = text;
+          log(`Call ${fn.name} → ${rawRet || "0x"}`, "ok");
         } catch (e) {
+          resultBox.className = "fn-result show err";
+          resultBox.textContent = `REVERTED: ${e.shortMessage || e.message}`;
           log(`Call ${fn.name} reverted: ${e.shortMessage || e.message}`, "err");
         }
       };
-      wrap.appendChild(btn);
+
+      sendBtn.onclick = async () => {
+        try {
+          const args = parseArgs();
+          const tx = await contract[fn.name](...args);
+          resultBox.className = "fn-result show";
+          resultBox.textContent = `tx: ${tx.hash}\nwaiting for confirmation…`;
+          log(`Sent ${fn.name} → ${tx.hash}`, "ok");
+          const receipt = await tx.wait();
+          const logsCount = receipt.logs ? receipt.logs.length : 0;
+          resultBox.className = "fn-result show ok";
+          resultBox.textContent = `tx: ${tx.hash}\nblock: ${receipt.blockNumber} | logs: ${logsCount}`;
+          log(`Confirmed ${fn.name} in block ${receipt.blockNumber} (${logsCount} log(s)) ✓`, "ok");
+        } catch (e) {
+          resultBox.className = "fn-result show err";
+          resultBox.textContent = `REVERTED: ${e.shortMessage || e.message}`;
+          log(`Transact ${fn.name} reverted: ${e.shortMessage || e.message}`, "err");
+        }
+      };
+
+      btnRow.appendChild(callStaticBtn);
+      btnRow.appendChild(sendBtn);
+      wrap.appendChild(btnRow);
+      wrap.appendChild(resultBox);
       card.appendChild(wrap);
     });
   $("deployed-list").prepend(card);
