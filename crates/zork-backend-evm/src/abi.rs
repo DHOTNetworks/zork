@@ -1,8 +1,8 @@
 //! Deterministic EVM storage slot layout and real Ethereum Keccak-256 ABI selectors.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
-use zork_ir::mir::{MirModule, MirType};
+use zork_ir::mir::{MirFunction, MirModule, MirStmt, MirTerminator, MirType, MirValue};
 
 /// Slot 0 is always reserved for the compiler-managed reentrancy guard.
 pub const REENTRANCY_GUARD_SLOT: u64 = 0;
@@ -10,22 +10,139 @@ pub const REENTRANCY_GUARD_SLOT: u64 = 0;
 #[derive(Debug, Clone)]
 pub struct StorageLayout {
     pub slots: HashMap<String, u64>,
+    pub record_names: HashSet<String>,
     pub next_slot: u64,
 }
 
 impl StorageLayout {
     pub fn from_mir(mir: &MirModule) -> Self {
-        let mut slots = HashMap::new();
-        let mut next_slot = 1u64;
-        for func in &mir.functions {
-            for (name, ty, _) in &func.params {
-                if matches!(ty, MirType::Record(_)) && !slots.contains_key(name) {
-                    slots.insert(name.clone(), next_slot);
-                    next_slot += 1;
+        let mut layout = Self {
+            slots: HashMap::new(),
+            record_names: HashSet::new(),
+            next_slot: 1u64,
+        };
+        if let Some(init) = &mir.init {
+            for (_, ty, _) in &init.params {
+                if let MirType::Record(r) = ty {
+                    layout.record_names.insert(r.clone());
                 }
             }
         }
-        Self { slots, next_slot }
+        for func in &mir.functions {
+            for (name, ty, _) in &func.params {
+                if let MirType::Record(r) = ty {
+                    layout.record_names.insert(r.clone());
+                    if !layout.slots.contains_key(name) {
+                        layout.slots.insert(name.clone(), layout.next_slot);
+                        layout.next_slot += 1;
+                    }
+                }
+            }
+        }
+        // Preallocate field slots deterministically (init first, then runtime)
+        // so Yul and native EVM bytecode always share identical storage layouts.
+        if let Some(init) = &mir.init {
+            layout.preallocate_fn(init);
+        }
+        for func in &mir.functions {
+            layout.preallocate_fn(func);
+        }
+        layout
+    }
+
+    pub fn record_params_of(func: &MirFunction) -> HashMap<String, String> {
+        let mut map = HashMap::new();
+        for (name, ty, _) in &func.params {
+            if let MirType::Record(r) = ty {
+                map.insert(name.clone(), r.clone());
+            }
+        }
+        map
+    }
+
+    fn preallocate_fn(&mut self, func: &MirFunction) {
+        let rec_params = Self::record_params_of(func);
+        if let Some(auth) = &func.auth_check {
+            self.preallocate_val(auth, &rec_params);
+        }
+        if func.automated {
+            self.slot_of_field(&func.name, "last_run");
+        }
+        if let Some(iv) = &func.automated_interval {
+            self.preallocate_val(iv, &rec_params);
+        }
+        for bb in &func.blocks {
+            for stmt in &bb.stmts {
+                match stmt {
+                    MirStmt::Require { cond, .. } => self.preallocate_val(cond, &rec_params),
+                    MirStmt::Assign { target, value } => {
+                        self.preallocate_val(target, &rec_params);
+                        self.preallocate_val(value, &rec_params);
+                    }
+                    MirStmt::CheckedBinOp { dst, lhs, rhs, .. } => {
+                        self.preallocate_val(lhs, &rec_params);
+                        self.preallocate_val(rhs, &rec_params);
+                        self.slot_of_field(&func.name, dst);
+                    }
+                    MirStmt::Transfer { amount, from, to } => {
+                        self.preallocate_val(amount, &rec_params);
+                        self.preallocate_res(from, &rec_params);
+                        self.preallocate_res(to, &rec_params);
+                    }
+                    MirStmt::Mint { amount, to } => {
+                        self.preallocate_val(amount, &rec_params);
+                        self.preallocate_res(to, &rec_params);
+                    }
+                    MirStmt::Burn { amount, from } => {
+                        self.preallocate_val(amount, &rec_params);
+                        self.preallocate_res(from, &rec_params);
+                    }
+                    _ => {}
+                }
+            }
+            if let MirTerminator::Return(Some(v)) = &bb.terminator {
+                self.preallocate_val(v, &rec_params);
+            }
+        }
+    }
+
+    fn preallocate_res(&mut self, val: &MirValue, rec_params: &HashMap<String, String>) {
+        match val {
+            MirValue::Local(n) => {
+                let base = rec_params.get(n).map(|s| s.as_str()).unwrap_or(n.as_str());
+                self.slot_of_field(base, "amount");
+            }
+            MirValue::Field { base, field } => {
+                let key = rec_params.get(base).map(|s| s.as_str()).unwrap_or(base.as_str());
+                self.slot_of_field(key, field);
+            }
+            other => self.preallocate_val(other, rec_params),
+        }
+    }
+
+    fn preallocate_val(&mut self, val: &MirValue, rec_params: &HashMap<String, String>) {
+        match val {
+            MirValue::Field { base, field } => {
+                let key = rec_params.get(base).map(|s| s.as_str()).unwrap_or(base.as_str());
+                self.slot_of_field(key, field);
+            }
+            MirValue::Index { base, index } => {
+                self.preallocate_val(base, rec_params);
+                self.preallocate_val(index, rec_params);
+            }
+            MirValue::MapLiteral(entries) => {
+                for (k, v) in entries {
+                    self.preallocate_val(k, rec_params);
+                    self.preallocate_val(v, rec_params);
+                }
+            }
+            MirValue::Not(inner) => self.preallocate_val(inner, rec_params),
+            MirValue::Binary { lhs, rhs, .. } => {
+                self.preallocate_val(lhs, rec_params);
+                self.preallocate_val(rhs, rec_params);
+            }
+            _ => {}
+        }
     }
 
     pub fn slot_of(&self, key: &str) -> u64 {
@@ -57,6 +174,7 @@ pub fn abi_type_name(ty: &MirType) -> String {
         MirType::Bytes => "bytes".to_string(),
         MirType::List(elem) => format!("{}[]", abi_type_name(elem)),
         MirType::Array { elem, len } => format!("{}[{len}]", abi_type_name(elem)),
+        MirType::Map { .. } => "bytes32".to_string(),
         MirType::Record(_) => "bytes32".to_string(),
         MirType::Unit => "".to_string(),
     }
@@ -66,6 +184,17 @@ pub fn abi_type_name(ty: &MirType) -> String {
 pub fn function_selector(signature: &str) -> u32 {
     let hash = keccak256(signature.as_bytes());
     u32::from_be_bytes([hash[0], hash[1], hash[2], hash[3]])
+}
+
+/// Canonical Ethereum event signature `Event(type1,type2,...)`.
+/// Falls back to `event_name` when no declaration is present in `mir.events`.
+pub fn event_signature(event_name: &str, mir: &MirModule) -> String {
+    if let Some(ev) = mir.events.iter().find(|e| e.name == event_name) {
+        let param_tys: Vec<String> = ev.params.iter().map(|(_, t)| abi_type_name(t)).collect();
+        format!("{event_name}({})", param_tys.join(","))
+    } else {
+        event_name.to_string()
+    }
 }
 
 /// Standard Ethereum 32-byte event topic: `keccak256(signature)`.

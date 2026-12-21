@@ -8,7 +8,7 @@ use std::collections::HashMap;
 
 use zork_ir::mir::{MirBinOp, MirModule, MirStmt, MirTerminator, MirType, MirValue};
 
-use crate::abi::{abi_type_name, function_selector, StorageLayout, REENTRANCY_GUARD_SLOT};
+use crate::abi::{abi_type_name, event_signature, event_topic, function_selector, StorageLayout, REENTRANCY_GUARD_SLOT};
 
 /// Latest EVM opcode subset (includes Shanghai `PUSH0` and Cancun `TLOAD`/`TSTORE`/`MCOPY`).
 #[derive(Debug, Clone)]
@@ -28,6 +28,7 @@ pub enum Op {
     Shr,
     /// EIP-7939 count leading zeros (Osaka)
     Clz,
+    Keccak256,
     CalldataLoad,
     CalldataSize,
     CodeSize,
@@ -97,6 +98,7 @@ impl Op {
             Op::Or => out.push(0x17),
             Op::Shr => out.push(0x1c),
             Op::Clz => out.push(0x1e),
+            Op::Keccak256 => out.push(0x20),
             Op::Caller => out.push(0x33),
             Op::CalldataLoad => out.push(0x35),
             Op::CalldataSize => out.push(0x36),
@@ -191,18 +193,277 @@ fn push_u64(v: u64) -> Op {
     }
 }
 
-fn push_decimal(s: &str) -> Op {
-    if let Ok(v) = s.parse::<u64>() {
-        push_u64(v)
+fn push_bytes_trimmed(bytes: &[u8]) -> Op {
+    let first_nz = match bytes.iter().position(|&b| b != 0) {
+        Some(i) => i,
+        None => return Op::Push0,
+    };
+    let trimmed = &bytes[first_nz..];
+    if trimmed.len() == 1 {
+        Op::Push1(trimmed[0])
+    } else if trimmed.len() == 2 {
+        Op::Push2(u16::from_be_bytes([trimmed[0], trimmed[1]]))
+    } else if trimmed.len() <= 32 {
+        Op::PushBytes(trimmed.to_vec())
     } else {
-        Op::Push0
+        Op::PushBytes(trimmed[trimmed.len() - 32..].to_vec())
+    }
+}
+
+fn push_decimal(s: &str) -> Op {
+    if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+        let mut h = hex.replace('_', "");
+        if h.is_empty() {
+            return Op::Push0;
+        }
+        if h.len() % 2 == 1 {
+            h.insert(0, '0');
+        }
+        let mut bytes = Vec::with_capacity(h.len() / 2);
+        for chunk in h.as_bytes().chunks(2) {
+            if let Ok(pair) = std::str::from_utf8(chunk) {
+                if let Ok(b) = u8::from_str_radix(pair, 16) {
+                    bytes.push(b);
+                } else {
+                    return Op::Push0;
+                }
+            }
+        }
+        return push_bytes_trimmed(&bytes);
+    }
+    let clean = s.replace('_', "");
+    if let Ok(v) = clean.parse::<u64>() {
+        return push_u64(v);
+    }
+    // Parse arbitrary decimal integer up to 256 bits (big-endian 32 bytes).
+    if clean.is_empty() || !clean.bytes().all(|b| b.is_ascii_digit()) {
+        return Op::Push0;
+    }
+    let mut acc = [0u8; 32];
+    for ch in clean.bytes() {
+        let digit = (ch - b'0') as u16;
+        let mut carry = digit;
+        for byte in acc.iter_mut().rev() {
+            let val = (*byte as u16) * 10 + carry;
+            *byte = (val & 0xff) as u8;
+            carry = val >> 8;
+        }
+    }
+    push_bytes_trimmed(&acc)
+}
+
+struct ValEnv<'a> {
+    param_offsets: &'a HashMap<String, u64>,
+    local_slots: &'a HashMap<String, u64>,
+    locals_in_memory: bool,
+    rec_params: &'a HashMap<String, String>,
+    scratch_off: u64,
+    in_init: bool,
+    label_counter: &'a mut usize,
+}
+
+/// Pops `[..., key, base_slot]` and pushes `keccak256(abi.encode(key, base_slot))`
+/// using `mem[scratch_off..scratch_off+64]`.
+fn emit_map_slot_ops(scratch_off: u64, ops: &mut Vec<Op>) {
+    ops.push(push_u64(scratch_off + 32));
+    ops.push(Op::MStore);
+    ops.push(push_u64(scratch_off));
+    ops.push(Op::MStore);
+    ops.push(Op::Push1(64));
+    ops.push(push_u64(scratch_off));
+    ops.push(Op::Keccak256);
+}
+
+fn emit_target_slot_ops(
+    val: &MirValue,
+    env: &mut ValEnv<'_>,
+    layout: &mut StorageLayout,
+    ops: &mut Vec<Op>,
+) {
+    match val {
+        MirValue::Index { base, index } => {
+            emit_target_slot_ops(base, env, layout, ops);
+            emit_val_ops(index, env, layout, ops);
+            ops.push(Op::Swap1);
+            emit_map_slot_ops(env.scratch_off, ops);
+        }
+        MirValue::Field { base, field } => {
+            if let Some(rec_name) = env.rec_params.get(base).cloned() {
+                let base_slot = layout.slot_of_field(&rec_name, field);
+                if let Some(&off) = env.param_offsets.get(base) {
+                    ops.push(push_u64(off));
+                    ops.push(if env.in_init { Op::MLoad } else { Op::CalldataLoad });
+                } else {
+                    ops.push(Op::Push0);
+                }
+                ops.push(push_u64(base_slot));
+                emit_map_slot_ops(env.scratch_off, ops);
+            } else if env.in_init && layout.record_names.contains(base) {
+                let base_slot = layout.slot_of_field(base, field);
+                ops.push(Op::Push0);
+                ops.push(push_u64(base_slot));
+                emit_map_slot_ops(env.scratch_off, ops);
+            } else {
+                let slot = layout.slot_of_field(base, field);
+                ops.push(push_u64(slot));
+            }
+        }
+        MirValue::Local(n) => {
+            let slot = env.local_slots.get(n).copied().unwrap_or_else(|| layout.slot_of(n));
+            ops.push(push_u64(slot));
+        }
+        _ => ops.push(Op::Push1(1)),
+    }
+}
+
+fn emit_res_slot_ops(
+    val: &MirValue,
+    env: &mut ValEnv<'_>,
+    layout: &mut StorageLayout,
+    ops: &mut Vec<Op>,
+) {
+    match val {
+        MirValue::Local(n) => {
+            if let Some(rec_name) = env.rec_params.get(n).cloned() {
+                let base_slot = layout.slot_of_field(&rec_name, "amount");
+                if let Some(&off) = env.param_offsets.get(n) {
+                    ops.push(push_u64(off));
+                    ops.push(if env.in_init { Op::MLoad } else { Op::CalldataLoad });
+                } else {
+                    ops.push(Op::Push0);
+                }
+                ops.push(push_u64(base_slot));
+                emit_map_slot_ops(env.scratch_off, ops);
+            } else {
+                ops.push(push_u64(layout.slot_of_field(n, "amount")));
+            }
+        }
+        MirValue::Field { .. } | MirValue::Index { .. } => {
+            emit_target_slot_ops(val, env, layout, ops);
+        }
+        _ => ops.push(Op::Push1(1)),
+    }
+}
+
+impl<'a> ValEnv<'a> {
+    fn revert_label(&self) -> &'static str {
+        if self.in_init {
+            "init_revert"
+        } else {
+            "revert_err"
+        }
+    }
+}
+
+fn emit_binop_ops(
+    op: MirBinOp,
+    lhs: &MirValue,
+    rhs: &MirValue,
+    env: &mut ValEnv<'_>,
+    layout: &mut StorageLayout,
+    ops: &mut Vec<Op>,
+) {
+    emit_val_ops(rhs, env, layout, ops);
+    emit_val_ops(lhs, env, layout, ops);
+    // Stack top: [..., rhs, lhs]
+    let rev = env.revert_label();
+    match op {
+        MirBinOp::Add => {
+            ops.push(Op::Add);
+            ops.push(Op::Dup1);
+            emit_val_ops(lhs, env, layout, ops);
+            ops.push(Op::Swap1);
+            ops.push(Op::Lt);
+            ops.push(Op::PushLabel(rev));
+            ops.push(Op::JumpI);
+        }
+        MirBinOp::Sub => {
+            ops.push(Op::Dup2);
+            ops.push(Op::Dup2);
+            ops.push(Op::Lt);
+            ops.push(Op::PushLabel(rev));
+            ops.push(Op::JumpI);
+            ops.push(Op::Sub);
+        }
+        MirBinOp::Mul => {
+            let id = *env.label_counter;
+            *env.label_counter += 1;
+            let ok_label = format!("mul_ok_{id}");
+            ops.push(Op::Dup2);
+            ops.push(Op::Dup2);
+            ops.push(Op::Mul);
+            ops.push(Op::Dup2);
+            ops.push(Op::IsZero);
+            ops.push(Op::PushLabelDyn(ok_label.clone()));
+            ops.push(Op::JumpI);
+            ops.push(Op::Dup1);
+            ops.push(Op::Dup3);
+            ops.push(Op::Swap1);
+            ops.push(Op::Div);
+            ops.push(Op::Dup4);
+            ops.push(Op::Eq);
+            ops.push(Op::IsZero);
+            ops.push(Op::PushLabel(rev));
+            ops.push(Op::JumpI);
+            ops.push(Op::LabelDyn(ok_label));
+            ops.push(Op::JumpDest);
+            ops.push(Op::Swap1);
+            ops.push(Op::Pop);
+            ops.push(Op::Swap1);
+            ops.push(Op::Pop);
+        }
+        MirBinOp::Div => {
+            ops.push(Op::Dup2);
+            ops.push(Op::IsZero);
+            ops.push(Op::PushLabel(rev));
+            ops.push(Op::JumpI);
+            ops.push(Op::Div);
+        }
+        MirBinOp::Rem => {
+            ops.push(Op::Dup2);
+            ops.push(Op::IsZero);
+            ops.push(Op::PushLabel(rev));
+            ops.push(Op::JumpI);
+            ops.push(Op::Mod);
+        }
+        MirBinOp::Eq => ops.push(Op::Eq),
+        MirBinOp::NotEq => {
+            ops.push(Op::Eq);
+            ops.push(Op::IsZero);
+        }
+        MirBinOp::Lt => ops.push(Op::Lt),
+        MirBinOp::LtEq => {
+            ops.push(Op::Gt);
+            ops.push(Op::IsZero);
+        }
+        MirBinOp::Gt => ops.push(Op::Gt),
+        MirBinOp::GtEq => {
+            ops.push(Op::Lt);
+            ops.push(Op::IsZero);
+        }
+        MirBinOp::And => {
+            ops.push(Op::IsZero);
+            ops.push(Op::IsZero);
+            ops.push(Op::Swap1);
+            ops.push(Op::IsZero);
+            ops.push(Op::IsZero);
+            ops.push(Op::And);
+        }
+        MirBinOp::Or => {
+            ops.push(Op::IsZero);
+            ops.push(Op::IsZero);
+            ops.push(Op::Swap1);
+            ops.push(Op::IsZero);
+            ops.push(Op::IsZero);
+            ops.push(Op::Or);
+        }
     }
 }
 
 /// Emits a value expression onto the top of the EVM stack.
 fn emit_val_ops(
     val: &MirValue,
-    param_offsets: &HashMap<String, u64>,
+    env: &mut ValEnv<'_>,
     layout: &mut StorageLayout,
     ops: &mut Vec<Op>,
 ) {
@@ -213,32 +474,34 @@ fn emit_val_ops(
         MirValue::Caller | MirValue::Owner => ops.push(Op::Caller),
         MirValue::Local(n) if n == "expr" => ops.push(Op::Push1(1)),
         MirValue::Local(n) => {
-            if let Some(&off) = param_offsets.get(n) {
+            if let Some(&off) = env.param_offsets.get(n) {
                 ops.push(push_u64(off));
-                ops.push(Op::CalldataLoad);
+                ops.push(if env.in_init { Op::MLoad } else { Op::CalldataLoad });
+            } else if let Some(&slot) = env.local_slots.get(n) {
+                ops.push(push_u64(slot));
+                ops.push(if env.locals_in_memory { Op::MLoad } else { Op::SLoad });
             } else {
                 let slot = layout.slot_of(n);
                 ops.push(push_u64(slot));
                 ops.push(Op::SLoad);
             }
         }
-        MirValue::Field { base, field } => {
-            let slot = layout.slot_of_field(base, field);
-            ops.push(push_u64(slot));
+        MirValue::Field { .. } | MirValue::Index { .. } => {
+            emit_target_slot_ops(val, env, layout, ops);
             ops.push(Op::SLoad);
         }
-        MirValue::Index { base, index } => {
-            let base_slot = match base.as_ref() {
-                MirValue::Field { base: b, field: f } => layout.slot_of_field(b, f),
-                MirValue::Local(n) => layout.slot_of(n),
-                _ => 1,
-            };
-            emit_val_ops(index, param_offsets, layout, ops);
-            ops.push(push_u64(base_slot));
-            ops.push(Op::Add);
-            ops.push(Op::SLoad);
+        MirValue::MapLiteral(_) => ops.push(Op::Push0),
+        MirValue::Not(inner) => {
+            emit_val_ops(inner, env, layout, ops);
+            ops.push(Op::IsZero);
         }
-        MirValue::Str(_) => ops.push(Op::Push0),
+        MirValue::Binary { op, lhs, rhs } => {
+            emit_binop_ops(*op, lhs, rhs, env, layout, ops);
+        }
+        MirValue::Str(s) => {
+            let hash = crate::abi::keccak256(s.as_bytes());
+            ops.push(push_bytes_trimmed(&hash));
+        }
     }
 }
 
@@ -318,19 +581,23 @@ pub fn assemble_mir_to_evm_with_options(mir: &MirModule, use_transient_guard: bo
     rt.push(Op::Jump);
 
     // Function bodies
+    let mut rt_label_counter = 0usize;
     for (idx, func) in mir.functions.iter().enumerate() {
         rt.push(Op::LabelDyn(format!("fn_{idx}")));
         rt.push(Op::JumpDest);
         rt.push(Op::Pop); // pop selector
 
         // Reentrancy guard enter (slot 0 — SLOAD/SSTORE by default, TLOAD/TSTORE for Cancun EIP-1153)
-        rt.push(push_u64(REENTRANCY_GUARD_SLOT));
-        rt.push(if use_transient_guard { Op::TLoad } else { Op::SLoad });
-        rt.push(Op::PushLabel("revert_err"));
-        rt.push(Op::JumpI);
-        rt.push(Op::Push1(1));
-        rt.push(push_u64(REENTRANCY_GUARD_SLOT));
-        rt.push(if use_transient_guard { Op::TStore } else { Op::SStore });
+        // Skip for read-only views so STATICCALL never attempts a state write.
+        if func.is_action {
+            rt.push(push_u64(REENTRANCY_GUARD_SLOT));
+            rt.push(if use_transient_guard { Op::TLoad } else { Op::SLoad });
+            rt.push(Op::PushLabel("revert_err"));
+            rt.push(Op::JumpI);
+            rt.push(Op::Push1(1));
+            rt.push(push_u64(REENTRANCY_GUARD_SLOT));
+            rt.push(if use_transient_guard { Op::TStore } else { Op::SStore });
+        }
 
         // Calldata bounds check
         let min_size = (4 + func.params.len() * 32) as u64;
@@ -347,6 +614,19 @@ pub fn assemble_mir_to_evm_with_options(mir: &MirModule, use_transient_guard: bo
         for (i, (pname, _, _)) in func.params.iter().enumerate() {
             param_offsets.insert(pname.clone(), (4 + i * 32) as u64);
         }
+        let mut local_slots: HashMap<String, u64> = HashMap::new();
+        let locals_in_memory = !func.is_action;
+        let mut next_local_mem: u64 = 0x80;
+        let rec_params = StorageLayout::record_params_of(func);
+        let mut env = ValEnv {
+            param_offsets: &param_offsets,
+            local_slots: &local_slots,
+            locals_in_memory,
+            rec_params: &rec_params,
+            scratch_off: 0,
+            in_init: false,
+            label_counter: &mut rt_label_counter,
+        };
 
         // Mandatory auth check + zero-address bypass guard
         if let Some(auth) = &func.auth_check {
@@ -359,7 +639,7 @@ pub fn assemble_mir_to_evm_with_options(mir: &MirModule, use_transient_guard: bo
                     rt.push(Op::PushLabel("revert_err"));
                     rt.push(Op::JumpI);
                     // if iszero(eq(caller(), expected)) revert
-                    emit_val_ops(other, &param_offsets, &mut layout, &mut rt);
+                    emit_val_ops(other, &mut env, &mut layout, &mut rt);
                     rt.push(Op::Caller);
                     rt.push(Op::Eq);
                     rt.push(Op::IsZero);
@@ -378,7 +658,19 @@ pub fn assemble_mir_to_evm_with_options(mir: &MirModule, use_transient_guard: bo
             rt.push(Op::Lt);
             rt.push(Op::PushLabel("revert_err"));
             rt.push(Op::JumpI);
-            rt.push(Op::Timestamp);
+            if let Some(iv) = &func.automated_interval {
+                emit_val_ops(iv, &mut env, &mut layout, &mut rt);
+                rt.push(Op::Timestamp);
+                rt.push(Op::Add);
+                rt.push(Op::Dup1);
+                rt.push(Op::Timestamp);
+                rt.push(Op::Swap1);
+                rt.push(Op::Lt);
+                rt.push(Op::PushLabel("revert_err"));
+                rt.push(Op::JumpI);
+            } else {
+                rt.push(Op::Timestamp);
+            }
             rt.push(push_u64(last_slot));
             rt.push(Op::SStore);
         }
@@ -388,200 +680,126 @@ pub fn assemble_mir_to_evm_with_options(mir: &MirModule, use_transient_guard: bo
             for stmt in &bb.stmts {
                 match stmt {
                     MirStmt::Require { cond, .. } => {
-                        emit_val_ops(cond, &param_offsets, &mut layout, &mut rt);
+                        emit_val_ops(cond, &mut env, &mut layout, &mut rt);
                         rt.push(Op::IsZero);
                         rt.push(Op::PushLabel("revert_err"));
                         rt.push(Op::JumpI);
                     }
-                    MirStmt::Assign { target, value } => {
-                        match target {
-                            MirValue::Index { base, index } => {
-                                let base_slot = match base.as_ref() {
-                                    MirValue::Field { base: b, field: f } => layout.slot_of_field(b, f),
-                                    MirValue::Local(n) => layout.slot_of(n),
-                                    _ => 1,
-                                };
-                                emit_val_ops(value, &param_offsets, &mut layout, &mut rt);
-                                emit_val_ops(index, &param_offsets, &mut layout, &mut rt);
-                                rt.push(push_u64(base_slot));
-                                rt.push(Op::Add);
-                                // Prevent index wrap-around onto reentrancy guard slot 0
-                                rt.push(Op::Dup1);
-                                rt.push(push_u64(base_slot));
-                                rt.push(Op::Swap1);
-                                rt.push(Op::Lt);
-                                rt.push(Op::PushLabel("revert_err"));
-                                rt.push(Op::JumpI);
-                                rt.push(Op::SStore);
-                            }
-                            MirValue::Field { base, field } => {
-                                let slot = layout.slot_of_field(base, field);
-                                emit_val_ops(value, &param_offsets, &mut layout, &mut rt);
-                                rt.push(push_u64(slot));
-                                rt.push(Op::SStore);
-                            }
-                            MirValue::Local(n) => {
-                                let slot = layout.slot_of(n);
-                                emit_val_ops(value, &param_offsets, &mut layout, &mut rt);
-                                rt.push(push_u64(slot));
-                                rt.push(Op::SStore);
-                            }
-                            _ => {}
-                        }
+                    MirStmt::Assign { target: MirValue::Local(n), value } if locals_in_memory => {
+                        emit_val_ops(value, &mut env, &mut layout, &mut rt);
+                        let mem_off = *local_slots.entry(n.clone()).or_insert_with(|| {
+                            let off = next_local_mem;
+                            next_local_mem += 32;
+                            off
+                        });
+                        rt.push(push_u64(mem_off));
+                        rt.push(Op::MStore);
+                        env = ValEnv {
+                            param_offsets: &param_offsets,
+                            local_slots: &local_slots,
+                            locals_in_memory,
+                            rec_params: &rec_params,
+                            scratch_off: 0,
+                            in_init: false,
+                            label_counter: &mut rt_label_counter,
+                        };
                     }
-                    MirStmt::CheckedBinOp { dst, op, lhs, rhs, .. } => {
-                        let dst_slot = layout.slot_of_field(&func.name, dst);
-                        emit_val_ops(rhs, &param_offsets, &mut layout, &mut rt);
-                        emit_val_ops(lhs, &param_offsets, &mut layout, &mut rt);
-                        // Stack top: [..., rhs, lhs]
-                        match op {
-                            MirBinOp::Add => {
-                                // safeAdd: stack is [rhs, lhs] -> sum = lhs + rhs; if sum < lhs revert
-                                rt.push(Op::Add);        // [sum]
-                                rt.push(Op::Dup1);       // [sum, sum]
-                                emit_val_ops(lhs, &param_offsets, &mut layout, &mut rt); // [sum, sum, lhs]
-                                rt.push(Op::Swap1);      // [sum, lhs, sum]
-                                rt.push(Op::Lt);         // [sum, sum < lhs]
-                                rt.push(Op::PushLabel("revert_err"));
-                                rt.push(Op::JumpI);      // [sum]
-                            }
-                            MirBinOp::Sub => {
-                                // safeSub: if lhs < rhs revert; lhs - rhs
-                                rt.push(Op::Dup2);       // [rhs, lhs, rhs]
-                                rt.push(Op::Dup2);       // [rhs, lhs, rhs, lhs]
-                                rt.push(Op::Lt);         // [rhs, lhs, lhs < rhs]
-                                rt.push(Op::PushLabel("revert_err"));
-                                rt.push(Op::JumpI);
-                                rt.push(Op::Sub);        // [lhs - rhs]
-                            }
-                            MirBinOp::Mul => {
-                                // safeMul: stack is [rhs, lhs]
-                                // if lhs != 0 && (lhs * rhs) / lhs != rhs -> revert
-                                rt.push(Op::Dup2);       // [rhs, lhs, rhs]
-                                rt.push(Op::Dup2);       // [rhs, lhs, rhs, lhs]
-                                rt.push(Op::Mul);        // [rhs, lhs, prod]
-                                rt.push(Op::Dup2);       // [rhs, lhs, prod, lhs]
-                                rt.push(Op::IsZero);     // [rhs, lhs, prod, lhs==0]
-                                rt.push(Op::PushLabelDyn(format!("mul_ok_{idx}_{dst}")));
-                                rt.push(Op::JumpI);      // [rhs, lhs, prod]
-                                rt.push(Op::Dup1);       // [rhs, lhs, prod, prod]
-                                rt.push(Op::Dup3);       // [rhs, lhs, prod, prod, lhs]
-                                rt.push(Op::Swap1);      // [rhs, lhs, prod, lhs, prod]
-                                rt.push(Op::Div);        // [rhs, lhs, prod, prod/lhs]
-                                rt.push(Op::Dup4);       // [rhs, lhs, prod, prod/lhs, rhs]
-                                rt.push(Op::Eq);         // [rhs, lhs, prod, prod/lhs == rhs]
-                                rt.push(Op::IsZero);     // [rhs, lhs, prod, overflow?]
-                                rt.push(Op::PushLabel("revert_err"));
-                                rt.push(Op::JumpI);      // [rhs, lhs, prod]
-                                rt.push(Op::LabelDyn(format!("mul_ok_{idx}_{dst}")));
-                                rt.push(Op::JumpDest);   // [rhs, lhs, prod]
-                                rt.push(Op::Swap1);      // [rhs, prod, lhs]
-                                rt.push(Op::Pop);        // [rhs, prod]
-                                rt.push(Op::Swap1);      // [prod, rhs]
-                                rt.push(Op::Pop);        // [prod]
-                            }
-                            MirBinOp::Div => {
-                                // safeDiv: if rhs == 0 revert; lhs / rhs
-                                rt.push(Op::Dup2);       // [rhs, lhs, rhs]
-                                rt.push(Op::IsZero);     // [rhs, lhs, rhs == 0]
-                                rt.push(Op::PushLabel("revert_err"));
-                                rt.push(Op::JumpI);
-                                rt.push(Op::Div);
-                            }
-                            MirBinOp::Rem => {
-                                // safeMod: if rhs == 0 revert; lhs % rhs
-                                rt.push(Op::Dup2);
-                                rt.push(Op::IsZero);
-                                rt.push(Op::PushLabel("revert_err"));
-                                rt.push(Op::JumpI);
-                                rt.push(Op::Mod);
-                            }
-                            MirBinOp::Eq => rt.push(Op::Eq),
-                            MirBinOp::Lt => rt.push(Op::Lt),
-                            MirBinOp::Gt => rt.push(Op::Gt),
-                            MirBinOp::And => rt.push(Op::And),
-                            MirBinOp::Or => rt.push(Op::Or),
-                            _ => rt.push(Op::Add),
-                        }
-                        rt.push(push_u64(dst_slot));
+                    MirStmt::Assign { target, value } => {
+                        emit_val_ops(value, &mut env, &mut layout, &mut rt);
+                        emit_target_slot_ops(target, &mut env, &mut layout, &mut rt);
                         rt.push(Op::SStore);
                     }
+                    MirStmt::CheckedBinOp { dst, op, lhs, rhs, .. } => {
+                        emit_binop_ops(*op, lhs, rhs, &mut env, &mut layout, &mut rt);
+                        if locals_in_memory {
+                            let mem_off = *local_slots.entry(dst.clone()).or_insert_with(|| {
+                                let off = next_local_mem;
+                                next_local_mem += 32;
+                                off
+                            });
+                            rt.push(push_u64(mem_off));
+                            rt.push(Op::MStore);
+                        } else {
+                            let dst_slot = layout.slot_of_field(&func.name, dst);
+                            rt.push(push_u64(dst_slot));
+                            rt.push(Op::SStore);
+                            local_slots.insert(dst.clone(), dst_slot);
+                        }
+                        env = ValEnv {
+                            param_offsets: &param_offsets,
+                            local_slots: &local_slots,
+                            locals_in_memory,
+                            rec_params: &rec_params,
+                            scratch_off: 0,
+                            in_init: false,
+                            label_counter: &mut rt_label_counter,
+                        };
+                    }
                     MirStmt::Transfer { amount, from, to } => {
-                        let from_slot = match from {
-                            MirValue::Local(n) => layout.slot_of_field(n, "amount"),
-                            MirValue::Field { base, field } => layout.slot_of_field(base, field),
-                            _ => 1,
-                        };
-                        let to_slot = match to {
-                            MirValue::Local(n) => layout.slot_of_field(n, "amount"),
-                            MirValue::Field { base, field } => layout.slot_of_field(base, field),
-                            _ => 2,
-                        };
                         // if gt(amount, sload(from_slot)) revert
-                        rt.push(push_u64(from_slot));
+                        emit_res_slot_ops(from, &mut env, &mut layout, &mut rt);
                         rt.push(Op::SLoad);
-                        emit_val_ops(amount, &param_offsets, &mut layout, &mut rt);
+                        emit_val_ops(amount, &mut env, &mut layout, &mut rt);
                         rt.push(Op::Gt);
                         rt.push(Op::PushLabel("revert_err"));
                         rt.push(Op::JumpI);
                         // sload(from_slot) - amount -> sstore(from_slot)
-                        emit_val_ops(amount, &param_offsets, &mut layout, &mut rt);
-                        rt.push(push_u64(from_slot));
+                        emit_val_ops(amount, &mut env, &mut layout, &mut rt);
+                        emit_res_slot_ops(from, &mut env, &mut layout, &mut rt);
                         rt.push(Op::SLoad);
                         rt.push(Op::Sub);
-                        rt.push(push_u64(from_slot));
+                        emit_res_slot_ops(from, &mut env, &mut layout, &mut rt);
                         rt.push(Op::SStore);
-                        // sload(to_slot) + amount -> sstore(to_slot)
-                        emit_val_ops(amount, &param_offsets, &mut layout, &mut rt);
-                        rt.push(push_u64(to_slot));
-                        rt.push(Op::SLoad);
-                        rt.push(Op::Add);
-                        rt.push(push_u64(to_slot));
-                        rt.push(Op::SStore);
-                    }
-                    MirStmt::Mint { amount, to } => {
-                        let to_slot = match to {
-                            MirValue::Local(n) => layout.slot_of_field(n, "amount"),
-                            MirValue::Field { base, field } => layout.slot_of_field(base, field),
-                            _ => 2,
-                        };
-                        // safeAdd: sum = to_bal + amount; if sum < to_bal -> revert
-                        emit_val_ops(amount, &param_offsets, &mut layout, &mut rt);
-                        rt.push(push_u64(to_slot));
+                        // safeAdd: sload(to_slot) + amount -> sstore(to_slot)
+                        emit_val_ops(amount, &mut env, &mut layout, &mut rt);
+                        emit_res_slot_ops(to, &mut env, &mut layout, &mut rt);
                         rt.push(Op::SLoad);
                         rt.push(Op::Add);
                         rt.push(Op::Dup1);
-                        rt.push(push_u64(to_slot));
+                        emit_res_slot_ops(to, &mut env, &mut layout, &mut rt);
                         rt.push(Op::SLoad);
                         rt.push(Op::Swap1);
                         rt.push(Op::Lt);
                         rt.push(Op::PushLabel("revert_err"));
                         rt.push(Op::JumpI);
-                        rt.push(push_u64(to_slot));
+                        emit_res_slot_ops(to, &mut env, &mut layout, &mut rt);
+                        rt.push(Op::SStore);
+                    }
+                    MirStmt::Mint { amount, to } => {
+                        // safeAdd: sum = to_bal + amount; if sum < to_bal -> revert
+                        emit_val_ops(amount, &mut env, &mut layout, &mut rt);
+                        emit_res_slot_ops(to, &mut env, &mut layout, &mut rt);
+                        rt.push(Op::SLoad);
+                        rt.push(Op::Add);
+                        rt.push(Op::Dup1);
+                        emit_res_slot_ops(to, &mut env, &mut layout, &mut rt);
+                        rt.push(Op::SLoad);
+                        rt.push(Op::Swap1);
+                        rt.push(Op::Lt);
+                        rt.push(Op::PushLabel("revert_err"));
+                        rt.push(Op::JumpI);
+                        emit_res_slot_ops(to, &mut env, &mut layout, &mut rt);
                         rt.push(Op::SStore);
                     }
                     MirStmt::Burn { amount, from } => {
-                        let from_slot = match from {
-                            MirValue::Local(n) => layout.slot_of_field(n, "amount"),
-                            MirValue::Field { base, field } => layout.slot_of_field(base, field),
-                            _ => 1,
-                        };
                         // safeSub: if from_bal < amount -> revert
-                        rt.push(push_u64(from_slot));
+                        emit_res_slot_ops(from, &mut env, &mut layout, &mut rt);
                         rt.push(Op::SLoad);
-                        emit_val_ops(amount, &param_offsets, &mut layout, &mut rt);
+                        emit_val_ops(amount, &mut env, &mut layout, &mut rt);
                         rt.push(Op::Gt);
                         rt.push(Op::PushLabel("revert_err"));
                         rt.push(Op::JumpI);
-                        emit_val_ops(amount, &param_offsets, &mut layout, &mut rt);
-                        rt.push(push_u64(from_slot));
+                        emit_val_ops(amount, &mut env, &mut layout, &mut rt);
+                        emit_res_slot_ops(from, &mut env, &mut layout, &mut rt);
                         rt.push(Op::SLoad);
                         rt.push(Op::Sub);
-                        rt.push(push_u64(from_slot));
+                        emit_res_slot_ops(from, &mut env, &mut layout, &mut rt);
                         rt.push(Op::SStore);
                     }
                     MirStmt::Emit { event_name, .. } => {
-                        rt.push(Op::Push4(function_selector(event_name)));
+                        let sig = event_signature(event_name, mir);
+                        let topic = event_topic(&sig);
+                        rt.push(push_bytes_trimmed(&topic));
                         rt.push(Op::Push0);
                         rt.push(Op::Push0);
                         rt.push(Op::Log1);
@@ -592,20 +810,15 @@ pub fn assemble_mir_to_evm_with_options(mir: &MirModule, use_transient_guard: bo
         }
 
         // Reentrancy guard exit
-        rt.push(Op::Push0);
-        rt.push(push_u64(REENTRANCY_GUARD_SLOT));
-        rt.push(if use_transient_guard { Op::TStore } else { Op::SStore });
+        if func.is_action {
+            rt.push(Op::Push0);
+            rt.push(push_u64(REENTRANCY_GUARD_SLOT));
+            rt.push(if use_transient_guard { Op::TStore } else { Op::SStore });
+        }
 
         if func.ret_ty != MirType::Unit {
             if let Some(MirTerminator::Return(Some(v))) = func.blocks.last().map(|b| &b.terminator) {
-                match v {
-                    MirValue::Local(n) if !param_offsets.contains_key(n) => {
-                        let slot = layout.slot_of_field(&func.name, n);
-                        rt.push(push_u64(slot));
-                        rt.push(Op::SLoad);
-                    }
-                    _ => emit_val_ops(v, &param_offsets, &mut layout, &mut rt),
-                }
+                emit_val_ops(v, &mut env, &mut layout, &mut rt);
             } else {
                 rt.push(Op::Push1(1));
             }
@@ -641,7 +854,9 @@ pub fn assemble_mir_to_evm_with_options(mir: &MirModule, use_transient_guard: bo
 
     // 2. Assemble initcode (constructor + copy runtime)
     let mut init_ops: Vec<Op> = Vec::new();
+    let mut init_label_counter = 0usize;
     if let Some(init) = &mir.init {
+        let mut init_offsets = HashMap::new();
         if !init.params.is_empty() {
             let args_bytes = (init.params.len() * 32) as u64;
             // codecopy(0, sub(codesize(), args_bytes), args_bytes)
@@ -652,7 +867,6 @@ pub fn assemble_mir_to_evm_with_options(mir: &MirModule, use_transient_guard: bo
             init_ops.push(Op::Push0);
             init_ops.push(Op::CodeCopy);
 
-            let mut init_offsets = HashMap::new();
             for (i, (pname, pty, _)) in init.params.iter().enumerate() {
                 let off = (i * 32) as u64;
                 init_offsets.insert(pname.clone(), off);
@@ -664,32 +878,36 @@ pub fn assemble_mir_to_evm_with_options(mir: &MirModule, use_transient_guard: bo
                     init_ops.push(Op::JumpI);
                 }
             }
+        }
 
-            for bb in &init.blocks {
-                for stmt in &bb.stmts {
-                    if let MirStmt::Assign { target, value } = stmt {
-                        let slot = match target {
-                            MirValue::Field { base, field } => layout.slot_of_field(base, field),
-                            MirValue::Local(n) => layout.slot_of(n),
-                            _ => 1,
-                        };
-                        match value {
-                            MirValue::Local(n) => {
-                                if let Some(&off) = init_offsets.get(n) {
-                                    init_ops.push(push_u64(off));
-                                    init_ops.push(Op::MLoad);
-                                } else {
-                                    init_ops.push(Op::Push0);
-                                }
-                            }
-                            MirValue::Bool(true) => init_ops.push(Op::Push1(1)),
-                            MirValue::Bool(false) => init_ops.push(Op::Push0),
-                            MirValue::Int(s) => init_ops.push(push_decimal(s)),
-                            _ => init_ops.push(Op::Push0),
-                        }
-                        init_ops.push(push_u64(slot));
+        let init_local_slots: HashMap<String, u64> = HashMap::new();
+        let init_rec_params = StorageLayout::record_params_of(init);
+        let init_scratch = ((init.params.len() * 32) as u64).max(64);
+        let mut init_env = ValEnv {
+            param_offsets: &init_offsets,
+            local_slots: &init_local_slots,
+            locals_in_memory: false,
+            rec_params: &init_rec_params,
+            scratch_off: init_scratch,
+            in_init: true,
+            label_counter: &mut init_label_counter,
+        };
+
+        for bb in &init.blocks {
+            for stmt in &bb.stmts {
+                match stmt {
+                    MirStmt::Require { cond, .. } => {
+                        emit_val_ops(cond, &mut init_env, &mut layout, &mut init_ops);
+                        init_ops.push(Op::IsZero);
+                        init_ops.push(Op::PushLabel("init_revert"));
+                        init_ops.push(Op::JumpI);
+                    }
+                    MirStmt::Assign { target, value } => {
+                        emit_val_ops(value, &mut init_env, &mut layout, &mut init_ops);
+                        emit_target_slot_ops(target, &mut init_env, &mut layout, &mut init_ops);
                         init_ops.push(Op::SStore);
                     }
+                    _ => {}
                 }
             }
         }

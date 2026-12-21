@@ -97,6 +97,8 @@ pub fn lex(source: &str) -> Result<Vec<Token>, Diagnostic> {
             b')' => { tokens.push(Token::new(TokenKind::RParen, pos, pos + 1)); pos += 1; }
             b'[' => { tokens.push(Token::new(TokenKind::LBracket, pos, pos + 1)); pos += 1; }
             b']' => { tokens.push(Token::new(TokenKind::RBracket, pos, pos + 1)); pos += 1; }
+            b'{' => { tokens.push(Token::new(TokenKind::LBrace, pos, pos + 1)); pos += 1; }
+            b'}' => { tokens.push(Token::new(TokenKind::RBrace, pos, pos + 1)); pos += 1; }
             b',' => { tokens.push(Token::new(TokenKind::Comma, pos, pos + 1)); pos += 1; }
             b'.' => { tokens.push(Token::new(TokenKind::Dot, pos, pos + 1)); pos += 1; }
             b'@' => { tokens.push(Token::new(TokenKind::At, pos, pos + 1)); pos += 1; }

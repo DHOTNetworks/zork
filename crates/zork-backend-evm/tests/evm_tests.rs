@@ -6,11 +6,13 @@ fn emits_strict_yul_from_mir() {
     let mir = MirModule {
         name: "Vault".into(),
         version: 1,
+        events: vec![],
         init: None,
         functions: vec![MirFunction {
             name: "withdraw".into(),
             is_action: true,
             automated: false,
+            automated_interval: None,
             auth_check: Some(MirValue::Field {
                 base: "vault".into(),
                 field: "owner".into(),
@@ -76,11 +78,13 @@ fn assembles_direct_evm_bytecode_with_push0_no_solc() {
     let mir = MirModule {
         name: "Ping".into(),
         version: 2,
+        events: vec![],
         init: None,
         functions: vec![MirFunction {
             name: "ping".into(),
             is_action: true,
             automated: false,
+            automated_interval: None,
             auth_check: Some(MirValue::Bool(true)),
             params: vec![],
             ret_ty: MirType::Unit,
@@ -109,4 +113,439 @@ fn assembles_direct_evm_bytecode_with_push0_no_solc() {
     assert_eq!(assemble(&[Op::Clz]), vec![0x1e]);
     assert!(zork_backend_evm::asm::EvmVersion::Osaka.uses_transient_guard());
     assert!(!zork_backend_evm::asm::EvmVersion::Shanghai.uses_transient_guard());
+}
+
+#[test]
+fn emits_keccak_keyed_record_and_nested_dict_slots() {
+    use zork_backend_evm::abi::abi_type_name;
+    use zork_backend_evm::asm::assemble_mir_to_evm;
+
+    assert_eq!(
+        abi_type_name(&MirType::Map {
+            key: Box::new(MirType::Address),
+            value: Box::new(MirType::Uint(128)),
+        }),
+        "bytes32"
+    );
+
+    let mir = MirModule {
+        name: "Ledger".into(),
+        version: 1,
+        events: vec![],
+        init: Some(MirFunction {
+            name: "init".into(),
+            is_action: false,
+            automated: false,
+            automated_interval: None,
+            auth_check: None,
+            params: vec![("state".into(), MirType::Record("State".into()), true)],
+            ret_ty: MirType::Unit,
+            blocks: vec![MirBlock {
+                id: 0,
+                stmts: vec![MirStmt::Assign {
+                    target: MirValue::Field { base: "state".into(), field: "threshold".into() },
+                    value: MirValue::Int("2".into()),
+                }],
+                terminator: MirTerminator::Return(None),
+            }],
+        }),
+        functions: vec![MirFunction {
+            name: "approve".into(),
+            is_action: true,
+            automated: false,
+            automated_interval: None,
+            auth_check: Some(MirValue::Caller),
+            params: vec![
+                ("state".into(), MirType::Record("State".into()), true),
+                ("owner".into(), MirType::Address, false),
+                ("spender".into(), MirType::Address, false),
+                ("amount".into(), MirType::Uint(128), false),
+            ],
+            ret_ty: MirType::Unit,
+            blocks: vec![MirBlock {
+                id: 0,
+                stmts: vec![MirStmt::Assign {
+                    target: MirValue::Index {
+                        base: Box::new(MirValue::Index {
+                            base: Box::new(MirValue::Field { base: "state".into(), field: "allowances".into() }),
+                            index: Box::new(MirValue::Local("owner".into())),
+                        }),
+                        index: Box::new(MirValue::Local("spender".into())),
+                    },
+                    value: MirValue::Local("amount".into()),
+                }],
+                terminator: MirTerminator::Return(None),
+            }],
+        }],
+    };
+
+    let yul = emit_yul_from_mir(&mir);
+    assert!(yul.contains("function initMapSlot("));
+    assert!(yul.contains("function mapSlot("));
+    assert!(yul.contains("keccak256("));
+    assert!(yul.contains("mapSlot(arg_spender, mapSlot(arg_owner, mapSlot(arg_state,"));
+
+    let bytecode = assemble_mir_to_evm(&mir);
+    assert!(bytecode.contains(&0x20), "native bytecode must emit KECCAK256 (0x20)");
+}
+
+#[test]
+fn hashes_string_dict_keys_distinctly_and_encodes_large_ints_and_hex() {
+    use zork_backend_evm::abi::keccak256;
+    use zork_backend_evm::asm::assemble_mir_to_evm;
+
+    let alpha_hash = keccak256(b"alpha");
+    let beta_hash = keccak256(b"beta");
+    let alpha_hex = format!("0x{}", alpha_hash.iter().map(|b| format!("{b:02x}")).collect::<String>());
+    let beta_hex = format!("0x{}", beta_hash.iter().map(|b| format!("{b:02x}")).collect::<String>());
+    assert_ne!(alpha_hex, beta_hex);
+
+    let mir = MirModule {
+        name: "StrDict".into(),
+        version: 1,
+        events: vec![],
+        init: Some(MirFunction {
+            name: "init".into(),
+            is_action: false,
+            automated: false,
+            automated_interval: None,
+            auth_check: None,
+            params: vec![("state".into(), MirType::Record("State".into()), true)],
+            ret_ty: MirType::Unit,
+            blocks: vec![MirBlock {
+                id: 0,
+                stmts: vec![
+                    MirStmt::Assign {
+                        target: MirValue::Index {
+                            base: Box::new(MirValue::Field { base: "state".into(), field: "labels".into() }),
+                            index: Box::new(MirValue::Str("alpha".into())),
+                        },
+                        value: MirValue::Int("1000000000000000000000".into()), // 1e21 > u64::MAX
+                    },
+                    MirStmt::Assign {
+                        target: MirValue::Index {
+                            base: Box::new(MirValue::Field { base: "state".into(), field: "labels".into() }),
+                            index: Box::new(MirValue::Str("beta".into())),
+                        },
+                        value: MirValue::Int("0xdeadbeef".into()),
+                    },
+                ],
+                terminator: MirTerminator::Return(None),
+            }],
+        }),
+        functions: vec![],
+    };
+
+    let yul = emit_yul_from_mir(&mir);
+    assert!(yul.contains(&alpha_hex), "Yul must hash string key 'alpha' with keccak256");
+    assert!(yul.contains(&beta_hex), "Yul must hash string key 'beta' with keccak256");
+
+    let bytecode = assemble_mir_to_evm(&mir);
+    assert!(
+        bytecode.windows(32).any(|w| w == alpha_hash),
+        "native bytecode must embed keccak256('alpha')"
+    );
+    assert!(
+        bytecode.windows(32).any(|w| w == beta_hash),
+        "native bytecode must embed keccak256('beta')"
+    );
+    assert!(
+        bytecode.windows(4).any(|w| w == [0xde, 0xad, 0xbe, 0xef]),
+        "native bytecode must encode hex literal 0xdeadbeef"
+    );
+    // 1000000000000000000000 = 0x3635c9adc5dea00000 (9 bytes)
+    let expected_1e21 = [0x36u8, 0x35, 0xc9, 0xad, 0xc5, 0xde, 0xa0, 0x00, 0x00];
+    assert!(
+        bytecode.windows(expected_1e21.len()).any(|w| w == expected_1e21),
+        "native bytecode must encode decimal literal > u64::MAX (1e21)"
+    );
+}
+
+#[test]
+fn emits_full_abi_entries_keccak_event_topic_and_staticcall_safe_view() {
+    use zork_backend_evm::abi::event_topic;
+    use zork_backend_evm::emit_abi_json_from_mir;
+
+    let mir = MirModule {
+        name: "ViewAbi".into(),
+        version: 1,
+        events: vec![],
+        init: None,
+        functions: vec![
+            MirFunction {
+                name: "ping".into(),
+                is_action: true,
+                automated: false,
+                automated_interval: None,
+                auth_check: Some(MirValue::Bool(true)),
+                params: vec![],
+                ret_ty: MirType::Unit,
+                blocks: vec![MirBlock {
+                    id: 0,
+                    stmts: vec![MirStmt::Emit {
+                        event_name: "Pinged".into(),
+                        args: vec![MirValue::Int("1".into())],
+                    }],
+                    terminator: MirTerminator::Return(None),
+                }],
+            },
+            MirFunction {
+                name: "get_val".into(),
+                is_action: false,
+                automated: false,
+                automated_interval: None,
+                auth_check: None,
+                params: vec![],
+                ret_ty: MirType::Uint(256),
+                blocks: vec![MirBlock {
+                    id: 0,
+                    stmts: vec![],
+                    terminator: MirTerminator::Return(Some(MirValue::Int("42".into()))),
+                }],
+            },
+        ],
+    };
+
+    let yul = emit_yul_from_mir(&mir);
+    let topic = event_topic("Pinged");
+    let topic_hex = format!("0x{}", topic.iter().map(|b| format!("{b:02x}")).collect::<String>());
+    assert!(yul.contains(&topic_hex), "Yul log1 must emit full 32-byte keccak256 topic");
+
+    let abi = emit_abi_json_from_mir(&mir);
+    assert!(abi.contains("\"stateMutability\":\"nonpayable\""));
+    assert!(abi.contains("\"stateMutability\":\"view\""));
+    assert!(abi.contains("\"outputs\":[{\"name\":\"\",\"type\":\"uint256\"}]"));
+    assert!(abi.contains("\"type\":\"event\",\"name\":\"Pinged\""));
+
+    // View-only contract must not emit SSTORE (0x55) or TSTORE (0x5d) in runtime dispatch
+    let view_only = MirModule {
+        name: "PureView".into(),
+        version: 1,
+        events: vec![],
+        init: Some(MirFunction {
+            name: "init".into(),
+            is_action: false,
+            automated: false,
+            automated_interval: None,
+            auth_check: None,
+            params: vec![],
+            ret_ty: MirType::Unit,
+            blocks: vec![],
+        }),
+        functions: vec![MirFunction {
+            name: "answer".into(),
+            is_action: false,
+            automated: false,
+            automated_interval: None,
+            auth_check: None,
+            params: vec![],
+            ret_ty: MirType::Uint(64),
+            blocks: vec![MirBlock {
+                id: 0,
+                stmts: vec![],
+                terminator: MirTerminator::Return(Some(MirValue::Int("42".into()))),
+            }],
+        }],
+    };
+    let view_yul = emit_yul_from_mir(&view_only);
+    let rt_start = view_yul.find("object \"runtime\"").unwrap();
+    let rt_yul = &view_yul[rt_start..];
+    let case_pos = rt_yul.find("case 0x").expect("view case missing");
+    assert!(
+        !rt_yul[case_pos..].contains("enterGuard()"),
+        "view case must not call enterGuard()"
+    );
+    let view_bc = zork_backend_evm::asm::assemble_mir_to_evm_with_options(&view_only, true);
+    assert!(!view_bc.contains(&0x5d), "view-only Cancun bytecode must not emit TSTORE");
+}
+
+#[test]
+fn view_with_local_let_and_binop_is_staticcall_safe_in_yul_and_native() {
+    let view_mod = MirModule {
+        name: "CalcView".into(),
+        version: 1,
+        events: vec![],
+        init: None,
+        functions: vec![MirFunction {
+            name: "sum_plus_one".into(),
+            is_action: false,
+            automated: false,
+            automated_interval: None,
+            auth_check: None,
+            params: vec![
+                ("a".into(), MirType::Uint(128), false),
+                ("b".into(), MirType::Uint(128), false),
+            ],
+            ret_ty: MirType::Uint(128),
+            blocks: vec![MirBlock {
+                id: 0,
+                stmts: vec![
+                    MirStmt::Assign {
+                        target: MirValue::Local("tmp".into()),
+                        value: MirValue::Local("a".into()),
+                    },
+                    MirStmt::CheckedBinOp {
+                        dst: "total".into(),
+                        op: zork_ir::mir::MirBinOp::Add,
+                        lhs: MirValue::Local("tmp".into()),
+                        rhs: MirValue::Local("b".into()),
+                        ty: MirType::Uint(128),
+                    },
+                ],
+                terminator: MirTerminator::Return(Some(MirValue::Local("total".into()))),
+            }],
+        }],
+    };
+
+    let yul = emit_yul_from_mir(&view_mod);
+    let case_pos = yul.find("case 0x").expect("view case missing");
+    let case_body = &yul[case_pos..];
+    assert!(
+        case_body.contains("let arg_tmp := arg_a"),
+        "Yul view must bind local via `let`, not sstore:\n{case_body}"
+    );
+    assert!(
+        case_body.contains("let arg_total := safeAdd(arg_tmp, arg_b)"),
+        "Yul view must bind CheckedBinOp via `let`:\n{case_body}"
+    );
+    assert!(
+        !case_body.contains("sstore("),
+        "Yul view must NEVER emit sstore():\n{case_body}"
+    );
+
+    let bc = zork_backend_evm::asm::assemble_mir_to_evm_with_options(&view_mod, false);
+    // Skip initcode (which saves deployer caller() to slot 1) and scan ONLY runtime bytecode.
+    // Initcode ends with `PUSH2 runtime_start; PUSH0; CODECOPY; PUSH2 rt_len; PUSH0; RETURN; JUMPDEST; PUSH0; PUSH0; REVERT`.
+    let rt_start = bc
+        .iter()
+        .position(|&b| b == 0xfd)
+        .expect("init_revert REVERT missing")
+        + 1;
+    let rt = &bc[rt_start..];
+    assert!(!rt.is_empty(), "runtime bytecode must be non-empty");
+    let mut has_sstore = false;
+    let mut has_tstore = false;
+    let mut i = 0;
+    while i < rt.len() {
+        let op = rt[i];
+        if op == 0x55 {
+            has_sstore = true;
+        } else if op == 0x5d {
+            has_tstore = true;
+        }
+        if (0x60..=0x7f).contains(&op) {
+            i += 1 + (op - 0x5f) as usize;
+        } else {
+            i += 1;
+        }
+    }
+    assert!(!has_sstore, "runtime EVM bytecode for view-only contract with let+binop must NOT execute SSTORE (0x55)");
+    assert!(!has_tstore, "runtime EVM bytecode for view-only contract with let+binop must NOT execute TSTORE (0x5d)");
+}
+
+#[test]
+fn canonical_event_topic_and_abi_match_declared_signature() {
+    use zork_backend_evm::abi::{event_signature, event_topic};
+    use zork_backend_evm::emit_abi_json_from_mir;
+
+    let mir = MirModule {
+        name: "TokenEvents".into(),
+        version: 1,
+        events: vec![
+            MirEvent {
+                name: "Transfer".into(),
+                params: vec![
+                    ("from".into(), MirType::Address),
+                    ("to".into(), MirType::Address),
+                    ("value".into(), MirType::Uint(256)),
+                ],
+            },
+            MirEvent {
+                name: "Approval".into(),
+                params: vec![
+                    ("owner".into(), MirType::Address),
+                    ("spender".into(), MirType::Address),
+                    ("amount".into(), MirType::Amount { bits: 256, decimals: 18 }),
+                ],
+            },
+        ],
+        init: None,
+        functions: vec![MirFunction {
+            name: "send".into(),
+            is_action: true,
+            automated: false,
+            automated_interval: None,
+            auth_check: Some(MirValue::Bool(true)),
+            params: vec![
+                ("to".into(), MirType::Address, false),
+                ("value".into(), MirType::Uint(256), false),
+            ],
+            ret_ty: MirType::Unit,
+            blocks: vec![MirBlock {
+                id: 0,
+                stmts: vec![MirStmt::Emit {
+                    event_name: "Transfer".into(),
+                    args: vec![
+                        MirValue::Caller,
+                        MirValue::Local("to".into()),
+                        MirValue::Local("value".into()),
+                    ],
+                }],
+                terminator: MirTerminator::Return(None),
+            }],
+        }],
+    };
+
+    assert_eq!(
+        event_signature("Transfer", &mir),
+        "Transfer(address,address,uint256)"
+    );
+    assert_eq!(
+        event_signature("Approval", &mir),
+        "Approval(address,address,uint256)"
+    );
+
+    // Well-known Ethereum ERC-20 Transfer(address,address,uint256) topic0
+    let transfer_topic = event_topic(&event_signature("Transfer", &mir));
+    let transfer_hex = format!(
+        "0x{}",
+        transfer_topic
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>()
+    );
+    assert_eq!(
+        transfer_hex,
+        "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef"
+    );
+
+    let yul = emit_yul_from_mir(&mir);
+    assert!(
+        yul.contains(&format!("log1(0, 0, {transfer_hex})")),
+        "Yul must emit canonical Transfer topic0:\n{yul}"
+    );
+
+    let bc = zork_backend_evm::asm::assemble_mir_to_evm(&mir);
+    assert!(
+        bc.windows(32).any(|w| w == transfer_topic),
+        "Native EVM bytecode must embed canonical Transfer topic0"
+    );
+
+    let abi = emit_abi_json_from_mir(&mir);
+    assert!(
+        abi.contains(
+            r#"{"type":"event","name":"Transfer","inputs":[{"name":"from","type":"address","indexed":false},{"name":"to","type":"address","indexed":false},{"name":"value","type":"uint256","indexed":false}],"anonymous":false}"#
+        ),
+        "ABI must emit exact declared Transfer event params:\n{abi}"
+    );
+    assert!(
+        abi.contains(
+            r#"{"type":"event","name":"Approval","inputs":[{"name":"owner","type":"address","indexed":false},{"name":"spender","type":"address","indexed":false},{"name":"amount","type":"uint256","indexed":false}],"anonymous":false}"#
+        ),
+        "ABI must also emit declared Approval event even if not emitted in an action:\n{abi}"
+    );
+    assert!(
+        !abi.contains("arg0"),
+        "ABI must not contain arg0 placeholders for declared events:\n{abi}"
+    );
 }

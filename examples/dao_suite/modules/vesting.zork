@@ -1,0 +1,67 @@
+import std::vesting
+
+contract DaoVesting
+  version 2
+
+  resource TokenBalance
+    owner: Address
+    amount: Amount<u128, decimals: 6>
+
+  entity VestingConfig
+    governance: Address
+    paused: Bool = false
+
+  entity VestingSchedule
+    beneficiary: Address
+    total_amount: Amount<u128, decimals: 6>
+    released: Amount<u128, decimals: 6> = 0
+    cliff_ts: u64 = 0
+    interval: u64 = 2592000
+    last_claimed: u64 = 0
+    revoked: Bool = false
+
+  event ScheduleCreated(beneficiary: Address, total: Amount<u128, decimals: 6>)
+  event TokensReleased(beneficiary: Address, amount: Amount<u128, decimals: 6>)
+  event ScheduleRevoked(beneficiary: Address)
+
+  invariant vesting_non_negative
+    schedule.total_amount >= 0
+
+  init(config: mut VestingConfig, governance: Address)
+    does
+      config.governance = governance
+      config.paused = false
+
+  action create_schedule(config: VestingConfig, schedule: mut VestingSchedule, beneficiary: Address, total_amount: Amount<u128, decimals: 6>, cliff_ts: u64)
+    by config.governance
+    requires not config.paused
+    requires total_amount > 0
+    does
+      schedule.beneficiary = beneficiary
+      schedule.total_amount = total_amount
+      schedule.released = 0
+      schedule.cliff_ts = cliff_ts
+      schedule.revoked = false
+    emits ScheduleCreated(beneficiary, total_amount)
+
+  action release(config: VestingConfig, schedule: mut VestingSchedule, treasury: mut TokenBalance, dest: mut TokenBalance, amount: Amount<u128, decimals: 6>)
+    by anyone
+    automated every schedule.interval when schedule.total_amount > schedule.released
+    requires not config.paused
+    requires not schedule.revoked
+    requires amount > 0
+    requires treasury.amount >= amount
+    does
+      let next_released = schedule.released + amount
+      schedule.released = next_released
+      let next_claim = schedule.last_claimed + schedule.interval
+      schedule.last_claimed = next_claim
+      transfer amount from treasury to dest
+    emits TokensReleased(schedule.beneficiary, amount)
+
+  action revoke(config: VestingConfig, schedule: mut VestingSchedule)
+    by config.governance
+    requires not schedule.revoked
+    does
+      schedule.revoked = true
+    emits ScheduleRevoked(schedule.beneficiary)

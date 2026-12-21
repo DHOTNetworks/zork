@@ -14,14 +14,22 @@ pub enum MirType {
     Bytes,
     List(Box<MirType>),
     Array { elem: Box<MirType>, len: u64 },
+    Map { key: Box<MirType>, value: Box<MirType> },
     Record(String),
     Unit,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MirEvent {
+    pub name: String,
+    pub params: Vec<(String, MirType)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MirModule {
     pub name: String,
     pub version: u64,
+    pub events: Vec<MirEvent>,
     pub init: Option<MirFunction>,
     pub functions: Vec<MirFunction>,
 }
@@ -31,6 +39,7 @@ pub struct MirFunction {
     pub name: String,
     pub is_action: bool,
     pub automated: bool,
+    pub automated_interval: Option<MirValue>,
     pub auth_check: Option<MirValue>,
     pub params: Vec<(String, MirType, bool)>,
     pub ret_ty: MirType,
@@ -49,6 +58,9 @@ pub enum MirValue {
     Local(String),
     Field { base: String, field: String },
     Index { base: Box<MirValue>, index: Box<MirValue> },
+    MapLiteral(Vec<(MirValue, MirValue)>),
+    Not(Box<MirValue>),
+    Binary { op: MirBinOp, lhs: Box<MirValue>, rhs: Box<MirValue> },
     Bool(bool),
     Int(String),
     Str(String),

@@ -1,0 +1,78 @@
+import std::dao
+import std::access
+
+contract DaoTimelock
+  version 2
+
+  resource TokenBalance
+    owner: Address
+    amount: Amount<u128, decimals: 6>
+
+  entity TimelockConfig
+    admin: Address
+    guardian: Address
+    delay: u64 = 172800
+    paused: Bool = false
+
+  entity QueuedTx
+    id: u64
+    eta: u64 = 0
+    amount: Amount<u128, decimals: 6>
+    queued: Bool = false
+    canceled: Bool = false
+    executed: Bool = false
+
+  event TxQueued(id: u64, eta: u64, amount: Amount<u128, decimals: 6>)
+  event TxExecuted(id: u64, amount: Amount<u128, decimals: 6>)
+  event TxCanceled(id: u64, by: Address)
+  event DelayUpdated(new_delay: u64)
+
+  invariant delay_non_negative
+    config.delay >= 0
+
+  init(config: mut TimelockConfig, admin: Address, guardian: Address, delay: u64)
+    does
+      config.admin = admin
+      config.guardian = guardian
+      config.delay = delay
+      config.paused = false
+
+  action queue_tx(config: TimelockConfig, tx: mut QueuedTx, eta: u64, amount: Amount<u128, decimals: 6>)
+    by config.admin
+    requires not config.paused
+    requires not tx.queued
+    requires amount > 0
+    does
+      tx.eta = eta
+      tx.amount = amount
+      tx.queued = true
+      tx.canceled = false
+      tx.executed = false
+    emits TxQueued(tx.id, eta, amount)
+
+  action execute_tx(config: TimelockConfig, tx: mut QueuedTx, treasury: mut TokenBalance, dest: mut TokenBalance)
+    by config.admin
+    requires not config.paused
+    requires tx.queued
+    requires not tx.canceled
+    requires not tx.executed
+    requires treasury.amount >= tx.amount
+    does
+      tx.executed = true
+      transfer tx.amount from treasury to dest
+    emits TxExecuted(tx.id, tx.amount)
+
+  action cancel_tx(config: TimelockConfig, tx: mut QueuedTx)
+    by config.guardian
+    requires tx.queued
+    requires not tx.executed
+    does
+      tx.canceled = true
+    emits TxCanceled(tx.id, caller)
+
+  action set_delay(config: mut TimelockConfig, new_delay: u64)
+    by config.admin
+    requires new_delay > 0
+    does
+      config.delay = new_delay
+    emits DelayUpdated(new_delay)

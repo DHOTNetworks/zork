@@ -95,3 +95,36 @@ fn parses_arrays_and_indexing() {
     let prog = parse_source(src).expect("registry.zork with Array<u128, 4> and indexing should parse");
     assert_eq!(prog.contracts[0].name, "Registry");
 }
+
+#[test]
+fn parses_dict_types_literals_and_nested_indexing() {
+    let src = r#"
+contract Book
+  entity State
+    balances: Dict<Address, u128>
+    allowances: Map<Address, Map<Address, u128>>
+    labels: Dict<String, u64> = {
+      "alpha": 1,
+      "beta": 2,
+    }
+    empty: Dict<String, u64> = {}
+  action set(s: mut State, who: Address, spender: Address, amt: u128)
+    by caller
+    does
+      s.balances[who] = amt
+      s.allowances[who][spender] = amt
+"#;
+    let prog = parse_source(src).expect("dict types, literals, and nested indexing should parse");
+    assert_eq!(prog.contracts[0].name, "Book");
+}
+
+#[test]
+fn rejects_unterminated_dict_literal() {
+    let src = r#"
+contract BadDict
+  entity State
+    m: Dict<String, u64> = { "a": 1
+"#;
+    let err = parse_source(src).unwrap_err();
+    assert_eq!(err.code, "E0100");
+}

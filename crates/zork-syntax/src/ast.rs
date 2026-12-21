@@ -310,6 +310,10 @@ pub enum Expr {
         args: Vec<Expr>,
         span: Span,
     },
+    DictLiteral {
+        entries: Vec<(Expr, Expr)>,
+        span: Span,
+    },
 }
 
 impl Expr {
@@ -328,7 +332,8 @@ impl Expr {
             | Expr::Binary { span: s, .. }
             | Expr::Not(_, s)
             | Expr::Old(_, s)
-            | Expr::Call { span: s, .. } => *s,
+            | Expr::Call { span: s, .. }
+            | Expr::DictLiteral { span: s, .. } => *s,
         }
     }
 }

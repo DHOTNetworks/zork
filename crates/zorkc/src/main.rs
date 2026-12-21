@@ -1,7 +1,81 @@
+use std::collections::HashSet;
 use std::env;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process;
+
+fn resolve_import_path(imp: &str, base_file: &Path) -> Option<PathBuf> {
+    let rel = imp.replace("::", "/") + ".zork";
+    let base_dir = base_file.parent().unwrap_or(Path::new("."));
+    let local_candidate = base_dir.join(&rel);
+    if local_candidate.exists() {
+        return Some(local_candidate);
+    }
+    let cwd_candidate = PathBuf::from(&rel);
+    if cwd_candidate.exists() {
+        return Some(cwd_candidate);
+    }
+    // Walk up ancestors from the importing file to locate workspace-root std/*.zork
+    if let Ok(canon) = base_dir.canonicalize() {
+        for ancestor in canon.ancestors() {
+            let candidate = ancestor.join(&rel);
+            if candidate.exists() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+fn load_imports_recursive(
+    imports: &[String],
+    base_file: &Path,
+    visited: &mut HashSet<PathBuf>,
+    imported_contracts: &mut Vec<zork_syntax::ast::Contract>,
+) {
+    for imp in imports {
+        let Some(candidate) = resolve_import_path(imp, base_file) else {
+            eprintln!("error: import '{}' not found (referenced from {})", imp, base_file.display());
+            process::exit(1);
+        };
+        let canonical = candidate.canonicalize().unwrap_or_else(|_| candidate.clone());
+        if !visited.insert(canonical) {
+            continue;
+        }
+        let imp_src = match fs::read_to_string(&candidate) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("error: failed to read import '{}' ({}): {e}", imp, candidate.display());
+                process::exit(1);
+            }
+        };
+        let mut imp_prog = match zork_syntax::parse_source(&imp_src) {
+            Ok(p) => p,
+            Err(d) => {
+                eprintln!(
+                    "error parsing import '{}' [{}]: {} (bytes {}..{})",
+                    imp, d.code, d.message, d.span.start, d.span.end
+                );
+                process::exit(1);
+            }
+        };
+        load_imports_recursive(&imp_prog.imports, &candidate, visited, imported_contracts);
+        if !imported_contracts.is_empty() {
+            for c in &mut imp_prog.contracts {
+                zork_checker::merge_imported_contracts(c, imported_contracts);
+            }
+        }
+        if let Err(diags) = zork_checker::check_program(&imp_prog) {
+            for d in diags {
+                eprintln!("error in import '{}' [{}]: {}", imp, d.code, d.message);
+            }
+            process::exit(1);
+        }
+        for c in imp_prog.contracts {
+            imported_contracts.push(c);
+        }
+    }
+}
 
 fn main() {
     let args: Vec<String> = env::args().collect();
@@ -29,7 +103,7 @@ fn main() {
         return;
     }
 
-    let program = match zork_syntax::parse_source(&source) {
+    let mut program = match zork_syntax::parse_source(&source) {
         Ok(p) => p,
         Err(d) => {
             eprintln!("{} [{}]: {} (bytes {}..{})", "error", d.code, d.message, d.span.start, d.span.end);
@@ -37,25 +111,17 @@ fn main() {
         }
     };
 
-    // Resolve and check all imported modules (e.g. `import std::token` -> `std/token.zork`)
-    for imp in &program.imports {
-        let rel = imp.replace("::", "/") + ".zork";
-        let imp_path = Path::new(&rel);
-        let candidate = if imp_path.exists() {
-            imp_path.to_path_buf()
-        } else {
-            Path::new(file).parent().unwrap_or(Path::new(".")).join(&rel)
-        };
-        if candidate.exists() {
-            let imp_src = fs::read_to_string(&candidate).unwrap_or_default();
-            if let Ok(imp_prog) = zork_syntax::parse_source(&imp_src) {
-                if let Err(diags) = zork_checker::check_program(&imp_prog) {
-                    for d in diags {
-                        eprintln!("error in import '{}' [{}]: {}", imp, d.code, d.message);
-                    }
-                    process::exit(1);
-                }
-            }
+    // Recursively resolve, check, and merge all imported modules into the caller's scope
+    let mut visited = HashSet::new();
+    let main_path = Path::new(file);
+    if let Ok(canon) = main_path.canonicalize() {
+        visited.insert(canon);
+    }
+    let mut imported_contracts = Vec::new();
+    load_imports_recursive(&program.imports, main_path, &mut visited, &mut imported_contracts);
+    if !imported_contracts.is_empty() {
+        for contract in &mut program.contracts {
+            zork_checker::merge_imported_contracts(contract, &imported_contracts);
         }
     }
 
@@ -90,6 +156,10 @@ fn main() {
                     }
                     zork_verify::VerifyOutcome::Counterexample(ce) => {
                         eprintln!("FAILED: {} counterexample:\n{}", m.name, ce);
+                        process::exit(1);
+                    }
+                    zork_verify::VerifyOutcome::Unknown(reason) => {
+                        eprintln!("UNKNOWN: {} verification inconclusive:\n{}", m.name, reason);
                         process::exit(1);
                     }
                     zork_verify::VerifyOutcome::SolverUnavailable => {
@@ -148,9 +218,11 @@ fn main() {
                     let mir = zork_checker::lower_mir::lower_contract_to_mir(&program.contracts[idx]);
                     let ll = zork_backend_solana::emit_llvm_ir_from_mir(&mir);
                     let idl = zork_backend_solana::emit_idl_json_from_mir(&mir);
+                    let sbf_rs = zork_backend_solana::emit_sbf_rust_crate(&mir);
                     fs::write(Path::new(out_dir).join(format!("{stem}.ll")), ll).unwrap();
                     fs::write(Path::new(out_dir).join(format!("{stem}.idl.json")), idl).unwrap();
-                    println!("SOLANA: {}/{}.ll + {}.idl.json (MIR)", out_dir, stem, stem);
+                    fs::write(Path::new(out_dir).join(format!("{stem}.rs")), sbf_rs).unwrap();
+                    println!("SOLANA: {}/{}.ll + {}.idl.json + {}.rs (MIR)", out_dir, stem, stem, stem);
                 }
             }
         }

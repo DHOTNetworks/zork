@@ -96,6 +96,16 @@ fn check_expr_div_zero(expr: &Expr, action_name: &str, diags: &mut Vec<Diagnosti
             check_expr_div_zero(right, action_name, diags);
         }
         Expr::Not(inner, _) | Expr::Old(inner, _) => check_expr_div_zero(inner, action_name, diags),
+        Expr::DictLiteral { entries, .. } => {
+            for (k, v) in entries {
+                check_expr_div_zero(k, action_name, diags);
+                check_expr_div_zero(v, action_name, diags);
+            }
+        }
+        Expr::Index { base, index, .. } => {
+            check_expr_div_zero(base, action_name, diags);
+            check_expr_div_zero(index, action_name, diags);
+        }
         _ => {}
     }
 }

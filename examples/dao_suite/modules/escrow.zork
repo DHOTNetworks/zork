@@ -1,0 +1,62 @@
+import std::escrow
+
+contract DaoEscrow
+  version 2
+
+  resource GrantDeposit
+    owner: Address
+    amount: Amount<u128, decimals: 6>
+
+  entity GrantDeal
+    funder: Address
+    recipient: Address
+    arbiter: Address
+    amount: Amount<u128, decimals: 6>
+    released: Bool = false
+    refunded: Bool = false
+
+  event GrantFunded(funder: Address, recipient: Address, amount: Amount<u128, decimals: 6>)
+  event GrantReleased(recipient: Address, amount: Amount<u128, decimals: 6>)
+  event GrantRefunded(funder: Address, amount: Amount<u128, decimals: 6>)
+
+  invariant grant_amount_non_negative
+    deal.amount >= 0
+
+  init(deal: mut GrantDeal, funder: Address, recipient: Address, arbiter: Address)
+    does
+      deal.funder = funder
+      deal.recipient = recipient
+      deal.arbiter = arbiter
+      deal.released = false
+      deal.refunded = false
+
+  action fund_grant(deal: mut GrantDeal, funder_vault: mut GrantDeposit, escrow_vault: mut GrantDeposit, amount: Amount<u128, decimals: 6>)
+    by deal.funder
+    requires not deal.released
+    requires not deal.refunded
+    requires amount > 0
+    requires funder_vault.amount >= amount
+    does
+      deal.amount = amount
+      transfer amount from funder_vault to escrow_vault
+    emits GrantFunded(caller, deal.recipient, amount)
+
+  action release_grant(deal: mut GrantDeal, escrow_vault: mut GrantDeposit, recipient_vault: mut GrantDeposit)
+    by deal.arbiter
+    requires not deal.released
+    requires not deal.refunded
+    requires escrow_vault.amount >= deal.amount
+    does
+      deal.released = true
+      transfer deal.amount from escrow_vault to recipient_vault
+    emits GrantReleased(deal.recipient, deal.amount)
+
+  action refund_grant(deal: mut GrantDeal, escrow_vault: mut GrantDeposit, funder_vault: mut GrantDeposit)
+    by deal.arbiter
+    requires not deal.released
+    requires not deal.refunded
+    requires escrow_vault.amount >= deal.amount
+    does
+      deal.refunded = true
+      transfer deal.amount from escrow_vault to funder_vault
+    emits GrantRefunded(deal.funder, deal.amount)

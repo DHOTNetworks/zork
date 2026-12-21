@@ -1,0 +1,373 @@
+import std::token
+import std::access
+import std::dao
+import std::autopay
+import std::math
+import std::escrow
+import std::vesting
+import std::multisig
+
+import modules::access
+import modules::members
+import modules::treasury
+import modules::governance
+import modules::timelock
+import modules::multisig
+import modules::payroll
+import modules::vesting
+import modules::escrow
+
+contract Web3Dao
+  version 2
+  upgradeable by governance
+
+  role Owner = config.owner
+  role Guardian = config.guardian
+  role Governance = config.governance
+  role Timelock = config.timelock
+
+  const MAX_FEE_BPS: u128 = 1000
+
+  enum ProposalStatus
+    Pending
+    Active
+    Queued
+    Executed
+    Canceled
+
+  resource TokenBalance
+    owner: Address
+    amount: Amount<u128, decimals: 6>
+
+  resource GrantDeposit
+    owner: Address
+    amount: Amount<u128, decimals: 6>
+
+  entity DaoConfig
+    owner: Address
+    pending_owner: Address
+    guardian: Address
+    governance: Address
+    timelock: Address
+    quorum: u128
+    timelock_delay: u64 = 172800
+    fee_bps: u128 = 50
+    total_supply: Amount<u128, decimals: 6> = 0
+    member_count: u64 = 0
+    proposal_count: u64 = 0
+    paused: Bool = false
+
+  entity MemberRecord
+    account: Address
+    delegate: Address
+    voting_power: u128 = 0
+    active: Bool = false
+
+  entity Proposal
+    id: u64
+    proposer: Address
+    amount: Amount<u128, decimals: 6>
+    votes_for: u128 = 0
+    votes_against: u128 = 0
+    eta: u64 = 0
+    queued: Bool = false
+    canceled: Bool = false
+    executed: Bool = false
+
+  entity CouncilConfig
+    threshold: u64 = 2
+    owner_count: u64 = 3
+
+  entity CouncilTx
+    id: u64
+    amount: Amount<u128, decimals: 6>
+    approvals: u64 = 0
+    executed: Bool = false
+
+  entity PayrollStream
+    recipient: Address
+    amount: Amount<u128, decimals: 6>
+    interval: u64 = 2592000
+    last_paid: u64 = 0
+    active: Bool = true
+
+  entity VestingSchedule
+    beneficiary: Address
+    total_amount: Amount<u128, decimals: 6>
+    released: Amount<u128, decimals: 6> = 0
+    interval: u64 = 2592000
+    last_claimed: u64 = 0
+    revoked: Bool = false
+
+  entity GrantDeal
+    funder: Address
+    recipient: Address
+    arbiter: Address
+    amount: Amount<u128, decimals: 6>
+    released: Bool = false
+    refunded: Bool = false
+
+  event OwnerProposed(next_owner: Address)
+  event OwnerAccepted(new_owner: Address)
+  event Paused(by: Address)
+  event Unpaused(by: Address)
+  event MemberAdded(account: Address, power: u128)
+  event Delegated(member: Address, target: Address)
+  event TreasuryMinted(to: Address, amount: Amount<u128, decimals: 6>)
+  event TreasuryBurned(from: Address, amount: Amount<u128, decimals: 6>)
+  event TreasuryDeposited(from: Address, amount: Amount<u128, decimals: 6>)
+  event ProposalCreated(id: u64, proposer: Address, amount: Amount<u128, decimals: 6>)
+  event VoteCast(id: u64, voter: Address, weight: u128)
+  event ProposalQueued(id: u64, eta: u64)
+  event ProposalCanceled(id: u64, by: Address)
+  event ProposalExecuted(id: u64, amount: Amount<u128, decimals: 6>)
+  event CouncilApproved(id: u64, approver: Address)
+  event CouncilExecuted(id: u64, amount: Amount<u128, decimals: 6>)
+  event PayrollPaid(recipient: Address, amount: Amount<u128, decimals: 6>)
+  event VestingReleased(beneficiary: Address, amount: Amount<u128, decimals: 6>)
+  event GrantReleased(recipient: Address, amount: Amount<u128, decimals: 6>)
+  event GrantRefunded(funder: Address, amount: Amount<u128, decimals: 6>)
+
+  invariant quorum_positive
+    config.quorum >= 1
+
+  invariant supply_non_negative
+    config.total_supply >= 0
+
+  invariant fee_bounded
+    config.fee_bps <= 1000
+
+  init(config: mut DaoConfig, owner: Address, guardian: Address, governance: Address, timelock: Address, quorum: u128)
+    requires quorum > 0
+    does
+      config.owner = owner
+      config.guardian = guardian
+      config.governance = governance
+      config.timelock = timelock
+      config.quorum = quorum
+      config.paused = false
+
+  helper compute_fee(amount: u128, bps: u128) -> u128
+    return (amount * bps) / 10000
+
+  # --- Access Control ---
+  action propose_owner(config: mut DaoConfig, next_owner: Address)
+    by config.owner
+    does
+      config.pending_owner = next_owner
+    emits OwnerProposed(next_owner)
+
+  action accept_owner(config: mut DaoConfig)
+    by config.pending_owner
+    does
+      config.owner = caller
+    emits OwnerAccepted(caller)
+
+  action pause(config: mut DaoConfig)
+    by config.guardian
+    requires not config.paused
+    does
+      config.paused = true
+    emits Paused(caller)
+
+  action unpause(config: mut DaoConfig)
+    by config.governance
+    requires config.paused
+    does
+      config.paused = false
+    emits Unpaused(caller)
+
+  # --- Membership & Delegation ---
+  action add_member(config: mut DaoConfig, member: mut MemberRecord, account: Address, power: u128)
+    by config.governance
+    requires not config.paused
+    requires not member.active
+    requires power > 0
+    does
+      member.account = account
+      member.delegate = account
+      member.voting_power = power
+      member.active = true
+      let next_count = config.member_count + 1
+      config.member_count = next_count
+    emits MemberAdded(account, power)
+
+  action delegate_vote(config: DaoConfig, member: mut MemberRecord, target: Address)
+    by member.account
+    requires not config.paused
+    requires member.active
+    does
+      member.delegate = target
+    emits Delegated(caller, target)
+
+  # --- Treasury ---
+  action mint_treasury(config: mut DaoConfig, treasury: mut TokenBalance, amount: Amount<u128, decimals: 6>)
+    by config.governance
+    requires not config.paused
+    requires amount > 0
+    does
+      let next_supply = config.total_supply + amount
+      config.total_supply = next_supply
+      mint amount to treasury
+    emits TreasuryMinted(treasury.owner, amount)
+
+  action burn_treasury(config: mut DaoConfig, treasury: mut TokenBalance, amount: Amount<u128, decimals: 6>)
+    by config.governance
+    requires not config.paused
+    requires amount > 0
+    requires treasury.amount >= amount
+    does
+      let next_supply = config.total_supply - amount
+      config.total_supply = next_supply
+      burn amount from treasury
+    emits TreasuryBurned(treasury.owner, amount)
+
+  action deposit_treasury(config: DaoConfig, sender: mut TokenBalance, treasury: mut TokenBalance, amount: Amount<u128, decimals: 6>)
+    by sender.owner
+    requires not config.paused
+    requires amount > 0
+    requires sender.amount >= amount
+    does
+      transfer amount from sender to treasury
+    emits TreasuryDeposited(caller, amount)
+
+  # --- Governance & Timelock ---
+  action create_proposal(config: mut DaoConfig, proposal: mut Proposal, amount: Amount<u128, decimals: 6>)
+    by caller
+    requires not config.paused
+    requires amount > 0
+    does
+      let next_id = config.proposal_count + 1
+      config.proposal_count = next_id
+      proposal.id = next_id
+      proposal.proposer = caller
+      proposal.amount = amount
+      proposal.votes_for = 0
+      proposal.votes_against = 0
+      proposal.queued = false
+      proposal.canceled = false
+      proposal.executed = false
+    emits ProposalCreated(next_id, caller, amount)
+
+  action vote(config: DaoConfig, proposal: mut Proposal, weight: u128)
+    by caller
+    requires not config.paused
+    requires not proposal.canceled
+    requires not proposal.executed
+    requires weight > 0
+    does
+      let next_votes = proposal.votes_for + weight
+      proposal.votes_for = next_votes
+    emits VoteCast(proposal.id, caller, weight)
+
+  action queue_proposal(config: DaoConfig, proposal: mut Proposal, eta: u64)
+    by config.governance
+    requires not config.paused
+    requires not proposal.canceled
+    requires not proposal.executed
+    requires proposal.votes_for >= config.quorum
+    does
+      proposal.queued = true
+      proposal.eta = eta
+    emits ProposalQueued(proposal.id, eta)
+
+  action cancel_proposal(config: DaoConfig, proposal: mut Proposal)
+    by config.guardian
+    requires not proposal.executed
+    requires not proposal.canceled
+    does
+      proposal.canceled = true
+    emits ProposalCanceled(proposal.id, caller)
+
+  action execute_proposal(config: DaoConfig, proposal: mut Proposal, treasury: mut TokenBalance, dest: mut TokenBalance)
+    by config.timelock
+    requires not config.paused
+    requires proposal.queued
+    requires not proposal.canceled
+    requires not proposal.executed
+    requires proposal.votes_for >= config.quorum
+    requires treasury.amount >= proposal.amount
+    does
+      proposal.executed = true
+      transfer proposal.amount from treasury to dest
+    emits ProposalExecuted(proposal.id, proposal.amount)
+
+  # --- Multisig Guardian Council ---
+  action council_approve(config: DaoConfig, tx: mut CouncilTx)
+    by caller
+    requires not config.paused
+    requires not tx.executed
+    does
+      let next_approvals = tx.approvals + 1
+      tx.approvals = next_approvals
+    emits CouncilApproved(tx.id, caller)
+
+  action council_execute(config: DaoConfig, council: CouncilConfig, tx: mut CouncilTx, treasury: mut TokenBalance, dest: mut TokenBalance)
+    by config.governance
+    requires not config.paused
+    requires not tx.executed
+    requires council.threshold > 0
+    requires tx.approvals >= council.threshold
+    requires treasury.amount >= tx.amount
+    does
+      tx.executed = true
+      transfer tx.amount from treasury to dest
+    emits CouncilExecuted(tx.id, tx.amount)
+
+  # --- Automated Payroll ---
+  action run_payroll(config: DaoConfig, stream: mut PayrollStream, treasury: mut TokenBalance, dest: mut TokenBalance)
+    by anyone
+    automated every stream.interval when stream.active
+    requires not config.paused
+    requires stream.active
+    requires treasury.amount >= stream.amount
+    does
+      let next_paid = stream.last_paid + stream.interval
+      stream.last_paid = next_paid
+      transfer stream.amount from treasury to dest
+    emits PayrollPaid(stream.recipient, stream.amount)
+
+  # --- Contributor Vesting ---
+  action release_vesting(config: DaoConfig, schedule: mut VestingSchedule, treasury: mut TokenBalance, dest: mut TokenBalance, amount: Amount<u128, decimals: 6>)
+    by anyone
+    automated every schedule.interval when schedule.total_amount > schedule.released
+    requires not config.paused
+    requires not schedule.revoked
+    requires amount > 0
+    requires treasury.amount >= amount
+    does
+      let next_rel = schedule.released + amount
+      schedule.released = next_rel
+      let next_claim = schedule.last_claimed + schedule.interval
+      schedule.last_claimed = next_claim
+      transfer amount from treasury to dest
+    emits VestingReleased(schedule.beneficiary, amount)
+
+  # --- Grant Escrow ---
+  action release_grant(config: DaoConfig, deal: mut GrantDeal, escrow_vault: mut GrantDeposit, recipient_vault: mut GrantDeposit)
+    by deal.arbiter
+    requires not config.paused
+    requires not deal.released
+    requires not deal.refunded
+    requires escrow_vault.amount >= deal.amount
+    does
+      deal.released = true
+      transfer deal.amount from escrow_vault to recipient_vault
+    emits GrantReleased(deal.recipient, deal.amount)
+
+  action refund_grant(config: DaoConfig, deal: mut GrantDeal, escrow_vault: mut GrantDeposit, funder_vault: mut GrantDeposit)
+    by deal.arbiter
+    requires not config.paused
+    requires not deal.released
+    requires not deal.refunded
+    requires escrow_vault.amount >= deal.amount
+    does
+      deal.refunded = true
+      transfer deal.amount from escrow_vault to funder_vault
+    emits GrantRefunded(deal.funder, deal.amount)
+
+  view is_paused(config: DaoConfig) -> Bool
+    return config.paused
+
+  view proposal_votes(proposal: Proposal) -> u128
+    return proposal.votes_for

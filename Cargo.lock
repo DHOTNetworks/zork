@@ -103,7 +103,6 @@ dependencies = [
 name = "zork-backend-evm"
 version = "0.1.0"
 dependencies = [
- "zork-diagnostics",
  "zork-ir",
 ]
 
@@ -111,7 +110,6 @@ dependencies = [
 name = "zork-backend-solana"
 version = "0.1.0"
 dependencies = [
- "zork-diagnostics",
  "zork-ir",
 ]
 
@@ -156,7 +154,6 @@ dependencies = [
 name = "zork-verify"
 version = "0.1.0"
 dependencies = [
- "zork-diagnostics",
  "zork-ir",
 ]
 

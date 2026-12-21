@@ -3,10 +3,17 @@
 pub mod abi;
 pub mod asm;
 
+use std::collections::HashMap;
+
 use zork_ir::mir::{MirBinOp, MirModule, MirStmt, MirTerminator, MirType, MirValue};
 use zork_ir::ZirModule;
 
-use crate::abi::{abi_type_name, function_selector, StorageLayout, REENTRANCY_GUARD_SLOT};
+use crate::abi::{abi_type_name, event_signature, event_topic, function_selector, StorageLayout, REENTRANCY_GUARD_SLOT};
+
+struct YulEnv<'a> {
+    rec_params: &'a HashMap<String, String>,
+    scratch_off: u64,
+}
 
 /// Lowers a typed `MirModule` into strict, auditable EVM Yul.
 pub fn emit_yul_from_mir(mir: &MirModule) -> String {
@@ -16,6 +23,11 @@ pub fn emit_yul_from_mir(mir: &MirModule) -> String {
     out.push_str(&format!("object \"{}\" {{\n", mir.name));
     out.push_str("  code {\n");
     if let Some(init) = &mir.init {
+        let scratch = ((init.params.len() * 32) as u64).max(64);
+        out.push_str(&format!(
+            "    function initMapSlot(key, baseSlot) -> slot {{\n      mstore({scratch}, key)\n      mstore({}, baseSlot)\n      slot := keccak256({scratch}, 64)\n    }}\n",
+            scratch + 32
+        ));
         if !init.params.is_empty() {
             let args_bytes = init.params.len() * 32;
             out.push_str(&format!(
@@ -32,25 +44,23 @@ pub fn emit_yul_from_mir(mir: &MirModule) -> String {
                 }
             }
         }
-        // Lower init assignments into deterministic storage slots
+        let rec_params = StorageLayout::record_params_of(init);
+        let env = YulEnv { rec_params: &rec_params, scratch_off: scratch };
+        // Lower init assignments into deterministic keccak-keyed storage slots
         for bb in &init.blocks {
             for stmt in &bb.stmts {
                 match stmt {
                     MirStmt::Assign { target, value } => {
-                        let slot = match target {
-                            MirValue::Field { base, field } => layout.slot_of_field(base, field),
-                            MirValue::Local(n) => layout.slot_of(n),
-                            _ => 1,
-                        };
+                        let slot_expr = emit_target_slot_yul(target, &env, &mut layout, true);
                         out.push_str(&format!(
-                            "    sstore({slot}, {})\n",
-                            emit_val(value, &mut layout)
+                            "    sstore({slot_expr}, {})\n",
+                            emit_val(value, &env, &mut layout, true)
                         ));
                     }
                     MirStmt::Require { cond, .. } => {
                         out.push_str(&format!(
                             "    if iszero({}) {{ revert(0, 0) }}\n",
-                            emit_val(cond, &mut layout)
+                            emit_val(cond, &env, &mut layout, true)
                         ));
                     }
                     _ => {}
@@ -88,13 +98,16 @@ pub fn emit_yul_from_mir(mir: &MirModule) -> String {
     out.push_str("        if iszero(b) { revert(0, 0) }\n");
     out.push_str("        r := mod(a, b)\n");
     out.push_str("      }\n");
-    // Reentrancy guard
+    // Reentrancy guard + keccak256 mapping slot helper
     out.push_str(&format!(
         "      function enterGuard() {{\n        if sload({REENTRANCY_GUARD_SLOT}) {{ revert(0, 0) }}\n        sstore({REENTRANCY_GUARD_SLOT}, 1)\n      }}\n"
     ));
     out.push_str(&format!(
         "      function exitGuard() {{ sstore({REENTRANCY_GUARD_SLOT}, 0) }}\n"
     ));
+    out.push_str(
+        "      function mapSlot(key, baseSlot) -> slot {\n        mstore(0, key)\n        mstore(32, baseSlot)\n        slot := keccak256(0, 64)\n      }\n",
+    );
     out.push_str("      if lt(calldatasize(), 4) { revert(0, 0) }\n");
     out.push_str("      let selector := shr(224, calldataload(0))\n");
     out.push_str("      switch selector\n");
@@ -104,7 +117,9 @@ pub fn emit_yul_from_mir(mir: &MirModule) -> String {
         let sig = format!("{}({})", func.name, param_tys.join(","));
         let sel = function_selector(&sig);
         out.push_str(&format!("      case 0x{sel:08x} {{ // {sig}\n"));
-        out.push_str("        enterGuard()\n");
+        if func.is_action {
+            out.push_str("        enterGuard()\n");
+        }
 
         // Calldata decoding with bounds check
         let min_size = 4 + func.params.len() * 32;
@@ -115,6 +130,9 @@ pub fn emit_yul_from_mir(mir: &MirModule) -> String {
             out.push_str(&format!("        let arg_{pname} := calldataload({})\n", 4 + i * 32));
         }
 
+        let rec_params = StorageLayout::record_params_of(func);
+        let env = YulEnv { rec_params: &rec_params, scratch_off: 0 };
+
         // Auth check
         if let Some(auth) = &func.auth_check {
             match auth {
@@ -122,7 +140,7 @@ pub fn emit_yul_from_mir(mir: &MirModule) -> String {
                 MirValue::Caller => out.push_str("        // auth: caller\n"),
                 other => out.push_str(&format!(
                     "        if iszero(caller()) {{ revert(0, 0) }}\n        if iszero(eq(caller(), {})) {{ revert(0, 0) }}\n",
-                    emit_val(other, &mut layout)
+                    emit_val(other, &env, &mut layout, false)
                 )),
             }
         }
@@ -130,107 +148,82 @@ pub fn emit_yul_from_mir(mir: &MirModule) -> String {
         // Automated action timestamp / interval guard
         if func.automated {
             let last_paid_slot = layout.slot_of_field(&func.name, "last_run");
+            let next_ts = match &func.automated_interval {
+                Some(iv) => format!("safeAdd(timestamp(), {})", emit_val(iv, &env, &mut layout, false)),
+                None => "timestamp()".to_string(),
+            };
             out.push_str(&format!(
-                "        // automated keeper interval guard\n        if lt(timestamp(), sload({last_paid_slot})) {{ revert(0, 0) }}\n        sstore({last_paid_slot}, timestamp())\n"
+                "        // automated keeper interval guard\n        if lt(timestamp(), sload({last_paid_slot})) {{ revert(0, 0) }}\n        sstore({last_paid_slot}, {next_ts})\n"
             ));
         }
 
         // Lower basic blocks
+        let mut declared_locals: std::collections::HashSet<String> = func
+            .params
+            .iter()
+            .map(|(n, _, _)| n.clone())
+            .collect();
         for bb in &func.blocks {
             for stmt in &bb.stmts {
                 match stmt {
                     MirStmt::Require { cond, .. } => {
                         out.push_str(&format!(
                             "        if iszero({}) {{ revert(0, 0) }}\n",
-                            emit_val(cond, &mut layout)
+                            emit_val(cond, &env, &mut layout, false)
                         ));
                     }
-                    MirStmt::Assign { target, value } => {
-                        let val_str = emit_val(value, &mut layout);
-                        match target {
-                            MirValue::Index { base, index } => {
-                                let base_slot = match base.as_ref() {
-                                    MirValue::Field { base: b, field: f } => layout.slot_of_field(b, f),
-                                    MirValue::Local(n) => layout.slot_of(n),
-                                    _ => 1,
-                                };
-                                let idx_str = emit_val(index, &mut layout);
-                                out.push_str(&format!(
-                                    "        sstore(safeAdd({base_slot}, {idx_str}), {val_str})\n"
-                                ));
-                            }
-                            MirValue::Field { base, field } => {
-                                let slot = layout.slot_of_field(base, field);
-                                out.push_str(&format!("        sstore({slot}, {val_str})\n"));
-                            }
-                            MirValue::Local(n) => {
-                                let slot = layout.slot_of(n);
-                                out.push_str(&format!("        sstore({slot}, {val_str})\n"));
-                            }
-                            _ => out.push_str(&format!("        sstore(0, {val_str})\n")),
+                    MirStmt::Assign { target: MirValue::Local(name), value } => {
+                        let val_str = emit_val(value, &env, &mut layout, false);
+                        if declared_locals.insert(name.clone()) {
+                            out.push_str(&format!("        let arg_{name} := {val_str}\n"));
+                        } else {
+                            out.push_str(&format!("        arg_{name} := {val_str}\n"));
                         }
                     }
+                    MirStmt::Assign { target, value } => {
+                        let val_str = emit_val(value, &env, &mut layout, false);
+                        let slot_expr = emit_target_slot_yul(target, &env, &mut layout, false);
+                        out.push_str(&format!("        sstore({slot_expr}, {val_str})\n"));
+                    }
                     MirStmt::CheckedBinOp { dst, op, lhs, rhs, .. } => {
-                        let helper = match op {
-                            MirBinOp::Add => "safeAdd",
-                            MirBinOp::Sub => "safeSub",
-                            MirBinOp::Mul => "safeMul",
-                            MirBinOp::Div => "safeDiv",
-                            MirBinOp::Rem => "safeMod",
-                            MirBinOp::Eq => "eq",
-                            MirBinOp::Lt => "lt",
-                            MirBinOp::Gt => "gt",
-                            MirBinOp::And => "and",
-                            MirBinOp::Or => "or",
-                            _ => "add",
-                        };
-                        out.push_str(&format!(
-                            "        let arg_{dst} := {helper}({}, {})\n",
-                            emit_val(lhs, &mut layout),
-                            emit_val(rhs, &mut layout)
-                        ));
+                        let expr = emit_binop_yul(*op, lhs, rhs, &env, &mut layout, false);
+                        if declared_locals.insert(dst.clone()) {
+                            out.push_str(&format!("        let arg_{dst} := {expr}\n"));
+                        } else {
+                            out.push_str(&format!("        arg_{dst} := {expr}\n"));
+                        }
                     }
                     MirStmt::Transfer { amount, from, to } => {
-                        let amt = emit_val(amount, &mut layout);
-                        let from_slot = match from {
-                            MirValue::Local(n) => layout.slot_of_field(n, "amount"),
-                            MirValue::Field { base, field } => layout.slot_of_field(base, field),
-                            _ => 1,
-                        };
-                        let to_slot = match to {
-                            MirValue::Local(n) => layout.slot_of_field(n, "amount"),
-                            MirValue::Field { base, field } => layout.slot_of_field(base, field),
-                            _ => 2,
-                        };
+                        let amt = emit_val(amount, &env, &mut layout, false);
+                        let from_slot = emit_res_slot_yul(from, &env, &mut layout, false);
+                        let to_slot = emit_res_slot_yul(to, &env, &mut layout, false);
                         out.push_str(&format!(
-                            "        let _from_bal := sload({from_slot})\n        if gt({amt}, _from_bal) {{ revert(0, 0) }}\n        sstore({from_slot}, sub(_from_bal, {amt}))\n        sstore({to_slot}, safeAdd(sload({to_slot}), {amt}))\n"
+                            "        let _from_slot := {from_slot}\n        let _to_slot := {to_slot}\n        let _from_bal := sload(_from_slot)\n        if gt({amt}, _from_bal) {{ revert(0, 0) }}\n        sstore(_from_slot, sub(_from_bal, {amt}))\n        sstore(_to_slot, safeAdd(sload(_to_slot), {amt}))\n"
                         ));
                     }
                     MirStmt::Mint { amount, to } => {
-                        let amt = emit_val(amount, &mut layout);
-                        let to_slot = match to {
-                            MirValue::Local(n) => layout.slot_of_field(n, "amount"),
-                            MirValue::Field { base, field } => layout.slot_of_field(base, field),
-                            _ => 2,
-                        };
+                        let amt = emit_val(amount, &env, &mut layout, false);
+                        let to_slot = emit_res_slot_yul(to, &env, &mut layout, false);
                         out.push_str(&format!(
-                            "        sstore({to_slot}, safeAdd(sload({to_slot}), {amt}))\n"
+                            "        let _to_slot := {to_slot}\n        sstore(_to_slot, safeAdd(sload(_to_slot), {amt}))\n"
                         ));
                     }
                     MirStmt::Burn { amount, from } => {
-                        let amt = emit_val(amount, &mut layout);
-                        let from_slot = match from {
-                            MirValue::Local(n) => layout.slot_of_field(n, "amount"),
-                            MirValue::Field { base, field } => layout.slot_of_field(base, field),
-                            _ => 1,
-                        };
+                        let amt = emit_val(amount, &env, &mut layout, false);
+                        let from_slot = emit_res_slot_yul(from, &env, &mut layout, false);
                         out.push_str(&format!(
-                            "        sstore({from_slot}, safeSub(sload({from_slot}), {amt}))\n"
+                            "        let _from_slot := {from_slot}\n        sstore(_from_slot, safeSub(sload(_from_slot), {amt}))\n"
                         ));
                     }
                     MirStmt::Emit { event_name, .. } => {
-                        let topic = function_selector(event_name);
-                        out.push_str(&format!("        log1(0, 0, 0x{topic:08x}) // event {event_name}\n"));
+                        let sig = event_signature(event_name, mir);
+                        let topic = event_topic(&sig);
+                        let mut topic_hex = String::with_capacity(66);
+                        topic_hex.push_str("0x");
+                        for b in topic {
+                            topic_hex.push_str(&format!("{b:02x}"));
+                        }
+                        out.push_str(&format!("        log1(0, 0, {topic_hex}) // event {sig}\n"));
                     }
                     MirStmt::ExternalCall { target, .. } => {
                         out.push_str(&format!("        // external call: {target}\n"));
@@ -239,19 +232,21 @@ pub fn emit_yul_from_mir(mir: &MirModule) -> String {
                         out.push_str(&format!("        // create {type_name}\n"));
                     }
                     MirStmt::Destroy { target } => {
-                        out.push_str(&format!("        // destroy {}\n", emit_val(target, &mut layout)));
+                        out.push_str(&format!("        // destroy {}\n", emit_val(target, &env, &mut layout, false)));
                     }
                 }
             }
         }
 
-        out.push_str("        exitGuard()\n");
+        if func.is_action {
+            out.push_str("        exitGuard()\n");
+        }
         if func.ret_ty != MirType::Unit {
             let ret_expr = func
                 .blocks
                 .last()
                 .and_then(|bb| match &bb.terminator {
-                    MirTerminator::Return(Some(v)) => Some(emit_val(v, &mut layout)),
+                    MirTerminator::Return(Some(v)) => Some(emit_val(v, &env, &mut layout, false)),
                     _ => None,
                 })
                 .unwrap_or_else(|| "1".into());
@@ -279,24 +274,91 @@ pub fn emit_yul_from_mir(mir: &MirModule) -> String {
     out
 }
 
-fn emit_val(val: &MirValue, layout: &mut StorageLayout) -> String {
+fn map_slot_fn_name(in_init: bool) -> &'static str {
+    if in_init { "initMapSlot" } else { "mapSlot" }
+}
+
+fn emit_target_slot_yul(val: &MirValue, env: &YulEnv<'_>, layout: &mut StorageLayout, in_init: bool) -> String {
+    let _ = env.scratch_off;
+    match val {
+        MirValue::Index { base, index } => {
+            let base_slot = emit_target_slot_yul(base, env, layout, in_init);
+            let idx_str = emit_val(index, env, layout, in_init);
+            format!("{}({idx_str}, {base_slot})", map_slot_fn_name(in_init))
+        }
+        MirValue::Field { base, field } => {
+            if let Some(rec_name) = env.rec_params.get(base) {
+                let base_slot = layout.slot_of_field(rec_name, field);
+                format!("{}(arg_{base}, {base_slot})", map_slot_fn_name(in_init))
+            } else if in_init && layout.record_names.contains(base) {
+                let base_slot = layout.slot_of_field(base, field);
+                format!("{}(0, {base_slot})", map_slot_fn_name(in_init))
+            } else {
+                layout.slot_of_field(base, field).to_string()
+            }
+        }
+        MirValue::Local(n) => layout.slot_of(n).to_string(),
+        _ => "1".into(),
+    }
+}
+
+fn emit_res_slot_yul(val: &MirValue, env: &YulEnv<'_>, layout: &mut StorageLayout, in_init: bool) -> String {
+    match val {
+        MirValue::Local(n) => {
+            if let Some(rec_name) = env.rec_params.get(n) {
+                let base_slot = layout.slot_of_field(rec_name, "amount");
+                format!("{}(arg_{n}, {base_slot})", map_slot_fn_name(in_init))
+            } else {
+                layout.slot_of_field(n, "amount").to_string()
+            }
+        }
+        MirValue::Field { .. } | MirValue::Index { .. } => emit_target_slot_yul(val, env, layout, in_init),
+        _ => "1".into(),
+    }
+}
+
+fn emit_binop_yul(op: MirBinOp, lhs: &MirValue, rhs: &MirValue, env: &YulEnv<'_>, layout: &mut StorageLayout, in_init: bool) -> String {
+    let a = emit_val(lhs, env, layout, in_init);
+    let b = emit_val(rhs, env, layout, in_init);
+    match op {
+        MirBinOp::Add => format!("safeAdd({a}, {b})"),
+        MirBinOp::Sub => format!("safeSub({a}, {b})"),
+        MirBinOp::Mul => format!("safeMul({a}, {b})"),
+        MirBinOp::Div => format!("safeDiv({a}, {b})"),
+        MirBinOp::Rem => format!("safeMod({a}, {b})"),
+        MirBinOp::Eq => format!("eq({a}, {b})"),
+        MirBinOp::NotEq => format!("iszero(eq({a}, {b}))"),
+        MirBinOp::Lt => format!("lt({a}, {b})"),
+        MirBinOp::LtEq => format!("iszero(gt({a}, {b}))"),
+        MirBinOp::Gt => format!("gt({a}, {b})"),
+        MirBinOp::GtEq => format!("iszero(lt({a}, {b}))"),
+        MirBinOp::And => format!("and(iszero(iszero({a})), iszero(iszero({b})))"),
+        MirBinOp::Or => format!("or(iszero(iszero({a})), iszero(iszero({b})))"),
+    }
+}
+
+fn emit_val(val: &MirValue, env: &YulEnv<'_>, layout: &mut StorageLayout, in_init: bool) -> String {
     match val {
         MirValue::Local(n) if n == "expr" => "1".into(),
         MirValue::Local(n) => format!("arg_{n}"),
-        MirValue::Field { base, field } => format!("sload({})", layout.slot_of_field(base, field)),
-        MirValue::Index { base, index } => {
-            let base_slot = match base.as_ref() {
-                MirValue::Field { base: b, field: f } => layout.slot_of_field(b, f),
-                MirValue::Local(n) => layout.slot_of(n),
-                _ => 1,
-            };
-            let idx_str = emit_val(index, layout);
-            format!("sload(safeAdd({base_slot}, {idx_str}))")
+        MirValue::Field { .. } | MirValue::Index { .. } => {
+            format!("sload({})", emit_target_slot_yul(val, env, layout, in_init))
         }
+        MirValue::MapLiteral(_) => "0".into(),
+        MirValue::Not(inner) => format!("iszero({})", emit_val(inner, env, layout, in_init)),
+        MirValue::Binary { op, lhs, rhs } => emit_binop_yul(*op, lhs, rhs, env, layout, in_init),
         MirValue::Bool(true) => "1".into(),
         MirValue::Bool(false) => "0".into(),
         MirValue::Int(v) => v.clone(),
-        MirValue::Str(s) => format!("/* \"{s}\" */ 0"),
+        MirValue::Str(s) => {
+            let hash = crate::abi::keccak256(s.as_bytes());
+            let mut hex = String::with_capacity(66);
+            hex.push_str("0x");
+            for b in hash {
+                hex.push_str(&format!("{b:02x}"));
+            }
+            hex
+        }
         MirValue::Caller | MirValue::Owner => "caller()".into(),
     }
 }
@@ -349,6 +411,7 @@ pub fn emit_yul(module: &ZirModule) -> String {
 
 pub fn emit_abi_json_from_mir(mir: &MirModule) -> String {
     let mut entries = Vec::new();
+    let mut seen_events = std::collections::BTreeSet::new();
     if let Some(init) = &mir.init {
         let inputs: Vec<String> = init
             .params
@@ -356,7 +419,7 @@ pub fn emit_abi_json_from_mir(mir: &MirModule) -> String {
             .map(|(n, t, _)| format!(r#"{{"name":"{}","type":"{}"}}"#, n, abi_type_name(t)))
             .collect();
         entries.push(format!(
-            r#"  {{"type":"constructor","inputs":[{}]}}"#,
+            r#"  {{"type":"constructor","inputs":[{}],"stateMutability":"nonpayable"}}"#,
             inputs.join(",")
         ));
     }
@@ -366,11 +429,72 @@ pub fn emit_abi_json_from_mir(mir: &MirModule) -> String {
             .iter()
             .map(|(n, t, _)| format!(r#"{{"name":"{}","type":"{}"}}"#, n, abi_type_name(t)))
             .collect();
+        let outputs = if func.ret_ty == MirType::Unit {
+            String::new()
+        } else {
+            format!(r#"{{"name":"","type":"{}"}}"#, abi_type_name(&func.ret_ty))
+        };
+        let state_mutability = if func.is_action { "nonpayable" } else { "view" };
         entries.push(format!(
-            r#"  {{"type":"function","name":"{}","inputs":[{}]}}"#,
+            r#"  {{"type":"function","name":"{}","inputs":[{}],"outputs":[{}],"stateMutability":"{}"}}"#,
             func.name,
-            inputs.join(",")
+            inputs.join(","),
+            outputs,
+            state_mutability
         ));
+        for bb in &func.blocks {
+            for stmt in &bb.stmts {
+                if let MirStmt::Emit { event_name, args } = stmt {
+                    if seen_events.insert(event_name.clone()) {
+                        let ev_inputs: Vec<String> =
+                            if let Some(ev) = mir.events.iter().find(|e| e.name == *event_name) {
+                                ev.params
+                                    .iter()
+                                    .map(|(n, t)| {
+                                        format!(
+                                            r#"{{"name":"{n}","type":"{}","indexed":false}}"#,
+                                            abi_type_name(t)
+                                        )
+                                    })
+                                    .collect()
+                            } else {
+                                args.iter()
+                                    .enumerate()
+                                    .map(|(i, _)| {
+                                        format!(
+                                            r#"{{"name":"arg{i}","type":"uint256","indexed":false}}"#
+                                        )
+                                    })
+                                    .collect()
+                            };
+                        entries.push(format!(
+                            r#"  {{"type":"event","name":"{}","inputs":[{}],"anonymous":false}}"#,
+                            event_name,
+                            ev_inputs.join(",")
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    for ev in &mir.events {
+        if seen_events.insert(ev.name.clone()) {
+            let ev_inputs: Vec<String> = ev
+                .params
+                .iter()
+                .map(|(n, t)| {
+                    format!(
+                        r#"{{"name":"{n}","type":"{}","indexed":false}}"#,
+                        abi_type_name(t)
+                    )
+                })
+                .collect();
+            entries.push(format!(
+                r#"  {{"type":"event","name":"{}","inputs":[{}],"anonymous":false}}"#,
+                ev.name,
+                ev_inputs.join(",")
+            ));
+        }
     }
     format!("[\n{}\n]\n", entries.join(",\n"))
 }

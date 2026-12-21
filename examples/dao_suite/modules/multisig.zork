@@ -1,0 +1,63 @@
+import std::multisig
+
+contract DaoMultisig
+  version 2
+
+  resource TokenBalance
+    owner: Address
+    amount: Amount<u128, decimals: 6>
+
+  entity CouncilConfig
+    admin: Address
+    threshold: u64 = 2
+    owner_count: u64 = 3
+    paused: Bool = false
+
+  entity CouncilTx
+    id: u64
+    amount: Amount<u128, decimals: 6>
+    approvals: u64 = 0
+    executed: Bool = false
+
+  event CouncilTxApproved(id: u64, approver: Address, approvals: u64)
+  event CouncilTxExecuted(id: u64, amount: Amount<u128, decimals: 6>)
+  event ThresholdUpdated(new_threshold: u64)
+
+  invariant threshold_positive
+    config.threshold >= 1
+
+  init(config: mut CouncilConfig, admin: Address, threshold: u64, owner_count: u64)
+    requires threshold > 0
+    does
+      config.admin = admin
+      config.threshold = threshold
+      config.owner_count = owner_count
+      config.paused = false
+
+  action approve_tx(config: CouncilConfig, tx: mut CouncilTx)
+    by caller
+    requires not config.paused
+    requires not tx.executed
+    does
+      let next_approvals = tx.approvals + 1
+      tx.approvals = next_approvals
+    emits CouncilTxApproved(tx.id, caller, next_approvals)
+
+  action execute_tx(config: CouncilConfig, tx: mut CouncilTx, treasury: mut TokenBalance, dest: mut TokenBalance)
+    by config.admin
+    requires not config.paused
+    requires not tx.executed
+    requires tx.approvals >= config.threshold
+    requires treasury.amount >= tx.amount
+    does
+      tx.executed = true
+      transfer tx.amount from treasury to dest
+    emits CouncilTxExecuted(tx.id, tx.amount)
+
+  action set_threshold(config: mut CouncilConfig, new_threshold: u64)
+    by config.admin
+    requires new_threshold > 0
+    requires new_threshold <= config.owner_count
+    does
+      config.threshold = new_threshold
+    emits ThresholdUpdated(new_threshold)

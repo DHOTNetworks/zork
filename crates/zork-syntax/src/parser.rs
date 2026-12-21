@@ -914,6 +914,34 @@ impl Parser {
                 self.expect(TokenKind::RParen)?;
                 Ok(inner)
             }
+            TokenKind::LBrace => {
+                let mut entries = Vec::new();
+                while matches!(self.peek().kind, TokenKind::Newline | TokenKind::Indent | TokenKind::Dedent) {
+                    self.bump();
+                }
+                while !matches!(self.peek().kind, TokenKind::RBrace | TokenKind::Eof) {
+                    let key = self.parse_expr()?;
+                    self.expect(TokenKind::Colon)?;
+                    let val = self.parse_expr()?;
+                    entries.push((key, val));
+                    while matches!(self.peek().kind, TokenKind::Newline | TokenKind::Indent | TokenKind::Dedent) {
+                        self.bump();
+                    }
+                    if matches!(self.peek().kind, TokenKind::Comma) {
+                        self.bump();
+                        while matches!(self.peek().kind, TokenKind::Newline | TokenKind::Indent | TokenKind::Dedent) {
+                            self.bump();
+                        }
+                    } else {
+                        break;
+                    }
+                }
+                let rspan = self.expect(TokenKind::RBrace)?.span;
+                Ok(Expr::DictLiteral {
+                    entries,
+                    span: Span { start: tok.span.start, end: rspan.end },
+                })
+            }
             other => Err(self.err(format!("unexpected expression token: {:?}", other), tok.span)),
         }
     }

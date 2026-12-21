@@ -1,0 +1,62 @@
+import std::autopay
+
+contract DaoPayroll
+  version 2
+
+  resource TokenBalance
+    owner: Address
+    amount: Amount<u128, decimals: 6>
+
+  entity PayrollConfig
+    governance: Address
+    paused: Bool = false
+
+  entity Stream
+    recipient: Address
+    amount: Amount<u128, decimals: 6>
+    interval: u64 = 2592000
+    last_paid: u64 = 0
+    active: Bool = true
+
+  event StreamCreated(recipient: Address, amount: Amount<u128, decimals: 6>)
+  event StreamPaid(recipient: Address, amount: Amount<u128, decimals: 6>)
+  event StreamCanceled(recipient: Address)
+
+  invariant stream_amount_non_negative
+    stream.amount >= 0
+
+  init(config: mut PayrollConfig, governance: Address)
+    does
+      config.governance = governance
+      config.paused = false
+
+  action create_stream(config: PayrollConfig, stream: mut Stream, recipient: Address, amount: Amount<u128, decimals: 6>, interval: u64)
+    by config.governance
+    requires not config.paused
+    requires amount > 0
+    requires interval > 0
+    does
+      stream.recipient = recipient
+      stream.amount = amount
+      stream.interval = interval
+      stream.active = true
+    emits StreamCreated(recipient, amount)
+
+  action cancel_stream(config: PayrollConfig, stream: mut Stream)
+    by config.governance
+    requires stream.active
+    does
+      stream.active = false
+    emits StreamCanceled(stream.recipient)
+
+  action run_payroll(config: PayrollConfig, stream: mut Stream, treasury: mut TokenBalance, dest: mut TokenBalance)
+    by anyone
+    automated every stream.interval when stream.active
+    requires not config.paused
+    requires stream.active
+    requires treasury.amount >= stream.amount
+    does
+      let next_paid = stream.last_paid + stream.interval
+      stream.last_paid = next_paid
+      transfer stream.amount from treasury to dest
+    emits StreamPaid(stream.recipient, stream.amount)

@@ -1,0 +1,98 @@
+import std::dao
+import std::math
+
+contract DaoGovernance
+  version 2
+
+  entity GovConfig
+    governance: Address
+    guardian: Address
+    quorum: u128
+    proposal_threshold: u128
+    voting_period: u64 = 259200
+    proposal_count: u64 = 0
+    paused: Bool = false
+
+  entity Proposal
+    id: u64
+    proposer: Address
+    amount: Amount<u128, decimals: 6>
+    votes_for: u128 = 0
+    votes_against: u128 = 0
+    queued: Bool = false
+    canceled: Bool = false
+    executed: Bool = false
+
+  event ProposalCreated(id: u64, proposer: Address, amount: Amount<u128, decimals: 6>)
+  event VoteCast(id: u64, voter: Address, weight: u128)
+  event AgainstVoteCast(id: u64, voter: Address, weight: u128)
+  event ProposalCanceled(id: u64, by: Address)
+  event QuorumUpdated(new_quorum: u128)
+
+  invariant quorum_positive
+    config.quorum >= 1
+
+  init(config: mut GovConfig, governance: Address, guardian: Address, quorum: u128)
+    requires quorum > 0
+    does
+      config.governance = governance
+      config.guardian = guardian
+      config.quorum = quorum
+      config.paused = false
+
+  action create_proposal(config: mut GovConfig, proposal: mut Proposal, amount: Amount<u128, decimals: 6>)
+    by caller
+    requires not config.paused
+    requires amount > 0
+    does
+      let next_id = config.proposal_count + 1
+      config.proposal_count = next_id
+      proposal.id = next_id
+      proposal.proposer = caller
+      proposal.amount = amount
+      proposal.votes_for = 0
+      proposal.votes_against = 0
+      proposal.queued = false
+      proposal.canceled = false
+      proposal.executed = false
+    emits ProposalCreated(next_id, caller, amount)
+
+  action vote_for(config: GovConfig, proposal: mut Proposal, weight: u128)
+    by caller
+    requires not config.paused
+    requires not proposal.canceled
+    requires not proposal.executed
+    requires weight > 0
+    does
+      let next_for = proposal.votes_for + weight
+      proposal.votes_for = next_for
+    emits VoteCast(proposal.id, caller, weight)
+
+  action vote_against(config: GovConfig, proposal: mut Proposal, weight: u128)
+    by caller
+    requires not config.paused
+    requires not proposal.canceled
+    requires not proposal.executed
+    requires weight > 0
+    does
+      let next_against = proposal.votes_against + weight
+      proposal.votes_against = next_against
+    emits AgainstVoteCast(proposal.id, caller, weight)
+
+  action cancel_proposal(config: GovConfig, proposal: mut Proposal)
+    by config.guardian
+    requires not proposal.executed
+    requires not proposal.canceled
+    does
+      proposal.canceled = true
+    emits ProposalCanceled(proposal.id, caller)
+
+  action update_quorum(config: mut GovConfig, new_quorum: u128)
+    by config.governance
+    requires new_quorum > 0
+    does
+      config.quorum = new_quorum
+    emits QuorumUpdated(new_quorum)
+
+  view votes_for(proposal: Proposal) -> u128
+    return proposal.votes_for

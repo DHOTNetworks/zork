@@ -1,0 +1,86 @@
+import std::token
+
+contract DaoMembers
+  version 2
+
+  resource GovTokenBalance
+    owner: Address
+    amount: Amount<u128, decimals: 6>
+
+  entity MemberRegistry
+    admin: Address
+    member_count: u64 = 0
+    total_staked: Amount<u128, decimals: 6> = 0
+    paused: Bool = false
+
+  entity MemberRecord
+    account: Address
+    delegate: Address
+    voting_power: u128 = 0
+    active: Bool = false
+
+  event MemberJoined(account: Address)
+  event MemberRemoved(account: Address)
+  event VotingPowerDelegated(member: Address, delegate: Address, power: u128)
+  event GovTokensStaked(member: Address, amount: Amount<u128, decimals: 6>)
+
+  invariant member_count_non_negative
+    registry.member_count >= 0
+
+  invariant staked_non_negative
+    registry.total_staked >= 0
+
+  init(registry: mut MemberRegistry, admin: Address)
+    does
+      registry.admin = admin
+      registry.member_count = 0
+      registry.paused = false
+
+  action add_member(registry: mut MemberRegistry, member: mut MemberRecord, account: Address, initial_power: u128)
+    by registry.admin
+    requires not registry.paused
+    requires not member.active
+    requires initial_power > 0
+    does
+      member.account = account
+      member.delegate = account
+      member.voting_power = initial_power
+      member.active = true
+      let next_count = registry.member_count + 1
+      registry.member_count = next_count
+    emits MemberJoined(account)
+
+  action remove_member(registry: mut MemberRegistry, member: mut MemberRecord)
+    by registry.admin
+    requires member.active
+    does
+      member.active = false
+      member.voting_power = 0
+      let next_count = registry.member_count - 1
+      registry.member_count = next_count
+    emits MemberRemoved(member.account)
+
+  action delegate(registry: MemberRegistry, member: mut MemberRecord, target: Address)
+    by member.account
+    requires not registry.paused
+    requires member.active
+    does
+      member.delegate = target
+    emits VotingPowerDelegated(caller, target, member.voting_power)
+
+  action stake_tokens(registry: mut MemberRegistry, member: mut MemberRecord, user_vault: mut GovTokenBalance, stake_vault: mut GovTokenBalance, amount: Amount<u128, decimals: 6>)
+    by user_vault.owner
+    requires not registry.paused
+    requires member.active
+    requires amount > 0
+    requires user_vault.amount >= amount
+    does
+      let next_staked = registry.total_staked + amount
+      registry.total_staked = next_staked
+      let next_power = member.voting_power + amount
+      member.voting_power = next_power
+      transfer amount from user_vault to stake_vault
+    emits GovTokensStaked(caller, amount)
+
+  view member_power(member: MemberRecord) -> u128
+    return member.voting_power

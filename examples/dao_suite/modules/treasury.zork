@@ -1,0 +1,87 @@
+import std::token
+import std::math
+
+contract DaoTreasury
+  version 2
+
+  resource TokenBalance
+    owner: Address
+    amount: Amount<u128, decimals: 6>
+
+  entity TreasuryConfig
+    governance: Address
+    mint_authority: Address
+    fee_bps: u128 = 50
+    total_supply: Amount<u128, decimals: 6> = 0
+    paused: Bool = false
+
+  event Deposited(from: Address, amount: Amount<u128, decimals: 6>)
+  event Disbursed(to: Address, amount: Amount<u128, decimals: 6>)
+  event Minted(to: Address, amount: Amount<u128, decimals: 6>)
+  event Burned(from: Address, amount: Amount<u128, decimals: 6>)
+  event FeeUpdated(new_bps: u128)
+
+  invariant supply_non_negative
+    config.total_supply >= 0
+
+  invariant fee_bounded
+    config.fee_bps <= 1000
+
+  init(config: mut TreasuryConfig, governance: Address, mint_authority: Address)
+    does
+      config.governance = governance
+      config.mint_authority = mint_authority
+      config.total_supply = 0
+      config.paused = false
+
+  helper calc_fee(amount: u128, bps: u128) -> u128
+    return (amount * bps) / 10000
+
+  action mint_tokens(config: mut TreasuryConfig, recipient: mut TokenBalance, amount: Amount<u128, decimals: 6>)
+    by config.mint_authority
+    requires not config.paused
+    requires amount > 0
+    does
+      let next_supply = config.total_supply + amount
+      config.total_supply = next_supply
+      mint amount to recipient
+    emits Minted(recipient.owner, amount)
+
+  action burn_tokens(config: mut TreasuryConfig, source: mut TokenBalance, amount: Amount<u128, decimals: 6>)
+    by config.governance
+    requires not config.paused
+    requires amount > 0
+    requires source.amount >= amount
+    does
+      let next_supply = config.total_supply - amount
+      config.total_supply = next_supply
+      burn amount from source
+    emits Burned(source.owner, amount)
+
+  action deposit(config: TreasuryConfig, sender: mut TokenBalance, treasury: mut TokenBalance, amount: Amount<u128, decimals: 6>)
+    by sender.owner
+    requires not config.paused
+    requires amount > 0
+    requires sender.amount >= amount
+    does
+      transfer amount from sender to treasury
+    emits Deposited(caller, amount)
+
+  action disburse(config: TreasuryConfig, treasury: mut TokenBalance, recipient: mut TokenBalance, amount: Amount<u128, decimals: 6>)
+    by config.governance
+    requires not config.paused
+    requires amount > 0
+    requires treasury.amount >= amount
+    does
+      transfer amount from treasury to recipient
+    emits Disbursed(recipient.owner, amount)
+
+  action set_fee_bps(config: mut TreasuryConfig, new_bps: u128)
+    by config.governance
+    requires new_bps <= 1000
+    does
+      config.fee_bps = new_bps
+    emits FeeUpdated(new_bps)
+
+  view total_supply(config: TreasuryConfig) -> u128
+    return config.total_supply

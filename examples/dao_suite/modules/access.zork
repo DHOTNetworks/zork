@@ -1,0 +1,69 @@
+import std::access
+
+contract DaoAccess
+  version 2
+
+  entity AccessState
+    owner: Address
+    pending_owner: Address
+    guardian: Address
+    governance: Address
+    paused: Bool = false
+
+  event OwnerProposed(current_owner: Address, next_owner: Address)
+  event OwnerAccepted(previous_owner: Address, new_owner: Address)
+  event GuardianRotated(new_guardian: Address)
+  event GovernanceRotated(new_governance: Address)
+  event EmergencyPaused(by: Address)
+  event ProtocolUnpaused(by: Address)
+
+  init(state: mut AccessState, owner: Address, guardian: Address, governance: Address)
+    does
+      state.owner = owner
+      state.guardian = guardian
+      state.governance = governance
+      state.paused = false
+
+  action propose_owner(state: mut AccessState, next_owner: Address)
+    by state.owner
+    does
+      state.pending_owner = next_owner
+    emits OwnerProposed(caller, next_owner)
+
+  action accept_owner(state: mut AccessState)
+    by state.pending_owner
+    does
+      state.owner = caller
+    emits OwnerAccepted(state.owner, caller)
+
+  action rotate_guardian(state: mut AccessState, next_guardian: Address)
+    by state.governance
+    does
+      state.guardian = next_guardian
+    emits GuardianRotated(next_guardian)
+
+  action rotate_governance(state: mut AccessState, next_governance: Address)
+    by state.owner
+    does
+      state.governance = next_governance
+    emits GovernanceRotated(next_governance)
+
+  action pause(state: mut AccessState)
+    by state.guardian
+    requires not state.paused
+    does
+      state.paused = true
+    emits EmergencyPaused(caller)
+
+  action unpause(state: mut AccessState)
+    by state.governance
+    requires state.paused
+    does
+      state.paused = false
+    emits ProtocolUnpaused(caller)
+
+  view is_paused(state: AccessState) -> Bool
+    return state.paused
+
+  view current_guardian(state: AccessState) -> Address
+    return state.guardian

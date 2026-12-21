@@ -170,3 +170,236 @@ contract FreeMint
     let errs = check_program(&prog).unwrap_err();
     assert!(errs.iter().any(|e| e.code == "E0209"), "expected E0209, got {errs:?}");
 }
+
+#[test]
+fn accepts_valid_dict_contract_and_lowers_to_mir() {
+    use zork_checker::lower_mir::lower_contract_to_mir;
+    use zork_ir::mir::{MirStmt, MirType, MirValue};
+    let src = r#"
+contract DictBook
+  entity State
+    balances: Dict<Address, u128>
+    counts: Map<String, u64> = { "init": 1, "ready": 2 }
+  action populate(s: mut State, who: Address)
+    by caller
+    does
+      s.balances[who] = 42
+      s.counts = { "a": 10, "b": 20 }
+"#;
+    let prog = parse_source(src).unwrap();
+    check_program(&prog).expect("valid dict contract should pass checker");
+    let mir = lower_contract_to_mir(&prog.contracts[0]);
+    let init = mir.init.expect("entity with dict default should synthesize init");
+    assert_eq!(init.blocks[0].stmts.len(), 2, "dict default should expand to 2 index assigns");
+    let populate = &mir.functions[0];
+    assert!(populate.params.iter().any(|(_, ty, _)| matches!(ty, MirType::Record(_))));
+    assert!(populate.blocks[0].stmts.iter().any(|st| matches!(
+        st,
+        MirStmt::Assign { target: MirValue::Index { .. }, value: MirValue::Int(v) } if v == "10"
+    )));
+}
+
+#[test]
+fn rejects_dict_type_errors() {
+    let bad_arity = r#"
+contract BadArity
+  entity State
+    m: Dict<Address>
+"#;
+    let errs = check_program(&parse_source(bad_arity).unwrap()).unwrap_err();
+    assert!(errs.iter().any(|e| e.code == "E0211"), "expected E0211, got {errs:?}");
+
+    let bad_key = r#"
+contract BadKey
+  entity State
+    m: Dict<String, u64> = { "a": 1, 2: 3 }
+"#;
+    let errs = check_program(&parse_source(bad_key).unwrap()).unwrap_err();
+    assert!(errs.iter().any(|e| e.code == "E0212"), "expected E0212, got {errs:?}");
+
+    let bad_val = r#"
+contract BadVal
+  entity State
+    m: Dict<String, u64> = { "a": 1, "b": true }
+"#;
+    let errs = check_program(&parse_source(bad_val).unwrap()).unwrap_err();
+    assert!(errs.iter().any(|e| e.code == "E0213"), "expected E0213, got {errs:?}");
+
+    let bad_idx = r#"
+contract BadIdx
+  entity State
+    m: Dict<Address, u128>
+  action set(s: mut State)
+    by caller
+    does
+      s.m["wrong"] = 10
+"#;
+    let errs = check_program(&parse_source(bad_idx).unwrap()).unwrap_err();
+    assert!(errs.iter().any(|e| e.code == "E0214"), "expected E0214, got {errs:?}");
+
+    let bad_assign_val = r#"
+contract BadAssignVal
+  entity State
+    m: Dict<Address, u128>
+  action set(s: mut State, who: Address)
+    by caller
+    does
+      s.m[who] = "nope"
+"#;
+    let errs = check_program(&parse_source(bad_assign_val).unwrap()).unwrap_err();
+    assert!(errs.iter().any(|e| e.code == "E0215"), "expected E0215, got {errs:?}");
+}
+
+#[test]
+fn lowers_entity_field_defaults_into_init_with_overrides() {
+    use zork_checker::lower_mir::lower_contract_to_mir;
+    use zork_ir::mir::{MirStmt, MirValue};
+    let src = r#"
+contract Defaulted
+  entity Config
+    threshold: u64 = 2
+    active: Bool = true
+    paused: Bool = false
+  entity Council
+    quorum: u64 = 3
+  init(cfg: mut Config)
+    does
+      cfg.paused = true
+  action noop(cfg: Config, c: Council)
+    by anyone
+    does
+      return
+"#;
+    let prog = parse_source(src).unwrap();
+    check_program(&prog).unwrap();
+    let mir = lower_contract_to_mir(&prog.contracts[0]);
+    let init = mir.init.expect("init must exist");
+    let assigns: Vec<(&str, &str, &MirValue)> = init.blocks[0].stmts.iter().filter_map(|s| match s {
+        MirStmt::Assign { target: MirValue::Field { base, field }, value } => Some((base.as_str(), field.as_str(), value)),
+        _ => None,
+    }).collect();
+    assert!(assigns.iter().any(|(b, f, v)| *b == "cfg" && *f == "threshold" && **v == MirValue::Int("2".into())));
+    assert!(assigns.iter().any(|(b, f, v)| *b == "cfg" && *f == "active" && **v == MirValue::Bool(true)));
+    assert!(assigns.iter().any(|(b, f, v)| *b == "Council" && *f == "quorum" && **v == MirValue::Int("3".into())));
+    // Last assignment to cfg.paused must be the explicit init override (true)
+    let last_paused = assigns.iter().rev().find(|(b, f, _)| *b == "cfg" && *f == "paused").unwrap();
+    assert_eq!(*last_paused.2, MirValue::Bool(true));
+}
+
+#[test]
+fn merges_imported_contracts_without_clobbering_caller() {
+    use zork_checker::merge_imported_contracts;
+    let lib_src = r#"
+contract SharedLib
+  const MAX_BPS: u128 = 1000
+  entity SharedCfg
+    fee: u64 = 50
+  event LibEvent(x: u64)
+"#;
+    let main_src = r#"
+contract App
+  const MAX_BPS: u128 = 500
+  action noop(c: SharedCfg)
+    by anyone
+    does
+      return
+"#;
+    let lib_prog = parse_source(lib_src).unwrap();
+    let mut main_prog = parse_source(main_src).unwrap();
+    merge_imported_contracts(&mut main_prog.contracts[0], &lib_prog.contracts);
+    let mods = check_program(&main_prog).unwrap();
+    assert_eq!(mods[0].entities.len(), 1);
+    assert_eq!(mods[0].entities[0].name, "SharedCfg");
+    assert_eq!(mods[0].events.len(), 1);
+    assert_eq!(mods[0].events[0].name, "LibEvent");
+}
+
+#[test]
+fn scopes_dict_fields_and_checks_nested_expr_and_local_keys() {
+    // Same field name `data` in two entities with different key types must not collide.
+    let ok_src = r#"
+contract ScopedDict
+  entity A
+    data: Dict<Address, u128>
+  entity B
+    data: Dict<String, u64>
+  action update(a: mut A, b: mut B, who: Address)
+    by caller
+    does
+      a.data[who] = 10
+      b.data["ok"] = 20
+"#;
+    let prog = parse_source(ok_src).unwrap();
+    check_program(&prog).expect("distinct entity dict fields with same name should not collide");
+
+    // Wrong key type inside RHS expression must produce E0214.
+    let rhs_bad = r#"
+contract RhsBad
+  entity State
+    total: u128
+    balances: Dict<Address, u128>
+  action bad(s: mut State)
+    by caller
+    does
+      s.total = s.balances["not_an_addr"]
+"#;
+    let errs = check_program(&parse_source(rhs_bad).unwrap()).unwrap_err();
+    assert!(errs.iter().any(|d| d.code == "E0214"), "expected E0214 in RHS, got: {errs:?}");
+
+    // Wrong key type via scalar local variable must produce E0214.
+    let local_bad = r#"
+contract LocalBad
+  entity State
+    balances: Dict<Address, u128>
+  action bad(s: mut State)
+    by caller
+    does
+      let flag = true
+      s.balances[flag] = 10
+"#;
+    let errs = check_program(&parse_source(local_bad).unwrap()).unwrap_err();
+    assert!(errs.iter().any(|d| d.code == "E0214"), "expected E0214 for bool local key, got: {errs:?}");
+
+    // Wrong key type inside nested `let` dict literal must produce E0214.
+    let nested_bad = r#"
+contract NestedLetBad
+  action bad()
+    by caller
+    does
+      let d = { "a": { "b": 1 } }
+      let x = d["a"][true]
+"#;
+    let errs = check_program(&parse_source(nested_bad).unwrap()).unwrap_err();
+    assert!(errs.iter().any(|d| d.code == "E0214"), "expected E0214 for nested let dict key, got: {errs:?}");
+
+    // Wrong key type inside view body must produce E0214.
+    let view_bad = r#"
+contract ViewBad
+  entity State
+    balances: Dict<Address, u128>
+  view get(s: State) -> u128
+    return s.balances[123]
+"#;
+    let errs = check_program(&parse_source(view_bad).unwrap()).unwrap_err();
+    assert!(errs.iter().any(|d| d.code == "E0214"), "expected E0214 in view, got: {errs:?}");
+}
+
+#[test]
+fn lowers_views_and_preserves_amount_bit_widths() {
+    use zork_ir::mir::MirType;
+    let src = r#"
+contract ViewAndAmount
+  entity State
+    balances: Dict<Address, Amount<u64, decimals: 6>>
+  view balance_of(s: State, who: Address) -> Amount<u256, decimals: 18>
+    return s.balances[who]
+"#;
+    let prog = parse_source(src).expect("parse failed");
+    assert!(check_program(&prog).is_ok());
+    let mir = zork_checker::lower_mir::lower_contract_to_mir(&prog.contracts[0]);
+    assert_eq!(mir.functions.len(), 1);
+    let view = &mir.functions[0];
+    assert_eq!(view.name, "balance_of");
+    assert!(!view.is_action);
+    assert_eq!(view.ret_ty, MirType::Amount { bits: 256, decimals: 18 });
+}
