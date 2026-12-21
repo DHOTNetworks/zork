@@ -1,0 +1,49 @@
+import std::token
+import std::escrow
+
+contract Marketplace
+  version 2
+
+  entity Listing
+    seller: Address
+    price: Amount<u128, decimals: 6>
+    active: Bool = false
+    sold: Bool = false
+
+  resource TokenBalance
+    owner: Address
+    amount: Amount<u128, decimals: 6>
+
+  event Listed(seller: Address, price: Amount<u128, decimals: 6>)
+  event Purchased(buyer: Address, seller: Address, price: Amount<u128, decimals: 6>)
+  event Cancelled(seller: Address)
+
+  invariant price_non_negative
+    listing.price >= 0
+
+  init(listing: mut Listing, seller: Address, price: Amount<u128, decimals: 6>)
+    requires price > 0
+    does
+      listing.seller = seller
+      listing.price = price
+      listing.active = true
+      listing.sold = false
+
+  action buy_item(listing: mut Listing, buyer_vault: mut TokenBalance, seller_vault: mut TokenBalance)
+    by caller
+    requires listing.active
+    requires not listing.sold
+    requires buyer_vault.amount >= listing.price
+    does
+      listing.active = false
+      listing.sold = true
+      transfer listing.price from buyer_vault to seller_vault
+    emits Purchased(caller, listing.seller, listing.price)
+
+  action cancel_listing(listing: mut Listing)
+    by listing.seller
+    requires listing.active
+    requires not listing.sold
+    does
+      listing.active = false
+    emits Cancelled(caller)

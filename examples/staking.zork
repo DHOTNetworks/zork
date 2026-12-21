@@ -1,0 +1,56 @@
+import std::token
+import std::math
+
+contract StakingPool
+  version 2
+
+  entity PoolConfig
+    admin: Address
+    reward_rate: u128 = 100
+    total_staked: Amount<u128, decimals: 6> = 0
+    paused: Bool = false
+
+  resource StakeBalance
+    owner: Address
+    amount: Amount<u128, decimals: 6>
+
+  event Staked(user: Address, amount: Amount<u128, decimals: 6>)
+  event Unstaked(user: Address, amount: Amount<u128, decimals: 6>)
+  event Paused(by: Address)
+
+  invariant staked_non_negative
+    poolconfig.total_staked >= 0
+
+  init(config: mut PoolConfig, admin: Address, reward_rate: u128)
+    requires reward_rate > 0
+    does
+      config.admin = admin
+      config.reward_rate = reward_rate
+      config.paused = false
+
+  action stake(config: mut PoolConfig, user_vault: mut StakeBalance, pool_vault: mut StakeBalance, amount: Amount<u128, decimals: 6>)
+    by caller
+    requires not config.paused
+    requires amount > 0
+    requires user_vault.amount >= amount
+    does
+      config.total_staked = config.total_staked + amount
+      transfer amount from user_vault to pool_vault
+    emits Staked(caller, amount)
+
+  action unstake(config: mut PoolConfig, user_vault: mut StakeBalance, pool_vault: mut StakeBalance, amount: Amount<u128, decimals: 6>)
+    by user_vault.owner
+    requires not config.paused
+    requires amount > 0
+    requires pool_vault.amount >= amount
+    does
+      config.total_staked = config.total_staked - amount
+      transfer amount from pool_vault to user_vault
+    emits Unstaked(caller, amount)
+
+  action pause(config: mut PoolConfig)
+    by config.admin
+    requires not config.paused
+    does
+      config.paused = true
+    emits Paused(caller)

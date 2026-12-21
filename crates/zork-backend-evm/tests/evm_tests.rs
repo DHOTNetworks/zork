@@ -69,3 +69,39 @@ fn abi_maps_list_and_fixed_array() {
         "uint128[4]"
     );
 }
+
+#[test]
+fn assembles_direct_evm_bytecode_with_push0_no_solc() {
+    use zork_backend_evm::asm::{assemble_mir_to_evm, Op, assemble};
+    let mir = MirModule {
+        name: "Ping".into(),
+        version: 2,
+        init: None,
+        functions: vec![MirFunction {
+            name: "ping".into(),
+            is_action: true,
+            automated: false,
+            auth_check: Some(MirValue::Bool(true)),
+            params: vec![],
+            ret_ty: MirType::Unit,
+            blocks: vec![MirBlock {
+                id: 0,
+                stmts: vec![],
+                terminator: MirTerminator::Return(None),
+            }],
+        }],
+    };
+    let bytecode = assemble_mir_to_evm(&mir);
+    assert!(!bytecode.is_empty());
+    // Must contain Shanghai PUSH0 (0x5f) and REVERT (0xfd)
+    assert!(bytecode.contains(&0x5f));
+    assert!(bytecode.contains(&0xfd));
+    // Verify Cancun opcodes assemble cleanly
+    let cancun = assemble(&[Op::Push0, Op::TStore, Op::Push0, Op::TLoad, Op::MCopy]);
+    assert_eq!(cancun, vec![0x5f, 0x5d, 0x5f, 0x5c, 0x5e]);
+
+    // Verify Cancun transient-storage guard emits TLOAD (0x5c) and TSTORE (0x5d)
+    let t_bytecode = zork_backend_evm::asm::assemble_mir_to_evm_with_options(&mir, true);
+    assert!(t_bytecode.contains(&0x5c));
+    assert!(t_bytecode.contains(&0x5d));
+}

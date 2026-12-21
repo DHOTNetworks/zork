@@ -101,11 +101,16 @@ fn main() {
         "build" => {
             let mut target = "all";
             let mut out_dir = "out";
+            let mut evm_cancun = false;
             let mut i = 3;
             while i < args.len() {
                 match args[i].as_str() {
                     "--target" if i + 1 < args.len() => {
                         target = args[i + 1].as_str();
+                        i += 2;
+                    }
+                    "--evm-version" if i + 1 < args.len() => {
+                        evm_cancun = args[i + 1].eq_ignore_ascii_case("cancun");
                         i += 2;
                     }
                     "-o" if i + 1 < args.len() => {
@@ -122,29 +127,21 @@ fn main() {
                     let mir = zork_checker::lower_mir::lower_contract_to_mir(&program.contracts[idx]);
                     let yul = zork_backend_evm::emit_yul_from_mir(&mir);
                     let abi = zork_backend_evm::emit_abi_json_from_mir(&mir);
+                    let hex = zork_backend_evm::asm::assemble_mir_to_evm_hex_with_options(&mir, evm_cancun);
                     let yul_path = Path::new(out_dir).join(format!("{stem}.yul"));
                     let abi_path = Path::new(out_dir).join(format!("{stem}.abi.json"));
+                    let bin_path = Path::new(out_dir).join(format!("{stem}.bin"));
                     fs::write(&yul_path, yul).unwrap();
                     fs::write(&abi_path, abi).unwrap();
-                    println!("EVM:    {}/{}.yul + {}.abi.json (MIR)", out_dir, stem, stem);
-                    // Invoke solc --strict-assembly --optimize --bin if available
-                    if let Ok(output) = process::Command::new("solc")
-                        .args(["--strict-assembly", "--optimize", "--bin"])
-                        .arg(&yul_path)
-                        .output()
-                    {
-                        if output.status.success() {
-                            let stdout = String::from_utf8_lossy(&output.stdout);
-                            if let Some(hex) = stdout.lines().rev().find(|l| !l.trim().is_empty() && l.trim().chars().all(|c| c.is_ascii_hexdigit())) {
-                                let bin_path = Path::new(out_dir).join(format!("{stem}.bin"));
-                                fs::write(&bin_path, hex.trim()).unwrap();
-                                println!("EVM:    {}/{}.bin ({} bytes)", out_dir, stem, hex.trim().len() / 2);
-                            }
-                        } else {
-                            let stderr = String::from_utf8_lossy(&output.stderr);
-                            eprintln!("WARN: solc failed for {stem}.yul:\n{stderr}");
-                        }
-                    }
+                    fs::write(&bin_path, &hex).unwrap();
+                    println!(
+                        "EVM:    {}/{}.bin ({} bytes, native asm) + {}.yul + {}.abi.json",
+                        out_dir,
+                        stem,
+                        hex.len() / 2,
+                        stem,
+                        stem
+                    );
                 }
                 if target == "solana" || target == "all" {
                     let mir = zork_checker::lower_mir::lower_contract_to_mir(&program.contracts[idx]);

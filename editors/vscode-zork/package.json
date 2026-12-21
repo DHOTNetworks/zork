@@ -9,7 +9,19 @@
   },
   "categories": ["Programming Languages"],
   "icon": "icon.png",
+  "main": "./extension.js",
+  "activationEvents": ["onLanguage:zork"],
   "contributes": {
+    "configuration": {
+      "title": "Zork",
+      "properties": {
+        "zork.lspPath": {
+          "type": "string",
+          "default": "zork-lsp",
+          "description": "Path to the zork-lsp binary"
+        }
+      }
+    },
     "languages": [
       {
         "id": "zork",

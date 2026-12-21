@@ -1,6 +1,7 @@
 //! Direct EVM Yul and ABI JSON code generator.
 
 pub mod abi;
+pub mod asm;
 
 use zork_ir::mir::{MirBinOp, MirModule, MirStmt, MirTerminator, MirType, MirValue};
 use zork_ir::ZirModule;

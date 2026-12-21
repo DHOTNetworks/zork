@@ -5,6 +5,7 @@
 //! - Autocomplete (`std::` imports, keywords, types, clauses)
 //! - Hover docs for core Zork concepts
 
+#[allow(unused_imports)]
 use std::io::{self, BufRead, Read, Write};
 
 pub fn offset_to_line_col(text: &str, offset: usize) -> (usize, usize) {

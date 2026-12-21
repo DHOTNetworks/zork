@@ -34,16 +34,10 @@ version = "0.1.0"
 [[package]]
 name = "zork-fmt"
 version = "0.1.0"
-dependencies = [
- "zork-syntax",
-]
 
 [[package]]
 name = "zork-ir"
 version = "0.1.0"
-dependencies = [
- "zork-diagnostics",
-]
 
 [[package]]
 name = "zork-lsp"

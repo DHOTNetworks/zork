@@ -1,0 +1,60 @@
+import std::token
+import std::access
+
+contract Crowdfund
+  version 2
+
+  entity Campaign
+    creator: Address
+    goal: Amount<u128, decimals: 6>
+    raised: Amount<u128, decimals: 6> = 0
+    finalized: Bool = false
+    cancelled: Bool = false
+
+  resource TokenBalance
+    owner: Address
+    amount: Amount<u128, decimals: 6>
+
+  event Contributed(backer: Address, amount: Amount<u128, decimals: 6>)
+  event Finalized(creator: Address, raised: Amount<u128, decimals: 6>)
+  event Cancelled(by: Address)
+
+  invariant raised_non_negative
+    campaign.raised >= 0
+
+  init(campaign: mut Campaign, creator: Address, goal: Amount<u128, decimals: 6>)
+    requires goal > 0
+    does
+      campaign.creator = creator
+      campaign.goal = goal
+      campaign.finalized = false
+      campaign.cancelled = false
+
+  action contribute(campaign: mut Campaign, backer_vault: mut TokenBalance, camp_vault: mut TokenBalance, amount: Amount<u128, decimals: 6>)
+    by caller
+    requires not campaign.finalized
+    requires not campaign.cancelled
+    requires amount > 0
+    requires backer_vault.amount >= amount
+    does
+      campaign.raised = campaign.raised + amount
+      transfer amount from backer_vault to camp_vault
+    emits Contributed(caller, amount)
+
+  action finalize(campaign: mut Campaign, camp_vault: mut TokenBalance, creator_vault: mut TokenBalance)
+    by campaign.creator
+    requires not campaign.finalized
+    requires not campaign.cancelled
+    requires campaign.raised >= campaign.goal
+    does
+      campaign.finalized = true
+      transfer campaign.raised from camp_vault to creator_vault
+    emits Finalized(caller, campaign.raised)
+
+  action cancel(campaign: mut Campaign)
+    by campaign.creator
+    requires not campaign.finalized
+    requires not campaign.cancelled
+    does
+      campaign.cancelled = true
+    emits Cancelled(caller)
