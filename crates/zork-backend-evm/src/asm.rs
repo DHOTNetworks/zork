@@ -4,14 +4,14 @@
 //! without shelling out to `solc`, while keeping `emit_yul_from_mir` as an
 //! auditable Yul IR representation.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use zork_ir::mir::{MirBinOp, MirFunction, MirModule, MirStmt, MirTerminator, MirType, MirValue};
 
 use crate::abi::{
     abi_encode_dynamic_words, abi_type_name, event_signature, event_topic, function_selector,
-    is_dynamic_abi_type, parse_int_256_be, ModuleTypeInfo, StorageLayout, OWNER_SLOT,
-    REENTRANCY_GUARD_SLOT,
+    is_dynamic_abi_type, is_singleton_param, parse_int_256_be, ModuleTypeInfo, StorageLayout,
+    OWNER_SLOT, REENTRANCY_GUARD_SLOT,
 };
 
 /// Latest EVM opcode subset (includes Shanghai `PUSH0` and Cancun `TLOAD`/`TSTORE`/`MCOPY`).
@@ -253,6 +253,8 @@ struct ValEnv<'a> {
     mem_locals: &'a HashMap<String, u64>,
     storage_locals: &'a HashMap<String, u64>,
     rec_params: &'a HashMap<String, String>,
+    singleton_records: &'a BTreeSet<String>,
+    singleton_params: &'a HashSet<String>,
     type_info: &'a ModuleTypeInfo,
     scratch_off: u64,
     in_init: bool,
@@ -287,19 +289,27 @@ fn emit_target_slot_ops(
         MirValue::Field { base, field } => {
             if let Some(rec_name) = env.rec_params.get(base).cloned() {
                 let base_slot = layout.slot_of_field(&rec_name, field);
-                if let Some(&off) = env.param_offsets.get(base) {
-                    ops.push(push_u64(off));
-                    ops.push(if env.in_init { Op::MLoad } else { Op::CalldataLoad });
+                if env.singleton_params.contains(base) {
+                    ops.push(push_u64(base_slot));
                 } else {
-                    ops.push(Op::Push0);
+                    if let Some(&off) = env.param_offsets.get(base) {
+                        ops.push(push_u64(off));
+                        ops.push(if env.in_init { Op::MLoad } else { Op::CalldataLoad });
+                    } else {
+                        ops.push(Op::Push0);
+                    }
+                    ops.push(push_u64(base_slot));
+                    emit_map_slot_ops(env.scratch_off, ops);
                 }
-                ops.push(push_u64(base_slot));
-                emit_map_slot_ops(env.scratch_off, ops);
             } else if env.in_init && layout.record_names.contains(base) {
                 let base_slot = layout.slot_of_field(base, field);
-                ops.push(Op::Push0);
-                ops.push(push_u64(base_slot));
-                emit_map_slot_ops(env.scratch_off, ops);
+                if env.singleton_records.contains(base) {
+                    ops.push(push_u64(base_slot));
+                } else {
+                    ops.push(Op::Push0);
+                    ops.push(push_u64(base_slot));
+                    emit_map_slot_ops(env.scratch_off, ops);
+                }
             } else {
                 let slot = layout.slot_of_field(base, field);
                 ops.push(push_u64(slot));
@@ -328,14 +338,18 @@ fn emit_res_slot_ops(
         MirValue::Local(n) => {
             if let Some(rec_name) = env.rec_params.get(n).cloned() {
                 let base_slot = layout.slot_of_field(&rec_name, "amount");
-                if let Some(&off) = env.param_offsets.get(n) {
-                    ops.push(push_u64(off));
-                    ops.push(if env.in_init { Op::MLoad } else { Op::CalldataLoad });
+                if env.singleton_params.contains(n) {
+                    ops.push(push_u64(base_slot));
                 } else {
-                    ops.push(Op::Push0);
+                    if let Some(&off) = env.param_offsets.get(n) {
+                        ops.push(push_u64(off));
+                        ops.push(if env.in_init { Op::MLoad } else { Op::CalldataLoad });
+                    } else {
+                        ops.push(Op::Push0);
+                    }
+                    ops.push(push_u64(base_slot));
+                    emit_map_slot_ops(env.scratch_off, ops);
                 }
-                ops.push(push_u64(base_slot));
-                emit_map_slot_ops(env.scratch_off, ops);
             } else {
                 ops.push(push_u64(layout.slot_of_field(n, "amount")));
             }
@@ -616,6 +630,9 @@ fn emit_val_ops(
         MirValue::Local(n) if n == "expr" => ops.push(Op::Push1(1)),
         MirValue::Local(n) if n == "timestamp" && !env.param_offsets.contains_key(n) => {
             ops.push(Op::Timestamp);
+        }
+        MirValue::Local(n) if env.singleton_params.contains(n) => {
+            ops.push(Op::Push0);
         }
         MirValue::Local(n) => {
             if let Some(&off) = env.param_offsets.get(n) {
@@ -1015,18 +1032,24 @@ fn emit_fn_blocks(
                     ops.push(Op::SStore);
                 }
                 MirStmt::Destroy { target } => {
-                    let rec_name = match target {
-                        MirValue::Local(n) => env
-                            .rec_params
-                            .get(n)
-                            .cloned()
-                            .unwrap_or_else(|| "record".to_string()),
-                        _ => "record".to_string(),
+                    let (rec_name, is_singleton) = match target {
+                        MirValue::Local(n) => (
+                            env.rec_params
+                                .get(n)
+                                .cloned()
+                                .unwrap_or_else(|| "record".to_string()),
+                            env.singleton_params.contains(n),
+                        ),
+                        _ => ("record".to_string(), false),
                     };
                     let base_slot = layout.slot_of_field("__destroyed", &rec_name);
-                    emit_val_ops(target, env, layout, ops);
-                    ops.push(push_u64(base_slot));
-                    emit_map_slot_ops(env.scratch_off, ops);
+                    if is_singleton {
+                        ops.push(push_u64(base_slot));
+                    } else {
+                        emit_val_ops(target, env, layout, ops);
+                        ops.push(push_u64(base_slot));
+                        emit_map_slot_ops(env.scratch_off, ops);
+                    }
                     ops.push(Op::Dup1);
                     ops.push(Op::SLoad);
                     ops.push(Op::PushLabel(rev));
@@ -1211,7 +1234,12 @@ pub fn assemble_mir_to_evm_with_options(mir: &MirModule, use_transient_guard: bo
 
     // Dispatch table
     for (idx, func) in mir.functions.iter().enumerate() {
-        let param_tys: Vec<String> = func.params.iter().map(|(_, t, _)| abi_type_name(t)).collect();
+        let param_tys: Vec<String> = func
+            .params
+            .iter()
+            .filter(|(_, t, _)| !is_singleton_param(mir, t))
+            .map(|(_, t, _)| abi_type_name(t))
+            .collect();
         let sig = format!("{}({})", func.name, param_tys.join(","));
         let sel = function_selector(&sig);
         rt.push(Op::Dup1);
@@ -1267,9 +1295,21 @@ pub fn assemble_mir_to_evm_with_options(mir: &MirModule, use_transient_guard: bo
             });
         }
 
+        let abi_params: Vec<_> = func
+            .params
+            .iter()
+            .filter(|(_, t, _)| !is_singleton_param(mir, t))
+            .collect();
+        let fn_singleton_params: HashSet<String> = func
+            .params
+            .iter()
+            .filter(|(_, t, _)| is_singleton_param(mir, t))
+            .map(|(n, _, _)| n.clone())
+            .collect();
+
         // Calldata bounds check
-        let min_size = (4 + func.params.len() * 32) as u64;
-        if !func.params.is_empty() {
+        let min_size = (4 + abi_params.len() * 32) as u64;
+        if !abi_params.is_empty() {
             rt.push(push_u64(min_size));
             rt.push(Op::CalldataSize);
             rt.push(Op::Lt);
@@ -1279,7 +1319,7 @@ pub fn assemble_mir_to_evm_with_options(mir: &MirModule, use_transient_guard: bo
 
         // Map parameter names to calldata byte offsets and enforce ABI bit-width bounds
         let mut param_offsets = HashMap::new();
-        for (i, (pname, pty, _)) in func.params.iter().enumerate() {
+        for (i, (pname, pty, _)) in abi_params.iter().enumerate() {
             let off = (4 + i * 32) as u64;
             param_offsets.insert(pname.clone(), off);
             emit_param_validation(pname, pty, off, false, "revert_err", &mut rt);
@@ -1296,6 +1336,8 @@ pub fn assemble_mir_to_evm_with_options(mir: &MirModule, use_transient_guard: bo
             mem_locals: &mem_locals,
             storage_locals: &storage_locals,
             rec_params: &rec_params,
+            singleton_records: &mir.singleton_records,
+            singleton_params: &fn_singleton_params,
             type_info: &type_info,
             scratch_off: 0,
             in_init: false,
@@ -1326,7 +1368,7 @@ pub fn assemble_mir_to_evm_with_options(mir: &MirModule, use_transient_guard: bo
             let last_base_slot = layout.slot_of_field(&func.name, "last_run");
             let emit_last_run_slot = |env: &ValEnv<'_>, ops: &mut Vec<Op>| {
                 if let Some(MirValue::Field { base, .. }) = &func.automated_interval {
-                    if env.rec_params.contains_key(base) {
+                    if env.rec_params.contains_key(base) && !env.singleton_params.contains(base) {
                         if let Some(&off) = env.param_offsets.get(base) {
                             ops.push(push_u64(off));
                             ops.push(Op::CalldataLoad);
@@ -1436,9 +1478,20 @@ pub fn assemble_mir_to_evm_with_options(mir: &MirModule, use_transient_guard: bo
     ];
     let mut init_label_counter = 0usize;
     if let Some(init) = &mir.init {
+        let abi_init_params: Vec<_> = init
+            .params
+            .iter()
+            .filter(|(_, t, _)| !is_singleton_param(mir, t))
+            .collect();
+        let init_singleton_params: HashSet<String> = init
+            .params
+            .iter()
+            .filter(|(_, t, _)| is_singleton_param(mir, t))
+            .map(|(n, _, _)| n.clone())
+            .collect();
         let mut init_offsets = HashMap::new();
-        if !init.params.is_empty() {
-            let args_bytes = (init.params.len() * 32) as u64;
+        if !abi_init_params.is_empty() {
+            let args_bytes = (abi_init_params.len() * 32) as u64;
             // codecopy(0, sub(codesize(), args_bytes), args_bytes)
             init_ops.push(push_u64(args_bytes));
             init_ops.push(push_u64(args_bytes));
@@ -1447,14 +1500,14 @@ pub fn assemble_mir_to_evm_with_options(mir: &MirModule, use_transient_guard: bo
             init_ops.push(Op::Push0);
             init_ops.push(Op::CodeCopy);
 
-            for (i, (pname, pty, _)) in init.params.iter().enumerate() {
+            for (i, (pname, pty, _)) in abi_init_params.iter().enumerate() {
                 let off = (i * 32) as u64;
                 init_offsets.insert(pname.clone(), off);
                 emit_param_validation(pname, pty, off, true, "init_revert", &mut init_ops);
             }
         }
 
-        let init_scratch = ((init.params.len() * 32) as u64).max(64);
+        let init_scratch = ((abi_init_params.len() * 32) as u64).max(64);
         let init_mem_start = init_scratch + 64;
         let (init_mem_locals, init_storage_locals, init_next_mem) =
             collect_fn_locals(init, &init_offsets, false, init_mem_start, &mut layout);
@@ -1466,6 +1519,8 @@ pub fn assemble_mir_to_evm_with_options(mir: &MirModule, use_transient_guard: bo
             mem_locals: &init_mem_locals,
             storage_locals: &init_storage_locals,
             rec_params: &init_rec_params,
+            singleton_records: &mir.singleton_records,
+            singleton_params: &init_singleton_params,
             type_info: &type_info,
             scratch_off: init_scratch,
             in_init: true,

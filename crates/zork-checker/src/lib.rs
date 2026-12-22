@@ -55,6 +55,7 @@ fn check_contract_inner(
     let mut resources = Vec::new();
     let mut resource_names = HashSet::new();
     let mut entity_names = HashSet::new();
+    let mut singleton_entity_names = HashSet::new();
     let mut events = Vec::new();
     let mut event_param_counts: HashMap<String, usize> = HashMap::new();
     let mut invariants = Vec::new();
@@ -164,6 +165,9 @@ fn check_contract_inner(
                     });
                 }
                 entity_names.insert(e.name.clone());
+                if e.is_singleton {
+                    singleton_entity_names.insert(e.name.clone());
+                }
                 let mut fields = Vec::new();
                 for f in &e.fields {
                     validate_dict_type(&f.ty, &mut diags);
@@ -460,6 +464,12 @@ fn check_contract_inner(
             }
             ContractItem::Init(init_decl) => {
                 security::check_init_security(init_decl, &mut diags);
+                check_duplicate_singleton_params(
+                    "init",
+                    &init_decl.params,
+                    &singleton_entity_names,
+                    &mut diags,
+                );
                 let mut init_env = base_env.clone();
                 let mut mut_params = HashSet::new();
                 let mut immut_params = HashSet::new();
@@ -500,6 +510,12 @@ fn check_contract_inner(
             }
             ContractItem::Action(action) => {
                 security::check_action_security(action, &mut diags);
+                check_duplicate_singleton_params(
+                    &action.name,
+                    &action.params,
+                    &singleton_entity_names,
+                    &mut diags,
+                );
                 // Rule 1: Mandatory `by` authorization clause
                 let auth = match &action.by {
                     Some(AuthClause::Caller) => "caller".to_string(),
@@ -629,6 +645,12 @@ fn check_contract_inner(
             }
             ContractItem::View(view) => {
                 security::check_view_security(view, &mut diags);
+                check_duplicate_singleton_params(
+                    &view.name,
+                    &view.params,
+                    &singleton_entity_names,
+                    &mut diags,
+                );
                 let mut view_env = base_env.clone();
                 let mut mut_params = HashSet::new();
                 let mut immut_params = HashSet::new();
@@ -706,6 +728,30 @@ struct CheckEnv<'a> {
     local_type_exprs: HashMap<String, TypeExpr>,
     var_decimals: HashMap<String, u8>,
     mut_locals: HashSet<String>,
+}
+
+fn check_duplicate_singleton_params(
+    fn_name: &str,
+    params: &[Param],
+    singleton_entities: &HashSet<String>,
+    diags: &mut Vec<Diagnostic>,
+) {
+    let mut seen: HashMap<String, String> = HashMap::new();
+    for p in params {
+        if singleton_entities.contains(&p.ty.name) {
+            if let Some(prev) = seen.insert(p.ty.name.clone(), p.name.clone()) {
+                diags.push(Diagnostic {
+                    severity: Severity::Error,
+                    code: "E0220",
+                    message: format!(
+                        "function '{}' cannot take multiple parameters ('{}' and '{}') of singleton entity '{}'",
+                        fn_name, prev, p.name, p.ty.name
+                    ),
+                    span: p.span,
+                });
+            }
+        }
+    }
 }
 
 fn bind_param_env(

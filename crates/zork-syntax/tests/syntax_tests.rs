@@ -417,3 +417,44 @@ fn parses_all_examples_and_std_zork_files() {
             .unwrap_or_else(|e| panic!("failed to parse {}: {}", path.display(), e.message));
     }
 }
+
+#[test]
+fn parses_singleton_entity_and_keeps_singleton_as_contextual_ident() {
+    let src = "\
+contract SingletonDemo
+  singleton entity Config
+    admin: Address
+    singleton: u64 = 0
+
+  entity Vault
+    balance: u64 = 0
+
+  action set_flag(cfg: mut Config, singleton: u64)
+    by anyone
+    does
+      cfg.singleton = singleton
+";
+    let prog = parse_source(src).expect("singleton entity should parse");
+    let items = &prog.contracts[0].items;
+    match &items[0] {
+        zork_syntax::ast::ContractItem::Entity(e) => {
+            assert_eq!(e.name, "Config");
+            assert!(e.is_singleton);
+            assert_eq!(e.fields[1].name, "singleton");
+        }
+        other => panic!("expected Entity Config, got {other:?}"),
+    }
+    match &items[1] {
+        zork_syntax::ast::ContractItem::Entity(e) => {
+            assert_eq!(e.name, "Vault");
+            assert!(!e.is_singleton);
+        }
+        other => panic!("expected Entity Vault, got {other:?}"),
+    }
+    match &items[2] {
+        zork_syntax::ast::ContractItem::Action(a) => {
+            assert_eq!(a.params[1].name, "singleton");
+        }
+        other => panic!("expected Action set_flag, got {other:?}"),
+    }
+}

@@ -89,6 +89,7 @@ impl CfgBuilder {
 pub fn lower_contract_to_mir(contract: &Contract) -> MirModule {
     let mut entity_map: HashMap<String, &EntityDecl> = HashMap::new();
     let mut entity_order: Vec<&EntityDecl> = Vec::new();
+    let mut singleton_records: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     let mut res_balance_fields: HashMap<String, String> = HashMap::new();
     let mut used_entity_types: HashSet<String> = HashSet::new();
     let mut helpers: HashMap<String, &HelperDecl> = HashMap::new();
@@ -154,6 +155,9 @@ pub fn lower_contract_to_mir(contract: &Contract) -> MirModule {
                         (e.name.clone(), f.name.clone()),
                         lower_type_with_enums(&f.ty, &enum_names),
                     );
+                }
+                if e.is_singleton {
+                    singleton_records.insert(e.name.clone());
                 }
                 entity_map.insert(e.name.clone(), e);
                 entity_order.push(e);
@@ -509,6 +513,7 @@ pub fn lower_contract_to_mir(contract: &Contract) -> MirModule {
         name: contract.name.clone(),
         version: contract.version.unwrap_or(1),
         events,
+        singleton_records,
         init: init_fn,
         functions,
     }

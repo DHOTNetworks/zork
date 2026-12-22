@@ -3,20 +3,22 @@
 pub mod abi;
 pub mod asm;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use zork_ir::mir::{MirBinOp, MirModule, MirStmt, MirTerminator, MirType, MirValue};
 use zork_ir::ZirModule;
 
 use crate::abi::{
     abi_encode_dynamic_words, abi_type_name, event_signature, event_topic, function_selector,
-    is_dynamic_abi_type, parse_int_256_be, ModuleTypeInfo, StorageLayout, OWNER_SLOT,
-    REENTRANCY_GUARD_SLOT,
+    is_dynamic_abi_type, is_singleton_param, parse_int_256_be, ModuleTypeInfo, StorageLayout,
+    OWNER_SLOT, REENTRANCY_GUARD_SLOT,
 };
 
 struct YulEnv<'a> {
     func_name: &'a str,
     rec_params: &'a HashMap<String, String>,
+    singleton_records: &'a BTreeSet<String>,
+    singleton_params: &'a HashSet<String>,
     param_names: &'a HashSet<String>,
     type_info: &'a ModuleTypeInfo,
     scratch_off: u64,
@@ -313,19 +315,26 @@ fn emit_yul_stmt(
             ));
         }
         MirStmt::Destroy { target } => {
-            let rec_name = match target {
-                MirValue::Local(n) => env
-                    .rec_params
-                    .get(n)
-                    .cloned()
-                    .unwrap_or_else(|| "record".to_string()),
-                _ => "record".to_string(),
+            let (rec_name, is_singleton) = match target {
+                MirValue::Local(n) => (
+                    env.rec_params
+                        .get(n)
+                        .cloned()
+                        .unwrap_or_else(|| "record".to_string()),
+                    env.singleton_params.contains(n),
+                ),
+                _ => ("record".to_string(), false),
             };
             let base_slot = layout.slot_of_field("__destroyed", &rec_name);
-            let target_val = emit_val(target, env, layout, in_init);
-            let map_fn = map_slot_fn_name(in_init);
+            let slot_expr = if is_singleton {
+                base_slot.to_string()
+            } else {
+                let target_val = emit_val(target, env, layout, in_init);
+                let map_fn = map_slot_fn_name(in_init);
+                format!("{map_fn}({target_val}, {base_slot})")
+            };
             out.push_str(&format!(
-                "{indent}{{\n{indent}  let _d_slot := {map_fn}({target_val}, {base_slot})\n{indent}  if sload(_d_slot) {{ revert(0, 0) }}\n{indent}  sstore(_d_slot, 1)\n{indent}}}\n"
+                "{indent}{{\n{indent}  let _d_slot := {slot_expr}\n{indent}  if sload(_d_slot) {{ revert(0, 0) }}\n{indent}  sstore(_d_slot, 1)\n{indent}}}\n"
             ));
         }
     }
@@ -490,32 +499,46 @@ pub fn emit_yul_from_mir_with_options(mir: &MirModule, use_transient_guard: bool
     out.push_str("    if callvalue() { revert(0, 0) }\n");
     out.push_str(&format!("    sstore({OWNER_SLOT}, caller())\n"));
     if let Some(init) = &mir.init {
-        let scratch = ((init.params.len() * 32) as u64).max(64);
+        let abi_init_params: Vec<_> = init
+            .params
+            .iter()
+            .filter(|(_, t, _)| !is_singleton_param(mir, t))
+            .collect();
+        let init_singleton_params: HashSet<String> = init
+            .params
+            .iter()
+            .filter(|(_, t, _)| is_singleton_param(mir, t))
+            .map(|(n, _, _)| n.clone())
+            .collect();
+        let scratch = ((abi_init_params.len() * 32) as u64).max(64);
         emit_yul_arith_helpers(&mut out, "    ");
         out.push_str(&format!(
             "    function initMapSlot(key, baseSlot) -> slot {{\n      mstore({scratch}, key)\n      mstore({}, baseSlot)\n      slot := keccak256({scratch}, 64)\n    }}\n",
             scratch + 32
         ));
-        if !init.params.is_empty() {
-            let args_bytes = init.params.len() * 32;
+        if !abi_init_params.is_empty() {
+            let args_bytes = abi_init_params.len() * 32;
             out.push_str(&format!(
                 "    // Decode {} ABI-encoded constructor args appended after bytecode\n",
-                init.params.len()
+                abi_init_params.len()
             ));
             out.push_str(&format!(
                 "    codecopy(0, sub(codesize(), {args_bytes}), {args_bytes})\n"
             ));
-            for (i, (pname, pty, _)) in init.params.iter().enumerate() {
+            for (i, (pname, pty, _)) in abi_init_params.iter().enumerate() {
                 out.push_str(&format!("    let arg_{pname} := mload({})\n", i * 32));
                 emit_yul_param_checks(&mut out, "    ", pname, pty, true);
             }
         }
         let rec_params = StorageLayout::record_params_of(init);
-        let init_param_names: HashSet<String> = init.params.iter().map(|(n, _, _)| n.clone()).collect();
+        let init_param_names: HashSet<String> =
+            abi_init_params.iter().map(|(n, _, _)| n.clone()).collect();
         let mut init_declared = init_param_names.clone();
         let env = YulEnv {
             func_name: &init.name,
             rec_params: &rec_params,
+            singleton_records: &mir.singleton_records,
+            singleton_params: &init_singleton_params,
             param_names: &init_param_names,
             type_info: &type_info,
             scratch_off: scratch,
@@ -564,7 +587,18 @@ pub fn emit_yul_from_mir_with_options(mir: &MirModule, use_transient_guard: bool
     out.push_str("      switch selector\n");
 
     for func in &mir.functions {
-        let param_tys: Vec<String> = func.params.iter().map(|(_, t, _)| abi_type_name(t)).collect();
+        let abi_params: Vec<_> = func
+            .params
+            .iter()
+            .filter(|(_, t, _)| !is_singleton_param(mir, t))
+            .collect();
+        let fn_singleton_params: HashSet<String> = func
+            .params
+            .iter()
+            .filter(|(_, t, _)| is_singleton_param(mir, t))
+            .map(|(n, _, _)| n.clone())
+            .collect();
+        let param_tys: Vec<String> = abi_params.iter().map(|(_, t, _)| abi_type_name(t)).collect();
         let sig = format!("{}({})", func.name, param_tys.join(","));
         let sel = function_selector(&sig);
         out.push_str(&format!("      case 0x{sel:08x} {{ // {sig}\n"));
@@ -573,20 +607,22 @@ pub fn emit_yul_from_mir_with_options(mir: &MirModule, use_transient_guard: bool
         }
 
         // Calldata decoding with bounds & ABI bit-width range checks
-        let min_size = 4 + func.params.len() * 32;
-        if !func.params.is_empty() {
+        let min_size = 4 + abi_params.len() * 32;
+        if !abi_params.is_empty() {
             out.push_str(&format!("        if lt(calldatasize(), {min_size}) {{ revert(0, 0) }}\n"));
         }
-        for (i, (pname, pty, _)) in func.params.iter().enumerate() {
+        for (i, (pname, pty, _)) in abi_params.iter().enumerate() {
             out.push_str(&format!("        let arg_{pname} := calldataload({})\n", 4 + i * 32));
             emit_yul_param_checks(&mut out, "        ", pname, pty, false);
         }
 
         let rec_params = StorageLayout::record_params_of(func);
-        let param_names: HashSet<String> = func.params.iter().map(|(n, _, _)| n.clone()).collect();
+        let param_names: HashSet<String> = abi_params.iter().map(|(n, _, _)| n.clone()).collect();
         let env = YulEnv {
             func_name: &func.name,
             rec_params: &rec_params,
+            singleton_records: &mir.singleton_records,
+            singleton_params: &fn_singleton_params,
             param_names: &param_names,
             type_info: &type_info,
             scratch_off: 0,
@@ -608,7 +644,9 @@ pub fn emit_yul_from_mir_with_options(mir: &MirModule, use_transient_guard: bool
         if func.automated {
             let last_paid_base = layout.slot_of_field(&func.name, "last_run");
             let last_paid_slot = match &func.automated_interval {
-                Some(MirValue::Field { base, .. }) if rec_params.contains_key(base) => {
+                Some(MirValue::Field { base, .. })
+                    if rec_params.contains_key(base) && !fn_singleton_params.contains(base) =>
+                {
                     format!("mapSlot(arg_{base}, {last_paid_base})")
                 }
                 _ => last_paid_base.to_string(),
@@ -671,10 +709,18 @@ fn emit_target_slot_yul(val: &MirValue, env: &YulEnv<'_>, layout: &mut StorageLa
         MirValue::Field { base, field } => {
             if let Some(rec_name) = env.rec_params.get(base) {
                 let base_slot = layout.slot_of_field(rec_name, field);
-                format!("{}(arg_{base}, {base_slot})", map_slot_fn_name(in_init))
+                if env.singleton_params.contains(base) {
+                    base_slot.to_string()
+                } else {
+                    format!("{}(arg_{base}, {base_slot})", map_slot_fn_name(in_init))
+                }
             } else if in_init && layout.record_names.contains(base) {
                 let base_slot = layout.slot_of_field(base, field);
-                format!("{}(0, {base_slot})", map_slot_fn_name(in_init))
+                if env.singleton_records.contains(base) {
+                    base_slot.to_string()
+                } else {
+                    format!("{}(0, {base_slot})", map_slot_fn_name(in_init))
+                }
             } else {
                 layout.slot_of_field(base, field).to_string()
             }
@@ -689,7 +735,11 @@ fn emit_res_slot_yul(val: &MirValue, env: &YulEnv<'_>, layout: &mut StorageLayou
         MirValue::Local(n) => {
             if let Some(rec_name) = env.rec_params.get(n) {
                 let base_slot = layout.slot_of_field(rec_name, "amount");
-                format!("{}(arg_{n}, {base_slot})", map_slot_fn_name(in_init))
+                if env.singleton_params.contains(n) {
+                    base_slot.to_string()
+                } else {
+                    format!("{}(arg_{n}, {base_slot})", map_slot_fn_name(in_init))
+                }
             } else {
                 layout.slot_of_field(n, "amount").to_string()
             }
@@ -731,6 +781,7 @@ fn emit_val(val: &MirValue, env: &YulEnv<'_>, layout: &mut StorageLayout, in_ini
     match val {
         MirValue::Local(n) if n == "expr" => "1".into(),
         MirValue::Local(n) if n == "timestamp" && !env.param_names.contains(n) => "timestamp()".into(),
+        MirValue::Local(n) if env.singleton_params.contains(n) => "0".into(),
         MirValue::Local(n) => format!("arg_{n}"),
         MirValue::Field { .. } | MirValue::Index { .. } => {
             format!("sload({})", emit_target_slot_yul(val, env, layout, in_init))
@@ -828,6 +879,7 @@ pub fn emit_abi_json_from_mir(mir: &MirModule) -> String {
         let inputs: Vec<String> = init
             .params
             .iter()
+            .filter(|(_, t, _)| !is_singleton_param(mir, t))
             .map(|(n, t, _)| format!(r#"{{"name":"{}","type":"{}"}}"#, n, abi_type_name(t)))
             .collect();
         entries.push(format!(
@@ -839,6 +891,7 @@ pub fn emit_abi_json_from_mir(mir: &MirModule) -> String {
         let inputs: Vec<String> = func
             .params
             .iter()
+            .filter(|(_, t, _)| !is_singleton_param(mir, t))
             .map(|(n, t, _)| format!(r#"{{"name":"{}","type":"{}"}}"#, n, abi_type_name(t)))
             .collect();
         let outputs = if func.ret_ty == MirType::Unit {

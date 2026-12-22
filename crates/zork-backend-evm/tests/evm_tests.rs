@@ -7,6 +7,7 @@ fn emits_strict_yul_from_mir() {
         name: "Vault".into(),
         version: 1,
         events: vec![],
+        singleton_records: Default::default(),
         init: None,
         functions: vec![MirFunction {
             name: "withdraw".into(),
@@ -79,6 +80,7 @@ fn assembles_direct_evm_bytecode_with_push0_no_solc() {
         name: "Ping".into(),
         version: 2,
         events: vec![],
+        singleton_records: Default::default(),
         init: None,
         functions: vec![MirFunction {
             name: "ping".into(),
@@ -132,6 +134,7 @@ fn emits_keccak_keyed_record_and_nested_dict_slots() {
         name: "Ledger".into(),
         version: 1,
         events: vec![],
+        singleton_records: Default::default(),
         init: Some(MirFunction {
             name: "init".into(),
             is_action: false,
@@ -204,6 +207,7 @@ fn hashes_string_dict_keys_distinctly_and_encodes_large_ints_and_hex() {
         name: "StrDict".into(),
         version: 1,
         events: vec![],
+        singleton_records: Default::default(),
         init: Some(MirFunction {
             name: "init".into(),
             is_action: false,
@@ -264,12 +268,12 @@ fn hashes_string_dict_keys_distinctly_and_encodes_large_ints_and_hex() {
 #[test]
 fn emits_full_abi_entries_keccak_event_topic_and_staticcall_safe_view() {
     use zork_backend_evm::abi::event_topic;
-    use zork_backend_evm::emit_abi_json_from_mir;
 
     let mir = MirModule {
         name: "ViewAbi".into(),
         version: 1,
         events: vec![],
+        singleton_records: Default::default(),
         init: None,
         functions: vec![
             MirFunction {
@@ -311,7 +315,7 @@ fn emits_full_abi_entries_keccak_event_topic_and_staticcall_safe_view() {
     let topic_hex = format!("0x{}", topic.iter().map(|b| format!("{b:02x}")).collect::<String>());
     assert!(yul.contains(&topic_hex), "Yul log1 must emit full 32-byte keccak256 topic");
 
-    let abi = emit_abi_json_from_mir(&mir);
+    let abi = zork_backend_evm::emit_abi_json_from_mir(&mir);
     assert!(abi.contains("\"stateMutability\":\"nonpayable\""));
     assert!(abi.contains("\"stateMutability\":\"view\""));
     assert!(abi.contains("\"outputs\":[{\"name\":\"\",\"type\":\"uint256\"}]"));
@@ -322,6 +326,7 @@ fn emits_full_abi_entries_keccak_event_topic_and_staticcall_safe_view() {
         name: "PureView".into(),
         version: 1,
         events: vec![],
+        singleton_records: Default::default(),
         init: Some(MirFunction {
             name: "init".into(),
             is_action: false,
@@ -365,6 +370,7 @@ fn view_with_local_let_and_binop_is_staticcall_safe_in_yul_and_native() {
         name: "CalcView".into(),
         version: 1,
         events: vec![],
+        singleton_records: Default::default(),
         init: None,
         functions: vec![MirFunction {
             name: "sum_plus_one".into(),
@@ -446,7 +452,6 @@ fn view_with_local_let_and_binop_is_staticcall_safe_in_yul_and_native() {
 #[test]
 fn canonical_event_topic_and_abi_match_declared_signature() {
     use zork_backend_evm::abi::{event_signature, event_topic};
-    use zork_backend_evm::emit_abi_json_from_mir;
 
     let mir = MirModule {
         name: "TokenEvents".into(),
@@ -471,6 +476,7 @@ fn canonical_event_topic_and_abi_match_declared_signature() {
                 indexed: vec![],
             },
         ],
+        singleton_records: Default::default(),
         init: None,
         functions: vec![MirFunction {
             name: "send".into(),
@@ -533,7 +539,7 @@ fn canonical_event_topic_and_abi_match_declared_signature() {
         "Native EVM bytecode must embed canonical Transfer topic0"
     );
 
-    let abi = emit_abi_json_from_mir(&mir);
+    let abi = zork_backend_evm::emit_abi_json_from_mir(&mir);
     assert!(
         abi.contains(
             r#"{"type":"event","name":"Transfer","inputs":[{"name":"from","type":"address","indexed":false},{"name":"to","type":"address","indexed":false},{"name":"value","type":"uint256","indexed":false}],"anonymous":false}"#
@@ -566,6 +572,7 @@ fn emits_indexed_topics_and_abi_encoded_data_in_yul_and_native() {
             ],
             indexed: vec![true, true, false],
         }],
+        singleton_records: Default::default(),
         init: None,
         functions: vec![MirFunction {
             name: "send".into(),
@@ -624,6 +631,7 @@ fn dynamic_string_bytes_event_abi_head_tail_encoding() {
             ],
             indexed: vec![true, false, false, false],
         }],
+        singleton_records: Default::default(),
         init: None,
         functions: vec![MirFunction {
             name: "log_memo".into(),
@@ -688,6 +696,7 @@ fn owner_auth_uses_reserved_slot_1_and_scopes_resource_ops_in_yul() {
         name: "OwnerAndOps".into(),
         version: 1,
         events: vec![],
+        singleton_records: Default::default(),
         init: Some(MirFunction {
             name: "init".into(),
             is_action: false,
@@ -780,4 +789,217 @@ fn owner_auth_uses_reserved_slot_1_and_scopes_resource_ops_in_yul() {
     // Native bytecode must also assemble cleanly
     let bc = zork_backend_evm::asm::assemble_mir_to_evm(&mir);
     assert!(!bc.is_empty());
+}
+
+#[test]
+fn singleton_entities_omit_bytes32_params_and_use_direct_storage_slots() {
+    let mut singletons = std::collections::BTreeSet::new();
+    singletons.insert("CoreConfig".into());
+    singletons.insert("CoreLedger".into());
+
+    let mir = MirModule {
+        name: "Erc20Singleton".into(),
+        version: 1,
+        events: vec![],
+        singleton_records: singletons,
+        init: Some(MirFunction {
+            name: "init".into(),
+            is_action: false,
+            automated: false,
+            automated_interval: None,
+            auth_check: None,
+            params: vec![
+                ("cfg".into(), MirType::Record("CoreConfig".into()), true),
+                ("admin".into(), MirType::Address, false),
+            ],
+            ret_ty: MirType::Unit,
+            blocks: vec![MirBlock {
+                id: 0,
+                stmts: vec![
+                    MirStmt::Assign {
+                        target: MirValue::Field { base: "cfg".into(), field: "admin".into() },
+                        value: MirValue::Local("admin".into()),
+                    },
+                    MirStmt::Assign {
+                        target: MirValue::Field { base: "CoreConfig".into(), field: "total_supply".into() },
+                        value: MirValue::Int("0".into()),
+                    },
+                ],
+                terminator: MirTerminator::Return(None),
+            }],
+        }),
+        functions: vec![
+            MirFunction {
+                name: "mint".into(),
+                is_action: true,
+                automated: false,
+                automated_interval: None,
+                auth_check: Some(MirValue::Field { base: "cfg".into(), field: "admin".into() }),
+                params: vec![
+                    ("cfg".into(), MirType::Record("CoreConfig".into()), true),
+                    ("ledger".into(), MirType::Record("CoreLedger".into()), true),
+                    ("recipient".into(), MirType::Address, false),
+                    ("amount".into(), MirType::Amount { bits: 128, decimals: 6 }, false),
+                ],
+                ret_ty: MirType::Unit,
+                blocks: vec![MirBlock {
+                    id: 0,
+                    stmts: vec![
+                        MirStmt::CheckedBinOp {
+                            dst: "t0".into(),
+                            op: MirBinOp::Add,
+                            lhs: MirValue::Field { base: "cfg".into(), field: "total_supply".into() },
+                            rhs: MirValue::Local("amount".into()),
+                            ty: MirType::Uint(128),
+                        },
+                        MirStmt::Assign {
+                            target: MirValue::Field { base: "cfg".into(), field: "total_supply".into() },
+                            value: MirValue::Local("t0".into()),
+                        },
+                        MirStmt::Assign {
+                            target: MirValue::Index {
+                                base: Box::new(MirValue::Field { base: "ledger".into(), field: "balances".into() }),
+                                index: Box::new(MirValue::Local("recipient".into())),
+                            },
+                            value: MirValue::Local("amount".into()),
+                        },
+                    ],
+                    terminator: MirTerminator::Return(None),
+                }],
+            },
+            MirFunction {
+                name: "balance_of".into(),
+                is_action: false,
+                automated: false,
+                automated_interval: None,
+                auth_check: None,
+                params: vec![
+                    ("ledger".into(), MirType::Record("CoreLedger".into()), false),
+                    ("account".into(), MirType::Address, false),
+                ],
+                ret_ty: MirType::Amount { bits: 128, decimals: 6 },
+                blocks: vec![MirBlock {
+                    id: 0,
+                    stmts: vec![],
+                    terminator: MirTerminator::Return(Some(MirValue::Index {
+                        base: Box::new(MirValue::Field { base: "ledger".into(), field: "balances".into() }),
+                        index: Box::new(MirValue::Local("account".into())),
+                    })),
+                }],
+            },
+        ],
+    };
+
+    let abi = zork_backend_evm::emit_abi_json_from_mir(&mir);
+    assert!(!abi.contains("bytes32"), "ABI must omit singleton bytes32 params:\n{abi}");
+    assert!(abi.contains(r#"{"name":"admin","type":"address"}"#));
+    assert!(abi.contains(r#"{"name":"recipient","type":"address"}"#));
+    assert!(abi.contains(r#"{"name":"amount","type":"uint128"}"#));
+    assert!(abi.contains(r#"{"name":"account","type":"address"}"#));
+
+    let yul = emit_yul_from_mir(&mir);
+    let mint_sel = zork_backend_evm::abi::function_selector("mint(address,uint128)");
+    let bal_sel = zork_backend_evm::abi::function_selector("balance_of(address)");
+    assert!(yul.contains(&format!("case 0x{mint_sel:08x} {{ // mint(address,uint128)")), "\n{yul}");
+    assert!(yul.contains(&format!("case 0x{bal_sel:08x} {{ // balance_of(address)")), "\n{yul}");
+    assert!(yul.contains("codecopy(0, sub(codesize(), 32), 32)"), "constructor takes only 1 arg (32B):\n{yul}");
+    assert!(yul.contains("if lt(calldatasize(), 68)"), "mint takes 2 args (4+64=68B):\n{yul}");
+    assert!(yul.contains("if lt(calldatasize(), 36)"), "balance_of takes 1 arg (4+32=36B):\n{yul}");
+    assert!(yul.contains("sstore(2, arg_admin)"), "singleton scalar field stores directly at base_slot:\n{yul}");
+    assert!(yul.contains("sstore(3, 0)"), "default init for singleton scalar field stores directly at base_slot:\n{yul}");
+    assert!(yul.contains("sload(mapSlot(arg_account, 5))"), "singleton dict hashes directly against base_slot:\n{yul}");
+    assert!(yul.contains("sstore(mapSlot(arg_recipient, 5), arg_amount)"), "singleton dict writes directly against base_slot:\n{yul}");
+    assert!(!yul.contains("initMapSlot(0,"), "singleton default init must not add mapSlot(0, ...) indirection:\n{yul}");
+
+    // Native bytecode must embed the exact clean 4-byte selectors
+    let bc = zork_backend_evm::asm::assemble_mir_to_evm(&mir);
+    assert!(bc.windows(4).any(|w| w == mint_sel.to_be_bytes()));
+    assert!(bc.windows(4).any(|w| w == bal_sel.to_be_bytes()));
+}
+
+#[test]
+fn singleton_destroy_automated_and_local_val_never_reference_undeclared_arg() {
+    let mut singletons = std::collections::BTreeSet::new();
+    singletons.insert("Config".into());
+
+    let mir = MirModule {
+        name: "SingletonEdge".into(),
+        version: 1,
+        events: vec![MirEvent {
+            name: "Touched".into(),
+            params: vec![("id".into(), MirType::Uint(256))],
+            indexed: vec![false],
+        }],
+        singleton_records: singletons,
+        init: None,
+        functions: vec![
+            MirFunction {
+                name: "tick".into(),
+                is_action: true,
+                automated: true,
+                automated_interval: Some(MirValue::Field {
+                    base: "cfg".into(),
+                    field: "interval".into(),
+                }),
+                auth_check: Some(MirValue::Bool(true)),
+                params: vec![("cfg".into(), MirType::Record("Config".into()), true)],
+                ret_ty: MirType::Unit,
+                blocks: vec![MirBlock {
+                    id: 0,
+                    stmts: vec![MirStmt::Emit {
+                        event_name: "Touched".into(),
+                        args: vec![MirValue::Local("cfg".into())],
+                    }],
+                    terminator: MirTerminator::Return(None),
+                }],
+            },
+            MirFunction {
+                name: "nuke".into(),
+                is_action: true,
+                automated: false,
+                automated_interval: None,
+                auth_check: Some(MirValue::Field {
+                    base: "cfg".into(),
+                    field: "admin".into(),
+                }),
+                params: vec![("cfg".into(), MirType::Record("Config".into()), true)],
+                ret_ty: MirType::Unit,
+                blocks: vec![MirBlock {
+                    id: 0,
+                    stmts: vec![MirStmt::Destroy {
+                        target: MirValue::Local("cfg".into()),
+                    }],
+                    terminator: MirTerminator::Return(None),
+                }],
+            },
+        ],
+    };
+
+    let yul = emit_yul_from_mir(&mir);
+    assert!(
+        !yul.contains("arg_cfg"),
+        "Yul must never reference undeclared arg_cfg for singleton entity:\n{yul}"
+    );
+    assert!(
+        yul.contains("let _last_run_slot := "),
+        "automated guard must emit _last_run_slot:\n{yul}"
+    );
+    assert!(
+        !yul.contains("mapSlot(arg_cfg"),
+        "destroy/automated on singleton must not hash arg_cfg:\n{yul}"
+    );
+    let destroy_slot = {
+        let mut layout = zork_backend_evm::abi::StorageLayout::from_mir(&mir);
+        layout.slot_of_field("__destroyed", "Config")
+    };
+    assert!(
+        yul.contains(&format!("let _d_slot := {destroy_slot}")),
+        "destroy on singleton must use direct base_slot {destroy_slot}:\n{yul}"
+    );
+
+    let bc = zork_backend_evm::asm::assemble_mir_to_evm(&mir);
+    let tick_sel = zork_backend_evm::abi::function_selector("tick()");
+    let nuke_sel = zork_backend_evm::abi::function_selector("nuke()");
+    assert!(bc.windows(4).any(|w| w == tick_sel.to_be_bytes()));
+    assert!(bc.windows(4).any(|w| w == nuke_sel.to_be_bytes()));
 }

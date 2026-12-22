@@ -34,7 +34,7 @@ impl StorageLayout {
             for (name, ty, _) in &func.params {
                 if let MirType::Record(r) = ty {
                     layout.record_names.insert(r.clone());
-                    if !layout.slots.contains_key(name) {
+                    if !is_singleton_param(mir, ty) && !layout.slots.contains_key(name) {
                         layout.slots.insert(name.clone(), layout.next_slot);
                         layout.next_slot += 1;
                     }
@@ -185,6 +185,11 @@ impl StorageLayout {
         self.slots.insert(key, slot);
         slot
     }
+}
+
+/// Returns `true` when `ty` refers to a `singleton entity` declared on `mir`.
+pub fn is_singleton_param(mir: &MirModule, ty: &MirType) -> bool {
+    matches!(ty, MirType::Record(name) if mir.singleton_records.contains(name))
 }
 
 /// Canonical Solidity ABI type name for a Zork `MirType`.

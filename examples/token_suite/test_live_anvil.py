@@ -412,28 +412,28 @@ def test_submodule_runtime(mod_name, addr, name_suffix):
             print(f"  [FAIL] {mod_name} ({name_suffix}): {label} {detail}")
 
     if mod_name == "erc20core":
-        ok, _ = send_tx(addr, "mint(bytes32,bytes32,address,uint128)", [CFG_ID, LEDGER_ID, ALICE[0], 100], sender=ATTACKER)
+        ok, _ = send_tx(addr, "mint(address,uint128)", [ALICE[0], 100], sender=ATTACKER)
         check("mint by attacker reverts", not ok)
-        ok, err = send_tx(addr, "mint(bytes32,bytes32,address,uint128)", [CFG_ID, LEDGER_ID, ALICE[0], 1_000], sender=OWNER)
+        ok, err = send_tx(addr, "mint(address,uint128)", [ALICE[0], 1_000], sender=OWNER)
         check("mint 1_000 succeeds", ok, err)
-        check("total_supply == 1_000", call_u(addr, "get_total_supply(bytes32)(uint128)", [CFG_ID]) == 1_000)
-        check("ALICE balance == 1_000", call_u(addr, "balance_of(bytes32,address)(uint128)", [LEDGER_ID, ALICE[0]]) == 1_000)
-        ok, _ = send_tx(addr, "transfer(bytes32,address,uint128)", [LEDGER_ID, BOB[0], 2_000], sender=ALICE)
+        check("total_supply == 1_000", call_u(addr, "get_total_supply()(uint128)") == 1_000)
+        check("ALICE balance == 1_000", call_u(addr, "balance_of(address)(uint128)", [ALICE[0]]) == 1_000)
+        ok, _ = send_tx(addr, "transfer(address,uint128)", [BOB[0], 2_000], sender=ALICE)
         check("transfer over balance reverts", not ok)
-        ok, err = send_tx(addr, "transfer(bytes32,address,uint128)", [LEDGER_ID, BOB[0], 200], sender=ALICE)
+        ok, err = send_tx(addr, "transfer(address,uint128)", [BOB[0], 200], sender=ALICE)
         check("transfer 200 succeeds", ok, err)
-        ok, err = send_tx(addr, "approve(bytes32,address,uint128)", [LEDGER_ID, MINTER[0], 100], sender=ALICE)
+        ok, err = send_tx(addr, "approve(address,uint128)", [MINTER[0], 100], sender=ALICE)
         check("approve 100 succeeds", ok, err)
-        ok, err = send_tx(addr, "increase_allowance(bytes32,address,uint128)", [LEDGER_ID, MINTER[0], 50], sender=ALICE)
+        ok, err = send_tx(addr, "increase_allowance(address,uint128)", [MINTER[0], 50], sender=ALICE)
         check("increase_allowance +50 succeeds", ok, err)
-        ok, err = send_tx(addr, "decrease_allowance(bytes32,address,uint128)", [LEDGER_ID, MINTER[0], 30], sender=ALICE)
+        ok, err = send_tx(addr, "decrease_allowance(address,uint128)", [MINTER[0], 30], sender=ALICE)
         check("decrease_allowance -30 succeeds", ok, err)
-        check("allowance == 120", call_u(addr, "allowance_of(bytes32,address,address)(uint128)", [LEDGER_ID, ALICE[0], MINTER[0]]) == 120)
-        ok, _ = send_tx(addr, "transfer_from(bytes32,address,address,uint128)", [LEDGER_ID, ALICE[0], BOB[0], 200], sender=MINTER)
+        check("allowance == 120", call_u(addr, "allowance_of(address,address)(uint128)", [ALICE[0], MINTER[0]]) == 120)
+        ok, _ = send_tx(addr, "transfer_from(address,address,uint128)", [ALICE[0], BOB[0], 200], sender=MINTER)
         check("transfer_from over allowance reverts", not ok)
-        ok, err = send_tx(addr, "transfer_from(bytes32,address,address,uint128)", [LEDGER_ID, ALICE[0], BOB[0], 100], sender=MINTER)
+        ok, err = send_tx(addr, "transfer_from(address,address,uint128)", [ALICE[0], BOB[0], 100], sender=MINTER)
         check("transfer_from 100 succeeds", ok, err)
-        check("BOB balance == 300", call_u(addr, "balance_of(bytes32,address)(uint128)", [LEDGER_ID, BOB[0]]) == 300)
+        check("BOB balance == 300", call_u(addr, "balance_of(address)(uint128)", [BOB[0]]) == 300)
 
     elif mod_name == "cappedtoken":
         check("max_supply == 1_000_000", call_u(addr, "get_max_supply(bytes32)(uint128)", [CFG_ID]) == 1_000_000)
@@ -644,7 +644,7 @@ def main():
 
         # Deploy all 10 standalone sub-modules (native .bin + solc .yul)
         submodules = [
-            ("erc20core",    abi_encode("f(bytes32,address)", CFG_ID, OWNER[0])),
+            ("erc20core",    abi_encode("f(address)", OWNER[0])),
             ("cappedtoken",  abi_encode("f(bytes32,address,uint128)", CFG_ID, OWNER[0], 1_000_000)),
             ("pausabletoken",abi_encode("f(bytes32,address,address)", CFG_ID, OWNER[0], GUARDIAN[0])),
             ("burnabletoken",abi_encode("f(bytes32,address)", CFG_ID, OWNER[0])),

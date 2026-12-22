@@ -76,6 +76,7 @@ pub struct ConstDecl {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EntityDecl {
     pub name: String,
+    pub is_singleton: bool,
     pub seeds: Vec<Expr>,
     pub fields: Vec<Field>,
     pub span: Span,

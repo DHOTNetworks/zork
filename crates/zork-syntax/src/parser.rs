@@ -295,6 +295,15 @@ impl Parser {
                     upgradeable = Some(self.parse_expr()?);
                     self.expect(TokenKind::Newline)?;
                 }
+                TokenKind::Ident(ref s)
+                    if s == "singleton"
+                        && matches!(
+                            self.tokens.get(self.pos + 1).map(|t| &t.kind),
+                            Some(TokenKind::Entity)
+                        ) =>
+                {
+                    items.push(ContractItem::Entity(self.parse_entity()?));
+                }
                 TokenKind::Entity => items.push(ContractItem::Entity(self.parse_entity()?)),
                 TokenKind::Resource => items.push(ContractItem::Resource(self.parse_resource()?)),
                 TokenKind::Struct => items.push(ContractItem::Struct(self.parse_struct()?)),
@@ -382,7 +391,14 @@ impl Parser {
     }
 
     fn parse_entity(&mut self) -> Result<EntityDecl, Diagnostic> {
-        let start = self.expect(TokenKind::Entity)?.span;
+        let (is_singleton, start) = match &self.peek().kind {
+            TokenKind::Ident(s) if s == "singleton" => {
+                let sp = self.bump().span;
+                self.expect(TokenKind::Entity)?;
+                (true, sp)
+            }
+            _ => (false, self.expect(TokenKind::Entity)?.span),
+        };
         let (name, _) = self.expect_ident()?;
         self.expect(TokenKind::Newline)?;
         self.expect(TokenKind::Indent)?;
@@ -417,6 +433,7 @@ impl Parser {
         }
         Ok(EntityDecl {
             name,
+            is_singleton,
             seeds,
             fields,
             span: Span { start: start.start, end: self.peek().span.end },

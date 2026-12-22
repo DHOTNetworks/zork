@@ -7,11 +7,11 @@ contract Erc20Core
     owner: Address
     amount: Amount<u128, decimals: 6>
 
-  entity CoreConfig
+  singleton entity CoreConfig
     admin: Address
     total_supply: Amount<u128, decimals: 6> = 0
 
-  entity CoreLedger
+  singleton entity CoreLedger
     balances: Dict<Address, Amount<u128, decimals: 6>>
     allowances: Dict<Address, Dict<Address, Amount<u128, decimals: 6>>>
 

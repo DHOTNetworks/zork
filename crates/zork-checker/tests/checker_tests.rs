@@ -947,3 +947,48 @@ contract ProdPatterns
         } if base == "cfg.inner" && field == "val" && v == "7"
     )), "expected nested field access cfg.inner.val");
 }
+
+#[test]
+fn rejects_duplicate_singleton_entity_params_and_populates_mir_metadata() {
+    let bad_src = r#"
+contract BadSingleton
+  singleton entity CoreLedger
+    balances: Dict<Address, u128>
+
+  action swap_ledgers(a: mut CoreLedger, b: mut CoreLedger, who: Address)
+    by anyone
+    does
+      a.balances[who] = b.balances[who]
+"#;
+    let bad_prog = parse_source(bad_src).expect("parse ok");
+    let errs = check_program(&bad_prog).expect_err("duplicate singleton params must fail");
+    assert!(
+        errs.iter().any(|d| d.code == "E0220"),
+        "expected E0220 diagnostic, got {errs:?}"
+    );
+
+    let ok_src = r#"
+contract GoodSingleton
+  singleton entity Config
+    total: u128 = 0
+
+  entity Vault
+    balance: u128 = 0
+
+  init(cfg: mut Config)
+    does
+      cfg.total = 0
+
+  action move_vault(cfg: mut Config, from_v: mut Vault, to_v: mut Vault, amt: u128)
+    by anyone
+    does
+      cfg.total = cfg.total + amt
+      from_v.balance = from_v.balance - amt
+      to_v.balance = to_v.balance + amt
+"#;
+    let ok_prog = parse_source(ok_src).expect("parse ok");
+    check_program(&ok_prog).expect("multi-param non-singleton entity must remain allowed");
+    let mir = zork_checker::lower_mir::lower_contract_to_mir(&ok_prog.contracts[0]);
+    assert!(mir.singleton_records.contains("Config"));
+    assert!(!mir.singleton_records.contains("Vault"));
+}

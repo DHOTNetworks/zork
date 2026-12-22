@@ -3,6 +3,8 @@
 //! Both `zork-backend-evm` (Yul) and `zork-backend-solana` (LLVM IR/SBF),
 //! as well as `zork-verify` (Z3 SMT-LIB2), can lower directly from `MirModule`.
 
+use std::collections::BTreeSet;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MirType {
     Bool,
@@ -37,6 +39,7 @@ pub struct MirModule {
     pub name: String,
     pub version: u64,
     pub events: Vec<MirEvent>,
+    pub singleton_records: BTreeSet<String>,
     pub init: Option<MirFunction>,
     pub functions: Vec<MirFunction>,
 }

@@ -7,6 +7,7 @@ fn emits_solana_sbf_llvm_ir_and_idl_from_mir() {
         name: "ProductionDao".into(),
         version: 1,
         events: vec![],
+        singleton_records: Default::default(),
         init: None,
         functions: vec![MirFunction {
             name: "execute_proposal".into(),
@@ -47,6 +48,7 @@ fn emits_map_type_in_solana_idl() {
         name: "DictStore".into(),
         version: 1,
         events: vec![],
+        singleton_records: Default::default(),
         init: None,
         functions: vec![MirFunction {
             name: "set_balance".into(),
@@ -80,6 +82,7 @@ fn emits_sbf_rust_crate_with_init_defaults_dict_and_per_id_keys() {
         name: "DictLedger".into(),
         version: 1,
         events: vec![],
+        singleton_records: Default::default(),
         init: Some(MirFunction {
             name: "init".into(),
             is_action: false,
@@ -171,6 +174,7 @@ fn enforces_owner_and_field_auth_checks_after_binding_params() {
         name: "AuthVault".into(),
         version: 1,
         events: vec![],
+        singleton_records: Default::default(),
         init: None,
         functions: vec![
             MirFunction {
@@ -222,6 +226,7 @@ fn resource_mint_burn_transfer_share_record_amount_key() {
         name: "TreasuryVault".into(),
         version: 1,
         events: vec![],
+        singleton_records: Default::default(),
         init: None,
         functions: vec![
             MirFunction {
@@ -314,6 +319,7 @@ fn preserves_u128_values_and_lowers_llvm_ir_bodies() {
         name: "BigLedger".into(),
         version: 1,
         events: vec![],
+        singleton_records: Default::default(),
         init: Some(MirFunction {
             name: "init".into(),
             is_action: false,
@@ -381,6 +387,7 @@ fn llvm_ir_combines_record_id_and_dict_index_keys() {
         name: "KeyIso".into(),
         version: 1,
         events: vec![],
+        singleton_records: Default::default(),
         init: None,
         functions: vec![MirFunction {
             name: "move_and_log".into(),
@@ -469,6 +476,7 @@ fn llvm_ir_lowers_view_return_data_and_multiblock_cfg() {
         name: "ViewCfg".into(),
         version: 1,
         events: vec![],
+        singleton_records: Default::default(),
         init: None,
         functions: vec![
             MirFunction {
@@ -572,6 +580,7 @@ fn build_full_parity_mir() -> MirModule {
         name: "FullParity".into(),
         version: 1,
         events: vec![],
+        singleton_records: Default::default(),
         init: Some(MirFunction {
             name: "init".into(),
             is_action: false,
@@ -1359,6 +1368,7 @@ fn rust_and_llvm_enforce_min_accounts_parity() {
         name: "MultiAcctParity".into(),
         version: 1,
         events: vec![],
+        singleton_records: Default::default(),
         init: Some(MirFunction {
             name: "init".into(),
             is_action: true,
