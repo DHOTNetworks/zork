@@ -46,7 +46,7 @@
       "patterns": [
         {
           "name": "keyword.other.clause.zork",
-          "match": "\\b(by|anyone|caller|owner|automated|every|when|requires|ensures|does|emits)\\b"
+          "match": "\\b(by|anyone|caller|owner|timestamp|indexed|decimals|automated|every|when|requires|ensures|does|emits)\\b"
         }
       ]
     },
@@ -54,7 +54,7 @@
       "patterns": [
         {
           "name": "support.type.zork",
-          "match": "\\b(Bool|Address|String|Bytes|Hash|Timestamp|Bps|Duration|Amount|Option|Result|List|Array|Map|u8|u16|u32|u64|u128|u256|i8|i16|i32|i64|i128|i256)\\b"
+          "match": "\\b(Bool|Address|String|Bytes|Hash|Timestamp|Bps|Duration|Amount|Option|Result|List|Array|Dict|Map|u8|u16|u32|u64|u128|u256|i8|i16|i32|i64|i128|i256)\\b"
         }
       ]
     },

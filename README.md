@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-v0.3.4-00D4AA?style=flat-square" alt="Version" />
+  <img src="https://img.shields.io/crates/v/zorkc?style=flat-square&color=00D4AA&label=crates.io" alt="crates.io" />
   <img src="https://img.shields.io/badge/tests-117%2F117%20passing-22C55E?style=flat-square" alt="Tests" />
   <img src="https://img.shields.io/badge/warnings-0%20%7C%20clippy%20clean-22C55E?style=flat-square" alt="Warnings" />
   <img src="https://img.shields.io/badge/Z3%20SMT-7%2F7%20VERIFIED-6366F1?style=flat-square" alt="Z3" />
@@ -18,11 +18,17 @@
   <img src="https://img.shields.io/badge/license-MIT%20%2F%20Apache--2.0-blue?style=flat-square" alt="License" />
 </p>
 
+```bash
+cargo install zorkc        # Compiler (macOS / Linux / Windows, ARM64 & x86_64)
+cargo install zork-lsp     # Optional Language Server
+```
+
 <p align="center">
+  <a href="https://ide.zephyria.site"><strong>Try Zork Studio IDE</strong></a> &bull;
+  <a href="https://github.com/DHOTNetworks/zork-starter-token/generate"><strong>Use Token Template</strong></a> &bull;
+  <a href="https://github.com/DHOTNetworks/zork-starter-dao/generate"><strong>Use DAO Template</strong></a> &bull;
   <a href="SYNTAX.md">Language Spec</a> &bull;
   <a href="examples/README.md">Examples &amp; Parity Matrix</a> &bull;
-  <a href="examples/dao_suite/README.md">Web3 DAO Suite</a> &bull;
-  <a href="https://ide.zephyria.site">Zork Studio IDE</a> &bull;
   <a href="skills/zork-contracts/SKILL.md">AI Agent Skill</a>
 </p>
 

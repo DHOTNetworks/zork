@@ -2,8 +2,14 @@
   "name": "vscode-zork",
   "displayName": "Zork Smart Contract Language",
   "description": "Syntax highlighting, snippets, and real-time E0001-E0209 safety diagnostics for Zork (.zork) smart contracts.",
-  "version": "0.2.0",
+  "version": "0.3.4",
   "publisher": "dhotnetworks",
+  "license": "MIT OR Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/DHOTNetworks/zork.git"
+  },
+  "homepage": "https://github.com/DHOTNetworks/zork",
   "engines": {
     "vscode": "^1.85.0"
   },
