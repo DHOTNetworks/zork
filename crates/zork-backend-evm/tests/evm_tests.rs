@@ -681,3 +681,103 @@ fn dynamic_string_bytes_event_abi_head_tail_encoding() {
     assert_eq!(empty_len, 0);
     assert!(empty_words.is_empty());
 }
+
+#[test]
+fn owner_auth_uses_reserved_slot_1_and_scopes_resource_ops_in_yul() {
+    let mir = MirModule {
+        name: "OwnerAndOps".into(),
+        version: 1,
+        events: vec![],
+        init: Some(MirFunction {
+            name: "init".into(),
+            is_action: false,
+            automated: false,
+            automated_interval: None,
+            auth_check: None,
+            params: vec![("cfg".into(), MirType::Record("Cfg".into()), true)],
+            ret_ty: MirType::Unit,
+            blocks: vec![MirBlock {
+                id: 0,
+                stmts: vec![MirStmt::Assign {
+                    target: MirValue::Field { base: "cfg".into(), field: "x".into() },
+                    value: MirValue::Int("42".into()),
+                }],
+                terminator: MirTerminator::Return(None),
+            }],
+        }),
+        functions: vec![
+            MirFunction {
+                name: "owner_only".into(),
+                is_action: true,
+                automated: false,
+                automated_interval: None,
+                auth_check: Some(MirValue::Owner),
+                params: vec![],
+                ret_ty: MirType::Unit,
+                blocks: vec![MirBlock {
+                    id: 0,
+                    stmts: vec![],
+                    terminator: MirTerminator::Return(None),
+                }],
+            },
+            MirFunction {
+                name: "multi_ops".into(),
+                is_action: true,
+                automated: false,
+                automated_interval: None,
+                auth_check: Some(MirValue::Bool(true)),
+                params: vec![
+                    ("src".into(), MirType::Record("Vault".into()), true),
+                    ("dst".into(), MirType::Record("Vault".into()), true),
+                    ("amount".into(), MirType::Amount { bits: 128, decimals: 6 }, false),
+                ],
+                ret_ty: MirType::Unit,
+                blocks: vec![MirBlock {
+                    id: 0,
+                    stmts: vec![
+                        MirStmt::Mint { amount: MirValue::Local("amount".into()), to: MirValue::Local("src".into()) },
+                        MirStmt::Burn { amount: MirValue::Local("amount".into()), from: MirValue::Local("src".into()) },
+                        MirStmt::Transfer {
+                            amount: MirValue::Local("amount".into()),
+                            from: MirValue::Local("src".into()),
+                            to: MirValue::Local("dst".into()),
+                        },
+                        MirStmt::CheckedBinOp {
+                            dst: "p".into(),
+                            op: MirBinOp::Mul,
+                            lhs: MirValue::Local("amount".into()),
+                            rhs: MirValue::Int("2".into()),
+                            ty: MirType::Uint(128),
+                        },
+                    ],
+                    terminator: MirTerminator::Return(None),
+                }],
+            },
+        ],
+    };
+
+    let layout = zork_backend_evm::abi::StorageLayout::from_mir(&mir);
+    assert!(
+        layout.slots.values().all(|&s| s >= 2),
+        "StorageLayout must never collide with guard slot 0 or owner slot 1: {:?}",
+        layout.slots
+    );
+
+    let yul = emit_yul_from_mir(&mir);
+    assert!(yul.contains("sstore(1, caller())"), "init must record deployer in OWNER_SLOT (1):\n{yul}");
+    assert!(
+        yul.contains("if iszero(eq(caller(), sload(1)))"),
+        "by owner must compare caller() against sload(1), not caller():\n{yul}"
+    );
+    assert!(
+        yul.contains("if shr(128, arg_p) { revert(0, 0) }"),
+        "u128 Mul must emit bit-width overflow guard:\n{yul}"
+    );
+    // Mint/Burn/Transfer must each be wrapped in `{ ... }` blocks so solc accepts them
+    assert_eq!(yul.matches("let _from_slot :=").count(), 2);
+    assert_eq!(yul.matches("let _to_slot :=").count(), 2);
+
+    // Native bytecode must also assemble cleanly
+    let bc = zork_backend_evm::asm::assemble_mir_to_evm(&mir);
+    assert!(!bc.is_empty());
+}

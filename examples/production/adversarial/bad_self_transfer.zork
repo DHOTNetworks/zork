@@ -1,0 +1,9 @@
+contract BadSelfTransfer
+  resource TokenBalance
+    owner: Address
+    amount: Amount<u128, decimals: 6>
+
+  action self_send(v: mut TokenBalance, amt: Amount<u128, decimals: 6>)
+    by v.owner
+    does
+      transfer amt from v to v

@@ -1,0 +1,4 @@
+contract BadDecimals
+  resource Bal
+    owner: Address
+    amount: Amount<u128, decimals: 999>

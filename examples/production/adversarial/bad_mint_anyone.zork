@@ -1,0 +1,9 @@
+contract BadMintAnyone
+  resource TokenBalance
+    owner: Address
+    amount: Amount<u128, decimals: 6>
+
+  action free_mint(v: mut TokenBalance, amt: Amount<u128, decimals: 6>)
+    by anyone
+    does
+      mint amt to v

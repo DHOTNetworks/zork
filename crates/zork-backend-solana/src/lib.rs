@@ -4,6 +4,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use zork_ir::mir::{MirBinOp, MirBlock, MirFunction, MirModule, MirStmt, MirTerminator, MirType, MirValue};
 use zork_ir::ZirModule;
 
+const INIT_KEY: u128 = 0x5a4f_524b_494e_4954_5a4f_524b_494e_4955; // "ZORKINITZORKINIT" | 1
+const OWNER_KEY: u128 = 0x5a4f_524b_4f57_4e53_5a4f_524b_4f57_4e53; // "ZORKOWNSZORKOWNS" | 1
+const CALLER_KEY_SEED: u128 = 0x4341_4c4c_4552_0001_4341_4c4c_4552_0001;
+
 /// Deterministic 128-bit dual-hash key (matches the runtime helper emitted in SBF Rust code).
 /// Combines FNV-1a (low 64 bits) with an orthogonal SplitMix/golden-ratio mix (high 64 bits).
 /// Always sets the lowest bit to 1 so keys are never equal to the empty-slot sentinel `0u128`.
@@ -23,13 +27,34 @@ fn const_hash_key_128(s: &str) -> u128 {
 
 fn parse_u128_lit(s: &str) -> u128 {
     let trimmed = s.trim();
-    if let Some(hex) = trimmed.strip_prefix("0x").or_else(|| trimmed.strip_prefix("0X")) {
+    if let Some(neg_hex) = trimmed.strip_prefix("-0x").or_else(|| trimmed.strip_prefix("-0X")) {
+        u128::from_str_radix(neg_hex, 16)
+            .map(u128::wrapping_neg)
+            .unwrap_or_else(|_| const_hash_key_128(trimmed))
+    } else if let Some(hex) = trimmed.strip_prefix("0x").or_else(|| trimmed.strip_prefix("0X")) {
         u128::from_str_radix(hex, 16).unwrap_or_else(|_| const_hash_key_128(trimmed))
+    } else if trimmed.starts_with('-') {
+        trimmed
+            .parse::<i128>()
+            .map(|v| v as u128)
+            .unwrap_or_else(|_| const_hash_key_128(trimmed))
     } else if let Ok(v) = trimmed.parse::<u128>() {
         v
     } else {
         const_hash_key_128(trimmed)
     }
+}
+
+fn signed_bounds(bits: u16) -> (i128, i128) {
+    debug_assert!(bits > 0 && bits < 128);
+    let min_val = -(1i128 << (bits - 1));
+    let max_val = (1i128 << (bits - 1)) - 1;
+    (min_val, max_val)
+}
+
+fn unsigned_max(bits: u16) -> u128 {
+    debug_assert!(bits > 0 && bits < 128);
+    (1u128 << bits) - 1
 }
 
 fn sanitize_ident(name: &str) -> String {
@@ -65,6 +90,225 @@ fn build_record_param_map(func: &MirFunction) -> BTreeMap<String, String> {
         }
     }
     map
+}
+
+struct ModuleTypeInfo {
+    field_types: BTreeMap<(String, String), MirType>,
+    destroyed_records: BTreeSet<String>,
+}
+
+impl ModuleTypeInfo {
+    fn from_mir(mir: &MirModule) -> Self {
+        let mut field_types: BTreeMap<(String, String), MirType> = BTreeMap::new();
+        let mut destroyed_records: BTreeSet<String> = BTreeSet::new();
+
+        let all_fns = mir.init.iter().chain(mir.functions.iter());
+        for func in all_fns.clone() {
+            let rec_map = build_record_param_map(func);
+            for bb in &func.blocks {
+                for stmt in &bb.stmts {
+                    if let MirStmt::Destroy {
+                        target: MirValue::Local(n),
+                    } = stmt
+                    {
+                        if let Some(rec) = rec_map.get(n) {
+                            destroyed_records.insert(rec.clone());
+                        }
+                    }
+                }
+            }
+        }
+
+        for _ in 0..3 {
+            for func in mir.init.iter().chain(mir.functions.iter()) {
+                let rec_map = build_record_param_map(func);
+                let mut var_types: BTreeMap<String, MirType> = BTreeMap::new();
+                for (name, ty, _) in &func.params {
+                    var_types.insert(name.clone(), ty.clone());
+                }
+                for bb in &func.blocks {
+                    for stmt in &bb.stmts {
+                        if let MirStmt::CheckedBinOp { dst, ty, .. } = stmt {
+                            var_types.insert(dst.clone(), ty.clone());
+                        }
+                    }
+                }
+                for bb in &func.blocks {
+                    for stmt in &bb.stmts {
+                        match stmt {
+                            MirStmt::Assign { target, value } => {
+                                let vty = infer_val_type_with(value, &rec_map, &var_types, &field_types, true);
+                                match target {
+                                    MirValue::Local(n) => {
+                                        if let Some(t) = vty {
+                                            var_types.entry(n.clone()).or_insert(t);
+                                        }
+                                    }
+                                    MirValue::Field { base, field } => {
+                                        if let Some(t) = vty {
+                                            let rec = rec_map.get(base).cloned().unwrap_or_else(|| base.clone());
+                                            field_types.entry((rec, field.clone())).or_insert(t);
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            MirStmt::CheckedBinOp { lhs, rhs, ty, .. }
+                                if !matches!(ty, MirType::Bool | MirType::Unit) =>
+                            {
+                                for operand in [lhs, rhs] {
+                                    if let MirValue::Field { base, field } = operand {
+                                        let rec = rec_map.get(base).cloned().unwrap_or_else(|| base.clone());
+                                        field_types.entry((rec, field.clone())).or_insert_with(|| ty.clone());
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+
+        Self {
+            field_types,
+            destroyed_records,
+        }
+    }
+}
+
+struct FunctionTypeInfo<'a> {
+    record_types: &'a BTreeMap<String, String>,
+    var_types: BTreeMap<String, MirType>,
+    field_types: &'a BTreeMap<(String, String), MirType>,
+}
+
+impl<'a> FunctionTypeInfo<'a> {
+    fn from_func(
+        func: &MirFunction,
+        record_types: &'a BTreeMap<String, String>,
+        field_types: &'a BTreeMap<(String, String), MirType>,
+    ) -> Self {
+        let mut var_types = BTreeMap::new();
+        for (name, ty, _) in &func.params {
+            var_types.insert(name.clone(), ty.clone());
+        }
+        for bb in &func.blocks {
+            for stmt in &bb.stmts {
+                if let MirStmt::CheckedBinOp { dst, ty, .. } = stmt {
+                    var_types.insert(dst.clone(), ty.clone());
+                }
+            }
+        }
+        for bb in &func.blocks {
+            for stmt in &bb.stmts {
+                if let MirStmt::Assign {
+                    target: MirValue::Local(n),
+                    value,
+                } = stmt
+                {
+                    if !var_types.contains_key(n) {
+                        if let Some(t) = infer_val_type_with(value, record_types, &var_types, field_types, false) {
+                            var_types.insert(n.clone(), t);
+                        }
+                    }
+                }
+            }
+        }
+        Self {
+            record_types,
+            var_types,
+            field_types,
+        }
+    }
+
+    fn infer_val_type(&self, val: &MirValue) -> Option<MirType> {
+        infer_val_type_with(val, self.record_types, &self.var_types, self.field_types, false)
+    }
+
+    fn is_signed_val(&self, val: &MirValue) -> bool {
+        match val {
+            MirValue::Int(s) => s.trim().starts_with('-'),
+            MirValue::Local(n) => matches!(self.var_types.get(n), Some(MirType::Int(_))),
+            MirValue::Field { base, field } => {
+                let rec = self.record_types.get(base).map(String::as_str).unwrap_or(base);
+                matches!(self.field_types.get(&(rec.to_string(), field.clone())), Some(MirType::Int(_)))
+            }
+            MirValue::Index { .. } => matches!(self.infer_val_type(val), Some(MirType::Int(_))),
+            MirValue::Binary {
+                op: MirBinOp::Add | MirBinOp::Sub | MirBinOp::Mul | MirBinOp::Div | MirBinOp::Rem,
+                lhs,
+                rhs,
+            } => self.is_signed_val(lhs) || self.is_signed_val(rhs),
+            _ => false,
+        }
+    }
+
+    fn resource_op_bits(&self, target: &MirValue, amount: &MirValue) -> Option<u16> {
+        let ty = self.infer_val_type(target).or_else(|| self.infer_val_type(amount));
+        match ty {
+            Some(MirType::Uint(b)) | Some(MirType::Amount { bits: b, .. }) if b > 0 && b < 128 => Some(b),
+            _ => None,
+        }
+    }
+}
+
+fn infer_val_type_with(
+    val: &MirValue,
+    record_types: &BTreeMap<String, String>,
+    var_types: &BTreeMap<String, MirType>,
+    field_types: &BTreeMap<(String, String), MirType>,
+    strict_literals: bool,
+) -> Option<MirType> {
+    match val {
+        MirValue::Bool(_) => Some(MirType::Bool),
+        MirValue::Caller | MirValue::Owner => Some(MirType::Address),
+        MirValue::Str(_) => Some(MirType::String),
+        MirValue::Int(s) => {
+            let _ = strict_literals;
+            if s.trim().starts_with('-') {
+                Some(MirType::Int(128))
+            } else {
+                None
+            }
+        }
+        MirValue::Local(n) => var_types.get(n).cloned(),
+        MirValue::Field { base, field } => {
+            let rec = record_types.get(base).map(String::as_str).unwrap_or(base);
+            field_types.get(&(rec.to_string(), field.clone())).cloned()
+        }
+        MirValue::Index { base, .. } => {
+            match infer_val_type_with(base, record_types, var_types, field_types, strict_literals)? {
+                MirType::Map { value, .. } => Some(*value),
+                MirType::Array { elem, .. } => Some(*elem),
+                MirType::List(elem) => Some(*elem),
+                _ => None,
+            }
+        }
+        MirValue::Not(_) => Some(MirType::Bool),
+        MirValue::Binary { op, lhs, rhs } => match op {
+            MirBinOp::Eq
+            | MirBinOp::NotEq
+            | MirBinOp::Lt
+            | MirBinOp::LtEq
+            | MirBinOp::Gt
+            | MirBinOp::GtEq
+            | MirBinOp::And
+            | MirBinOp::Or => Some(MirType::Bool),
+            MirBinOp::Add | MirBinOp::Sub | MirBinOp::Mul | MirBinOp::Div | MirBinOp::Rem => {
+                let lt = infer_val_type_with(lhs, record_types, var_types, field_types, strict_literals);
+                let rt = infer_val_type_with(rhs, record_types, var_types, field_types, strict_literals);
+                match (lt, rt) {
+                    (Some(MirType::Int(b1)), Some(MirType::Int(b2))) => Some(MirType::Int(b1.max(b2))),
+                    (Some(MirType::Uint(b1)), Some(MirType::Uint(b2))) => Some(MirType::Uint(b1.max(b2))),
+                    (Some(a), None) | (None, Some(a)) => Some(a),
+                    (Some(a), Some(_)) => Some(a),
+                    (None, None) => None,
+                }
+            }
+        },
+        MirValue::MapLiteral(_) => None,
+    }
 }
 
 fn collect_local_vars(func: &MirFunction) -> BTreeSet<String> {
@@ -113,7 +357,7 @@ fn emit_rust_key_expr(
         }
         MirValue::Index { base, index } => {
             let base_key = emit_rust_key_expr(base, record_types, locals);
-            let idx_expr = emit_rust_value(index, record_types, locals);
+            let idx_expr = emit_rust_value_raw(index, record_types, locals, None);
             format!("hash_combine_128({base_key}, {idx_expr})")
         }
         MirValue::Local(name) => {
@@ -128,7 +372,7 @@ fn emit_rust_key_expr(
         MirValue::Caller => "hash_combine_128(0x4341_4c4c_4552_0001_4341_4c4c_4552_0001u128, caller)".into(),
         MirValue::Owner => "OWNER_KEY".into(),
         other => {
-            let e = emit_rust_value(other, record_types, locals);
+            let e = emit_rust_value_raw(other, record_types, locals, None);
             format!("hash_combine_128(0x5641_4c5f_4b45_5901_5641_4c5f_4b45_5901u128, {e})")
         }
     }
@@ -155,6 +399,16 @@ fn emit_rust_value(
     val: &MirValue,
     record_types: &BTreeMap<String, String>,
     locals: &BTreeSet<String>,
+    ty_info: &FunctionTypeInfo<'_>,
+) -> String {
+    emit_rust_value_raw(val, record_types, locals, Some(ty_info))
+}
+
+fn emit_rust_value_raw(
+    val: &MirValue,
+    record_types: &BTreeMap<String, String>,
+    locals: &BTreeSet<String>,
+    ty_info: Option<&FunctionTypeInfo<'_>>,
 ) -> String {
     match val {
         MirValue::Bool(true) => "1u128".into(),
@@ -166,6 +420,8 @@ fn emit_rust_value(
         MirValue::Local(name) => {
             if locals.contains(name) {
                 sanitize_ident(name)
+            } else if name == "timestamp" {
+                "get_clock_timestamp()".into()
             } else {
                 let key = const_hash_key_128(&format!("local.{name}"));
                 format!("kv_get(data, data_len, 0x{key:032x}u128)")
@@ -177,23 +433,34 @@ fn emit_rust_value(
         }
         MirValue::MapLiteral(_) => "0u128".into(),
         MirValue::Not(inner) => {
-            let e = emit_rust_value(inner, record_types, locals);
+            let e = emit_rust_value_raw(inner, record_types, locals, ty_info);
             format!("(if ({e}) == 0 {{ 1u128 }} else {{ 0u128 }})")
         }
         MirValue::Binary { op, lhs, rhs } => {
-            let l = emit_rust_value(lhs, record_types, locals);
-            let r = emit_rust_value(rhs, record_types, locals);
+            let l = emit_rust_value_raw(lhs, record_types, locals, ty_info);
+            let r = emit_rust_value_raw(rhs, record_types, locals, ty_info);
+            let signed = ty_info.is_some_and(|ti| ti.is_signed_val(lhs) || ti.is_signed_val(rhs));
             match op {
                 MirBinOp::Add => format!("({l}).wrapping_add({r})"),
                 MirBinOp::Sub => format!("({l}).wrapping_sub({r})"),
                 MirBinOp::Mul => format!("({l}).wrapping_mul({r})"),
+                MirBinOp::Div if signed => format!(
+                    "({{ let _l = ({l}) as i128; let _r = ({r}) as i128; if _r == 0 {{ return 6; }} match _l.checked_div(_r) {{ Some(v) => v as u128, None => return 11 }} }})"
+                ),
                 MirBinOp::Div => format!("({{ let _r = ({r}); if _r == 0 {{ return 6; }} ({l}) / _r }})"),
+                MirBinOp::Rem if signed => format!(
+                    "({{ let _l = ({l}) as i128; let _r = ({r}) as i128; if _r == 0 {{ return 6; }} match _l.checked_rem(_r) {{ Some(v) => v as u128, None => return 11 }} }})"
+                ),
                 MirBinOp::Rem => format!("({{ let _r = ({r}); if _r == 0 {{ return 6; }} ({l}) % _r }})"),
                 MirBinOp::Eq => format!("(if ({l}) == ({r}) {{ 1u128 }} else {{ 0u128 }})"),
                 MirBinOp::NotEq => format!("(if ({l}) != ({r}) {{ 1u128 }} else {{ 0u128 }})"),
+                MirBinOp::Lt if signed => format!("(if (({l}) as i128) < (({r}) as i128) {{ 1u128 }} else {{ 0u128 }})"),
                 MirBinOp::Lt => format!("(if ({l}) < ({r}) {{ 1u128 }} else {{ 0u128 }})"),
+                MirBinOp::LtEq if signed => format!("(if (({l}) as i128) <= (({r}) as i128) {{ 1u128 }} else {{ 0u128 }})"),
                 MirBinOp::LtEq => format!("(if ({l}) <= ({r}) {{ 1u128 }} else {{ 0u128 }})"),
+                MirBinOp::Gt if signed => format!("(if (({l}) as i128) > (({r}) as i128) {{ 1u128 }} else {{ 0u128 }})"),
                 MirBinOp::Gt => format!("(if ({l}) > ({r}) {{ 1u128 }} else {{ 0u128 }})"),
+                MirBinOp::GtEq if signed => format!("(if (({l}) as i128) >= (({r}) as i128) {{ 1u128 }} else {{ 0u128 }})"),
                 MirBinOp::GtEq => format!("(if ({l}) >= ({r}) {{ 1u128 }} else {{ 0u128 }})"),
                 MirBinOp::And => format!("(if ({l}) != 0 && ({r}) != 0 {{ 1u128 }} else {{ 0u128 }})"),
                 MirBinOp::Or => format!("(if ({l}) != 0 || ({r}) != 0 {{ 1u128 }} else {{ 0u128 }})"),
@@ -207,10 +474,11 @@ fn emit_rust_stmt(
     stmt: &MirStmt,
     record_types: &BTreeMap<String, String>,
     locals: &BTreeSet<String>,
+    ty_info: &FunctionTypeInfo<'_>,
 ) {
     match stmt {
         MirStmt::Require { cond, .. } => {
-            let c = emit_rust_value(cond, record_types, locals);
+            let c = emit_rust_value(cond, record_types, locals, ty_info);
             out.push_str(&format!("                if ({c}) == 0 {{ return 10; }}\n"));
         }
         MirStmt::Assign { target, value } => {
@@ -218,15 +486,15 @@ fn emit_rust_stmt(
                 let base_key = emit_rust_key_expr(target, record_types, locals);
                 out.push_str(&format!("                let _map_base = {base_key};\n"));
                 for (k, v) in entries {
-                    let ke = emit_rust_value(k, record_types, locals);
-                    let ve = emit_rust_value(v, record_types, locals);
+                    let ke = emit_rust_value(k, record_types, locals, ty_info);
+                    let ve = emit_rust_value(v, record_types, locals, ty_info);
                     out.push_str(&format!(
                         "                {{ let _rc = kv_set(data, data_len, hash_combine_128(_map_base, {ke}), {ve}); if _rc != 0 {{ return _rc; }} }}\n"
                     ));
                 }
             } else if let MirValue::Local(name) = target {
                 let ident = sanitize_ident(name);
-                let ve = emit_rust_value(value, record_types, locals);
+                let ve = emit_rust_value(value, record_types, locals, ty_info);
                 if locals.contains(name) {
                     out.push_str(&format!("                {ident} = {ve};\n"));
                 } else {
@@ -237,37 +505,82 @@ fn emit_rust_stmt(
                 }
             } else {
                 let key = emit_rust_key_expr(target, record_types, locals);
-                let ve = emit_rust_value(value, record_types, locals);
+                let ve = emit_rust_value(value, record_types, locals, ty_info);
                 out.push_str(&format!(
                     "                {{ let _rc = kv_set(data, data_len, {key}, {ve}); if _rc != 0 {{ return _rc; }} }}\n"
                 ));
             }
         }
-        MirStmt::CheckedBinOp { dst, op, lhs, rhs, .. } => {
+        MirStmt::CheckedBinOp { dst, op, lhs, rhs, ty } => {
             let ident = sanitize_ident(dst);
-            let l = emit_rust_value(lhs, record_types, locals);
-            let r = emit_rust_value(rhs, record_types, locals);
-            let expr = match op {
-                MirBinOp::Add => format!("match ({l}).checked_add({r}) {{ Some(v) => v, None => return 11 }}"),
-                MirBinOp::Sub => format!("match ({l}).checked_sub({r}) {{ Some(v) => v, None => return 11 }}"),
-                MirBinOp::Mul => format!("match ({l}).checked_mul({r}) {{ Some(v) => v, None => return 11 }}"),
-                MirBinOp::Div => format!("match ({l}).checked_div({r}) {{ Some(v) => v, None => return 11 }}"),
-                MirBinOp::Rem => format!("match ({l}).checked_rem({r}) {{ Some(v) => v, None => return 11 }}"),
-                MirBinOp::Eq => format!("if ({l}) == ({r}) {{ 1u128 }} else {{ 0u128 }}"),
-                MirBinOp::NotEq => format!("if ({l}) != ({r}) {{ 1u128 }} else {{ 0u128 }}"),
-                MirBinOp::Lt => format!("if ({l}) < ({r}) {{ 1u128 }} else {{ 0u128 }}"),
-                MirBinOp::LtEq => format!("if ({l}) <= ({r}) {{ 1u128 }} else {{ 0u128 }}"),
-                MirBinOp::Gt => format!("if ({l}) > ({r}) {{ 1u128 }} else {{ 0u128 }}"),
-                MirBinOp::GtEq => format!("if ({l}) >= ({r}) {{ 1u128 }} else {{ 0u128 }}"),
-                MirBinOp::And => format!("if ({l}) != 0 && ({r}) != 0 {{ 1u128 }} else {{ 0u128 }}"),
-                MirBinOp::Or => format!("if ({l}) != 0 || ({r}) != 0 {{ 1u128 }} else {{ 0u128 }}"),
+            let l = emit_rust_value(lhs, record_types, locals, ty_info);
+            let r = emit_rust_value(rhs, record_types, locals, ty_info);
+            let is_signed_arith = matches!(ty, MirType::Int(_));
+            let is_signed_cmp = matches!(
+                op,
+                MirBinOp::Lt | MirBinOp::LtEq | MirBinOp::Gt | MirBinOp::GtEq
+            ) && (ty_info.is_signed_val(lhs) || ty_info.is_signed_val(rhs));
+
+            let expr = if is_signed_arith && matches!(op, MirBinOp::Add | MirBinOp::Sub | MirBinOp::Mul | MirBinOp::Div | MirBinOp::Rem) {
+                let inner = match op {
+                    MirBinOp::Add => format!("match (({l}) as i128).checked_add(({r}) as i128) {{ Some(v) => v, None => return 11 }}"),
+                    MirBinOp::Sub => format!("match (({l}) as i128).checked_sub(({r}) as i128) {{ Some(v) => v, None => return 11 }}"),
+                    MirBinOp::Mul => format!("match (({l}) as i128).checked_mul(({r}) as i128) {{ Some(v) => v, None => return 11 }}"),
+                    MirBinOp::Div => format!("match (({l}) as i128).checked_div(({r}) as i128) {{ Some(v) => v, None => return 11 }}"),
+                    MirBinOp::Rem => format!("match (({l}) as i128).checked_rem(({r}) as i128) {{ Some(v) => v, None => return 11 }}"),
+                    _ => unreachable!(),
+                };
+                if let MirType::Int(bits) = ty {
+                    if *bits > 0 && *bits < 128 {
+                        let (min_v, max_v) = signed_bounds(*bits);
+                        format!("{{ let _sv = {inner}; if _sv < {min_v}i128 || _sv > {max_v}i128 {{ return 11; }} _sv as u128 }}")
+                    } else {
+                        format!("({inner}) as u128")
+                    }
+                } else {
+                    format!("({inner}) as u128")
+                }
+            } else {
+                match op {
+                    MirBinOp::Add | MirBinOp::Sub | MirBinOp::Mul | MirBinOp::Div | MirBinOp::Rem => {
+                        let inner = match op {
+                            MirBinOp::Add => format!("match ({l}).checked_add({r}) {{ Some(v) => v, None => return 11 }}"),
+                            MirBinOp::Sub => format!("match ({l}).checked_sub({r}) {{ Some(v) => v, None => return 11 }}"),
+                            MirBinOp::Mul => format!("match ({l}).checked_mul({r}) {{ Some(v) => v, None => return 11 }}"),
+                            MirBinOp::Div => format!("match ({l}).checked_div({r}) {{ Some(v) => v, None => return 11 }}"),
+                            MirBinOp::Rem => format!("match ({l}).checked_rem({r}) {{ Some(v) => v, None => return 11 }}"),
+                            _ => unreachable!(),
+                        };
+                        match ty {
+                            MirType::Uint(bits) | MirType::Amount { bits, .. } if *bits > 0 && *bits < 128 => {
+                                format!("{{ let _uv = {inner}; if (_uv >> {bits}) != 0 {{ return 11; }} _uv }}")
+                            }
+                            _ => inner,
+                        }
+                    }
+                    MirBinOp::Eq => format!("if ({l}) == ({r}) {{ 1u128 }} else {{ 0u128 }}"),
+                    MirBinOp::NotEq => format!("if ({l}) != ({r}) {{ 1u128 }} else {{ 0u128 }}"),
+                    MirBinOp::Lt if is_signed_cmp => format!("if (({l}) as i128) < (({r}) as i128) {{ 1u128 }} else {{ 0u128 }}"),
+                    MirBinOp::Lt => format!("if ({l}) < ({r}) {{ 1u128 }} else {{ 0u128 }}"),
+                    MirBinOp::LtEq if is_signed_cmp => format!("if (({l}) as i128) <= (({r}) as i128) {{ 1u128 }} else {{ 0u128 }}"),
+                    MirBinOp::LtEq => format!("if ({l}) <= ({r}) {{ 1u128 }} else {{ 0u128 }}"),
+                    MirBinOp::Gt if is_signed_cmp => format!("if (({l}) as i128) > (({r}) as i128) {{ 1u128 }} else {{ 0u128 }}"),
+                    MirBinOp::Gt => format!("if ({l}) > ({r}) {{ 1u128 }} else {{ 0u128 }}"),
+                    MirBinOp::GtEq if is_signed_cmp => format!("if (({l}) as i128) >= (({r}) as i128) {{ 1u128 }} else {{ 0u128 }}"),
+                    MirBinOp::GtEq => format!("if ({l}) >= ({r}) {{ 1u128 }} else {{ 0u128 }}"),
+                    MirBinOp::And => format!("if ({l}) != 0 && ({r}) != 0 {{ 1u128 }} else {{ 0u128 }}"),
+                    MirBinOp::Or => format!("if ({l}) != 0 || ({r}) != 0 {{ 1u128 }} else {{ 0u128 }}"),
+                }
             };
             out.push_str(&format!("                {ident} = {expr};\n"));
         }
         MirStmt::Transfer { amount, from, to } => {
-            let amt = emit_rust_value(amount, record_types, locals);
+            let amt = emit_rust_value(amount, record_types, locals, ty_info);
             let fkey = emit_rust_res_key_expr(from, record_types, locals);
             let tkey = emit_rust_res_key_expr(to, record_types, locals);
+            let bits_opt = ty_info
+                .resource_op_bits(to, amount)
+                .or_else(|| ty_info.resource_op_bits(from, amount));
             out.push_str("                {\n");
             out.push_str(&format!("                    let _amt = {amt};\n"));
             out.push_str(&format!("                    let _fk = {fkey};\n"));
@@ -277,24 +590,31 @@ fn emit_rust_stmt(
             out.push_str("                        let _nfb = match _fb.checked_sub(_amt) { Some(v) => v, None => return 11 };\n");
             out.push_str("                        let _tb = kv_get(data, data_len, _tk);\n");
             out.push_str("                        let _ntb = match _tb.checked_add(_amt) { Some(v) => v, None => return 11 };\n");
+            if let Some(bits) = bits_opt {
+                out.push_str(&format!("                        if (_ntb >> {bits}) != 0 {{ return 11; }}\n"));
+            }
             out.push_str("                        let _rc1 = kv_set(data, data_len, _fk, _nfb); if _rc1 != 0 { return _rc1; }\n");
             out.push_str("                        let _rc2 = kv_set(data, data_len, _tk, _ntb); if _rc2 != 0 { return _rc2; }\n");
             out.push_str("                    }\n");
             out.push_str("                }\n");
         }
         MirStmt::Mint { amount, to } => {
-            let amt = emit_rust_value(amount, record_types, locals);
+            let amt = emit_rust_value(amount, record_types, locals, ty_info);
             let tkey = emit_rust_res_key_expr(to, record_types, locals);
+            let bits_opt = ty_info.resource_op_bits(to, amount);
             out.push_str("                {\n");
             out.push_str(&format!("                    let _amt = {amt};\n"));
             out.push_str(&format!("                    let _tk = {tkey};\n"));
             out.push_str("                    let _tb = kv_get(data, data_len, _tk);\n");
             out.push_str("                    let _ntb = match _tb.checked_add(_amt) { Some(v) => v, None => return 11 };\n");
+            if let Some(bits) = bits_opt {
+                out.push_str(&format!("                    if (_ntb >> {bits}) != 0 {{ return 11; }}\n"));
+            }
             out.push_str("                    let _rc = kv_set(data, data_len, _tk, _ntb); if _rc != 0 { return _rc; }\n");
             out.push_str("                }\n");
         }
         MirStmt::Burn { amount, from } => {
-            let amt = emit_rust_value(amount, record_types, locals);
+            let amt = emit_rust_value(amount, record_types, locals, ty_info);
             let fkey = emit_rust_res_key_expr(from, record_types, locals);
             out.push_str("                {\n");
             out.push_str(&format!("                    let _amt = {amt};\n"));
@@ -311,9 +631,20 @@ fn emit_rust_stmt(
             ));
         }
         MirStmt::Destroy { target } => {
+            if let MirValue::Local(name) = target {
+                if let Some(rec_type) = record_types.get(name) {
+                    let dkey = const_hash_key_128(&format!("__destroyed.{rec_type}"));
+                    let id_var = sanitize_ident(name);
+                    out.push_str(&format!(
+                        "                {{ let _dk = hash_combine_128(0x{dkey:032x}u128, {id_var}); if kv_get(data, data_len, _dk) != 0 {{ return 12; }} let _rc = kv_set(data, data_len, _dk, 1u128); if _rc != 0 {{ return _rc; }} }}\n"
+                    ));
+                    return;
+                }
+            }
             let tkey = emit_rust_key_expr(target, record_types, locals);
+            let dkey = const_hash_key_128("__destroyed.field");
             out.push_str(&format!(
-                "                {{ let _rc = kv_set(data, data_len, {tkey}, 0u128); if _rc != 0 {{ return _rc; }} }}\n"
+                "                {{ let _tk = {tkey}; let _dk = hash_combine_128(0x{dkey:032x}u128, _tk); if kv_get(data, data_len, _dk) != 0 {{ return 12; }} let _rc1 = kv_set(data, data_len, _dk, 1u128); if _rc1 != 0 {{ return _rc1; }} let _rc2 = kv_set(data, data_len, _tk, 0u128); if _rc2 != 0 {{ return _rc2; }} }}\n"
             ));
         }
         MirStmt::Emit { event_name, .. } => {
@@ -325,9 +656,17 @@ fn emit_rust_stmt(
     }
 }
 
-fn emit_rust_function(out: &mut String, fn_sym: &str, func: &MirFunction, is_init: bool) {
+fn emit_rust_function(
+    out: &mut String,
+    fn_sym: &str,
+    func: &MirFunction,
+    is_init: bool,
+    requires_init: bool,
+    mod_info: &ModuleTypeInfo,
+) {
     let record_types = build_record_param_map(func);
     let locals = collect_local_vars(func);
+    let ty_info = FunctionTypeInfo::from_func(func, &record_types, &mod_info.field_types);
 
     out.push_str(&format!(
         "#[allow(unused_variables, unused_mut, unused_assignments, dead_code, unused_parens)]\n\
@@ -338,39 +677,122 @@ fn emit_rust_function(out: &mut String, fn_sym: &str, func: &MirFunction, is_ini
          \x20   ix_len: usize,\n\
          \x20   caller: u128,\n\
          \x20   has_signer: bool,\n\
+         \x20   signers: &[u128; MAX_ACCOUNTS],\n\
+         \x20   num_signers: usize,\n\
+         \x20   num_accounts: usize,\n\
          ) -> u64 {{\n"
     ));
 
-    // Bind function parameters from instruction_data[1..] (16-byte LE u128 each, default 0)
+    // Strict instruction length bounds check (no silent zero-padding on truncated ix_data)
+    let min_ix_len = 1 + func.params.len() * 16;
+    out.push_str(&format!("    if ix_len < {min_ix_len} {{ return 9; }}\n"));
+
+    // Bind function parameters from instruction_data[1..] (16-byte LE u128 each)
     // before auth checks so expressions like `by config.owner` can read record ID params.
     let param_names: BTreeSet<String> = func.params.iter().map(|(n, _, _)| n.clone()).collect();
-    for (idx, (name, _, _)) in func.params.iter().enumerate() {
+    for (idx, (name, pty, _)) in func.params.iter().enumerate() {
         let ident = sanitize_ident(name);
         out.push_str(&format!(
             "    let mut {ident}: u128 = read_arg_u128(ix_data, ix_len, {idx});\n"
         ));
+        match pty {
+            MirType::Bool => {
+                out.push_str(&format!("    if {ident} > 1 {{ return 9; }}\n"));
+            }
+            MirType::Uint(bits) | MirType::Amount { bits, .. } if *bits > 0 && *bits < 128 => {
+                out.push_str(&format!("    if ({ident} >> {bits}) != 0 {{ return 9; }}\n"));
+            }
+            MirType::Int(bits) if *bits > 0 && *bits < 128 => {
+                let (min_v, max_v) = signed_bounds(*bits);
+                out.push_str(&format!(
+                    "    if ({ident} as i128) < {min_v}i128 || ({ident} as i128) > {max_v}i128 {{ return 9; }}\n"
+                ));
+            }
+            MirType::Address if is_init => {
+                out.push_str(&format!("    if {ident} == 0 {{ return 17; }}\n"));
+            }
+            _ => {}
+        }
     }
 
     if is_init {
+        out.push_str("    if !has_signer { return 13; }\n");
         out.push_str("    if kv_get(data, data_len, INIT_KEY) != 0 { return 5; }\n");
         out.push_str("    { let _rc = kv_set(data, data_len, OWNER_KEY, caller); if _rc != 0 { return _rc; } }\n");
-    } else if let Some(auth) = &func.auth_check {
-        match auth {
-            MirValue::Bool(true) => {
-                out.push_str("    // auth: anyone (permissionless)\n");
-            }
-            MirValue::Caller => {
-                out.push_str("    if !has_signer { return 13; }\n");
-            }
-            MirValue::Owner => {
-                out.push_str("    if !has_signer || caller != kv_get(data, data_len, OWNER_KEY) { return 13; }\n");
-            }
-            other => {
-                let expected = emit_rust_value(other, &record_types, &locals);
-                out.push_str("    if !has_signer { return 13; }\n");
-                out.push_str(&format!("    if caller != ({expected}) {{ return 13; }}\n"));
+    } else {
+        let min_accounts = func
+            .params
+            .iter()
+            .filter(|(_, ty, _)| matches!(ty, MirType::Record(_)))
+            .count();
+        if min_accounts > 0 {
+            out.push_str(&format!(
+                "    if num_accounts < {min_accounts} {{ return 1; }}\n"
+            ));
+        }
+        if requires_init {
+            out.push_str("    if kv_get(data, data_len, INIT_KEY) == 0 { return 18; }\n");
+        }
+        if let Some(auth) = &func.auth_check {
+            match auth {
+                MirValue::Bool(true) => {
+                    out.push_str("    // auth: anyone (permissionless)\n");
+                }
+                MirValue::Caller => {
+                    out.push_str("    if !has_signer { return 13; }\n");
+                }
+                MirValue::Owner => {
+                    out.push_str("    if !has_signer || caller != kv_get(data, data_len, OWNER_KEY) { return 13; }\n");
+                }
+                other => {
+                    let expected = emit_rust_value(other, &record_types, &locals, &ty_info);
+                    out.push_str("    if !has_signer { return 13; }\n");
+                    out.push_str(&format!(
+                        "    if caller != ({expected}) && !is_signer_pubkey(signers, num_signers, ({expected})) {{ return 13; }}\n"
+                    ));
+                }
             }
         }
+    }
+
+    // Reject destroyed record instances if any Destroy exists for that record type
+    for (name, pty, _) in &func.params {
+        if let MirType::Record(rec) = pty {
+            if mod_info.destroyed_records.contains(rec) {
+                let dkey = const_hash_key_128(&format!("__destroyed.{rec}"));
+                let ident = sanitize_ident(name);
+                out.push_str(&format!(
+                    "    if kv_get(data, data_len, hash_combine_128(0x{dkey:032x}u128, {ident})) != 0 {{ return 12; }}\n"
+                ));
+            }
+        }
+    }
+
+    // Automated keeper Clock sysvar interval guard (keyed per record ID when interval is a record field)
+    if func.automated {
+        let lr_base = const_hash_key_128(&format!("fn.{}.last_run", func.name));
+        let lr_key_expr = match &func.automated_interval {
+            Some(MirValue::Field { base, .. }) if record_types.contains_key(base) && locals.contains(base) => {
+                let id_var = sanitize_ident(base);
+                format!("hash_combine_128(0x{lr_base:032x}u128, {id_var})")
+            }
+            _ => format!("0x{lr_base:032x}u128"),
+        };
+        let next_ts_expr = match &func.automated_interval {
+            Some(iv) => {
+                let iv_expr = emit_rust_value(iv, &record_types, &locals, &ty_info);
+                format!("match _now.checked_add({iv_expr}) {{ Some(v) => v, None => return 11 }}")
+            }
+            None => "_now".to_string(),
+        };
+        out.push_str(&format!(
+            "    // automated keeper Clock sysvar interval guard\n\
+             \x20   let _now = get_clock_timestamp();\n\
+             \x20   let _lr_key = {lr_key_expr};\n\
+             \x20   let _last_run = kv_get(data, data_len, _lr_key);\n\
+             \x20   if _now < _last_run {{ return 16; }}\n\
+             \x20   {{ let _next_ts = {next_ts_expr}; let _rc = kv_set(data, data_len, _lr_key, _next_ts); if _rc != 0 {{ return _rc; }} }}\n"
+        ));
     }
 
     // Declare non-param locals initialized to 0
@@ -391,17 +813,17 @@ fn emit_rust_function(out: &mut String, fn_sym: &str, func: &MirFunction, is_ini
         return;
     }
 
-    out.push_str("    let mut _bb: usize = 0;\n");
+    out.push_str(&format!("    let mut _bb: usize = {};\n", blocks[0].id));
     out.push_str("    loop {\n");
     out.push_str("        match _bb {\n");
     for bb in blocks {
         out.push_str(&format!("            {} => {{\n", bb.id));
         for stmt in &bb.stmts {
-            emit_rust_stmt(out, stmt, &record_types, &locals);
+            emit_rust_stmt(out, stmt, &record_types, &locals, &ty_info);
         }
         match &bb.terminator {
             MirTerminator::Return(Some(val)) => {
-                let ve = emit_rust_value(val, &record_types, &locals);
+                let ve = emit_rust_value(val, &record_types, &locals, &ty_info);
                 out.push_str(&format!("                let _ret = {ve};\n"));
                 if is_init {
                     out.push_str("                { let _rc = kv_set(data, data_len, INIT_KEY, 1u128); if _rc != 0 { return _rc; } }\n");
@@ -419,7 +841,7 @@ fn emit_rust_function(out: &mut String, fn_sym: &str, func: &MirFunction, is_ini
                 out.push_str(&format!("                _bb = {next};\n"));
             }
             MirTerminator::Branch { cond, then_bb, else_bb } => {
-                let ce = emit_rust_value(cond, &record_types, &locals);
+                let ce = emit_rust_value(cond, &record_types, &locals, &ty_info);
                 out.push_str(&format!(
                     "                _bb = if ({ce}) != 0 {{ {then_bb} }} else {{ {else_bb} }};\n"
                 ));
@@ -436,21 +858,56 @@ fn emit_rust_function(out: &mut String, fn_sym: &str, func: &MirFunction, is_ini
     out.push_str("}\n\n");
 }
 
+const SYSCALL_SOL_LOG: u64 = 0x2075_59bd;
+const SYSCALL_SOL_SET_RETURN_DATA: u64 = 0xa226_d3eb;
+const SYSCALL_SOL_GET_CLOCK_SYSVAR: u64 = 0xd56b_5fe9;
+const SYSCALL_ABORT: u64 = 0xb6fc_1a11;
+
 struct LlvmLowerCtx {
     tmp_counter: usize,
     record_types: BTreeMap<String, String>,
-    locals: BTreeMap<String, String>,
+    var_types: BTreeMap<String, MirType>,
+    field_types: BTreeMap<(String, String), MirType>,
+    local_slots: BTreeMap<String, String>,
     event_globals: BTreeMap<String, (String, usize)>,
+    ret_slot: Option<String>,
+    is_init: bool,
+    sbf_v3_syscalls: bool,
 }
 
 impl LlvmLowerCtx {
-    fn new(func: &MirFunction) -> Self {
+    fn new(func: &MirFunction, mod_info: &ModuleTypeInfo, is_init: bool, sbf_v3_syscalls: bool) -> Self {
+        let record_types = build_record_param_map(func);
+        let var_types = FunctionTypeInfo::from_func(func, &record_types, &mod_info.field_types).var_types;
         Self {
             tmp_counter: 0,
-            record_types: build_record_param_map(func),
-            locals: BTreeMap::new(),
+            record_types,
+            var_types,
+            field_types: mod_info.field_types.clone(),
+            local_slots: BTreeMap::new(),
             event_globals: BTreeMap::new(),
+            ret_slot: None,
+            is_init,
+            sbf_v3_syscalls,
         }
+    }
+
+    fn is_signed_val(&self, val: &MirValue) -> bool {
+        let ti = FunctionTypeInfo {
+            record_types: &self.record_types,
+            var_types: self.var_types.clone(),
+            field_types: &self.field_types,
+        };
+        ti.is_signed_val(val)
+    }
+
+    fn resource_op_bits(&self, target: &MirValue, amount: &MirValue) -> Option<u16> {
+        let ti = FunctionTypeInfo {
+            record_types: &self.record_types,
+            var_types: self.var_types.clone(),
+            field_types: &self.field_types,
+        };
+        ti.resource_op_bits(target, amount)
     }
 
     fn fresh(&mut self, prefix: &str) -> String {
@@ -459,20 +916,31 @@ impl LlvmLowerCtx {
         format!("%{prefix}_{id}")
     }
 
+    fn check_rc(&mut self, out: &mut String, rc: &str) {
+        let ok = self.fresh("kv_ok");
+        let ok_lbl = format!("kv_pass_{}", self.tmp_counter);
+        let fail_lbl = format!("kv_err_{}", self.tmp_counter);
+        self.tmp_counter += 1;
+        out.push_str(&format!("  {ok} = icmp eq i64 {rc}, 0\n"));
+        out.push_str(&format!("  br i1 {ok}, label %{ok_lbl}, label %{fail_lbl}\n"));
+        out.push_str(&format!("{fail_lbl}:\n  ret i64 {rc}\n"));
+        out.push_str(&format!("{ok_lbl}:\n"));
+    }
+
     fn lower_key(&mut self, out: &mut String, val: &MirValue) -> String {
         match val {
             MirValue::Field { base, field } => {
                 let fkey = canonical_field_key(base, field, &self.record_types);
-                if self.record_types.contains_key(base) {
-                    let id_reg = self.lower_val(out, &MirValue::Local(base.clone()));
-                    let dst = self.fresh("fkey");
-                    out.push_str(&format!(
-                        "  {dst} = call i128 @zork_hash_combine(i128 {fkey}, i128 {id_reg})\n"
-                    ));
-                    dst
+                let id_reg = if self.record_types.contains_key(base) {
+                    self.lower_val(out, &MirValue::Local(base.clone()))
                 } else {
-                    format!("{fkey}")
-                }
+                    "0".into()
+                };
+                let dst = self.fresh("fkey");
+                out.push_str(&format!(
+                    "  {dst} = call i128 @zork_hash_combine(i128 {fkey}, i128 {id_reg})\n"
+                ));
+                dst
             }
             MirValue::Index { base, index } => {
                 let bkey = self.lower_key(out, base);
@@ -483,9 +951,27 @@ impl LlvmLowerCtx {
                 ));
                 dst
             }
-            MirValue::Local(n) => format!("{}", const_hash_key_128(&format!("local.{n}"))),
-            MirValue::Owner => format!("{}", const_hash_key_128("ZORKOWNS")),
-            MirValue::Caller => format!("{}", const_hash_key_128("ZORKCALLER")),
+            MirValue::Local(n) => {
+                let lkey = const_hash_key_128(&format!("local.{n}"));
+                if self.local_slots.contains_key(n) {
+                    let v = self.lower_val(out, &MirValue::Local(n.clone()));
+                    let dst = self.fresh("lkey");
+                    out.push_str(&format!(
+                        "  {dst} = call i128 @zork_hash_combine(i128 {lkey}, i128 {v})\n"
+                    ));
+                    dst
+                } else {
+                    format!("{lkey}")
+                }
+            }
+            MirValue::Owner => format!("{OWNER_KEY}"),
+            MirValue::Caller => {
+                let dst = self.fresh("ckey");
+                out.push_str(&format!(
+                    "  {dst} = call i128 @zork_hash_combine(i128 {CALLER_KEY_SEED}, i128 %caller)\n"
+                ));
+                dst
+            }
             other => {
                 let v = self.lower_val(out, other);
                 let dst = self.fresh("vkey");
@@ -498,25 +984,44 @@ impl LlvmLowerCtx {
         }
     }
 
+    fn lower_res_key(&mut self, out: &mut String, val: &MirValue) -> String {
+        if let MirValue::Local(name) = val {
+            if self.record_types.contains_key(name) && self.local_slots.contains_key(name) {
+                let fkey = canonical_field_key(name, "amount", &self.record_types);
+                let id_reg = self.lower_val(out, &MirValue::Local(name.clone()));
+                let dst = self.fresh("rkey");
+                out.push_str(&format!(
+                    "  {dst} = call i128 @zork_hash_combine(i128 {fkey}, i128 {id_reg})\n"
+                ));
+                return dst;
+            }
+        }
+        self.lower_key(out, val)
+    }
+
     fn lower_val(&mut self, out: &mut String, val: &MirValue) -> String {
         match val {
             MirValue::Bool(true) => "1".into(),
             MirValue::Bool(false) => "0".into(),
             MirValue::Int(s) => format!("{}", parse_u128_lit(s)),
             MirValue::Str(s) => format!("{}", const_hash_key_128(s)),
-            MirValue::Caller => {
-                let dst = self.fresh("caller");
-                out.push_str(&format!("  {dst} = call i128 @zork_kv_get(ptr %data, i64 %data_len, i128 {})\n", const_hash_key_128("ZORKCALLER")));
-                dst
-            }
+            MirValue::Caller => "%caller".into(),
             MirValue::Owner => {
                 let dst = self.fresh("owner");
-                out.push_str(&format!("  {dst} = call i128 @zork_kv_get(ptr %data, i64 %data_len, i128 {})\n", const_hash_key_128("ZORKOWNS")));
+                out.push_str(&format!(
+                    "  {dst} = call i128 @zork_kv_get(ptr %data, i64 %data_len, i128 {OWNER_KEY})\n"
+                ));
                 dst
             }
             MirValue::Local(name) => {
-                if let Some(reg) = self.locals.get(name) {
-                    reg.clone()
+                if let Some(slot) = self.local_slots.get(name).cloned() {
+                    let dst = self.fresh("loc");
+                    out.push_str(&format!("  {dst} = load i128, ptr {slot}, align 1\n"));
+                    dst
+                } else if name == "timestamp" {
+                    let dst = self.fresh("ts");
+                    out.push_str(&format!("  {dst} = call i128 @zork_get_clock_timestamp()\n"));
+                    dst
                 } else {
                     let key = const_hash_key_128(&format!("local.{name}"));
                     let dst = self.fresh("loc");
@@ -542,23 +1047,64 @@ impl LlvmLowerCtx {
             MirValue::Binary { op, lhs, rhs } => {
                 let l = self.lower_val(out, lhs);
                 let r = self.lower_val(out, rhs);
+                let signed = self.is_signed_val(lhs) || self.is_signed_val(rhs);
                 let dst = self.fresh("bin");
                 match op {
                     MirBinOp::Add => out.push_str(&format!("  {dst} = add i128 {l}, {r}\n")),
                     MirBinOp::Sub => out.push_str(&format!("  {dst} = sub i128 {l}, {r}\n")),
-                    MirBinOp::Mul => out.push_str(&format!("  {dst} = mul i128 {l}, {r}\n")),
-                    MirBinOp::Div => out.push_str(&format!("  {dst} = udiv i128 {l}, {r}\n")),
-                    MirBinOp::Rem => out.push_str(&format!("  {dst} = urem i128 {l}, {r}\n")),
-                    MirBinOp::And => out.push_str(&format!("  {dst} = and i128 {l}, {r}\n")),
-                    MirBinOp::Or => out.push_str(&format!("  {dst} = or i128 {l}, {r}\n")),
+                    MirBinOp::Mul => {
+                        let pair = self.fresh("mul_pair");
+                        let helper = if signed { "zork_smul_ov_i128" } else { "zork_umul_ov_i128" };
+                        out.push_str(&format!("  {pair} = call {{ i128, i1 }} @{helper}(i128 {l}, i128 {r})\n"));
+                        out.push_str(&format!("  {dst} = extractvalue {{ i128, i1 }} {pair}, 0\n"));
+                    }
+                    MirBinOp::Div | MirBinOp::Rem => {
+                        let nz = self.fresh("nz");
+                        let ok_lbl = format!("bdiv_ok_{}", self.tmp_counter);
+                        let fail_lbl = format!("bdiv_zero_{}", self.tmp_counter);
+                        self.tmp_counter += 1;
+                        out.push_str(&format!("  {nz} = icmp ne i128 {r}, 0\n"));
+                        out.push_str(&format!("  br i1 {nz}, label %{ok_lbl}, label %{fail_lbl}\n"));
+                        out.push_str(&format!("{fail_lbl}:\n  ret i64 6\n"));
+                        out.push_str(&format!("{ok_lbl}:\n"));
+                        if signed {
+                            let is_min = self.fresh("is_smin");
+                            let is_neg1 = self.fresh("is_neg1");
+                            let is_ov = self.fresh("sdiv_ov");
+                            let ok2_lbl = format!("bdiv_ok2_{}", self.tmp_counter);
+                            let ov_lbl = format!("bdiv_ov_{}", self.tmp_counter);
+                            self.tmp_counter += 1;
+                            out.push_str(&format!("  {is_min} = icmp eq i128 {l}, {}\n", i128::MIN));
+                            out.push_str(&format!("  {is_neg1} = icmp eq i128 {r}, -1\n"));
+                            out.push_str(&format!("  {is_ov} = and i1 {is_min}, {is_neg1}\n"));
+                            out.push_str(&format!("  br i1 {is_ov}, label %{ov_lbl}, label %{ok2_lbl}\n"));
+                            out.push_str(&format!("{ov_lbl}:\n  ret i64 11\n"));
+                            out.push_str(&format!("{ok2_lbl}:\n"));
+                            let helper = if *op == MirBinOp::Div { "zork_sdiv_i128" } else { "zork_srem_i128" };
+                            out.push_str(&format!("  {dst} = call i128 @{helper}(i128 {l}, i128 {r})\n"));
+                        } else {
+                            let helper = if *op == MirBinOp::Div { "zork_udiv_i128" } else { "zork_urem_i128" };
+                            out.push_str(&format!("  {dst} = call i128 @{helper}(i128 {l}, i128 {r})\n"));
+                        }
+                    }
+                    MirBinOp::And | MirBinOp::Or => {
+                        let lb = self.fresh("lbool");
+                        let rb = self.fresh("rbool");
+                        let comb = self.fresh("lcomb");
+                        let instr = if *op == MirBinOp::And { "and" } else { "or" };
+                        out.push_str(&format!("  {lb} = icmp ne i128 {l}, 0\n"));
+                        out.push_str(&format!("  {rb} = icmp ne i128 {r}, 0\n"));
+                        out.push_str(&format!("  {comb} = {instr} i1 {lb}, {rb}\n"));
+                        out.push_str(&format!("  {dst} = zext i1 {comb} to i128\n"));
+                    }
                     MirBinOp::Eq | MirBinOp::NotEq | MirBinOp::Lt | MirBinOp::LtEq | MirBinOp::Gt | MirBinOp::GtEq => {
                         let pred = match op {
                             MirBinOp::Eq => "eq",
                             MirBinOp::NotEq => "ne",
-                            MirBinOp::Lt => "ult",
-                            MirBinOp::LtEq => "ule",
-                            MirBinOp::Gt => "ugt",
-                            MirBinOp::GtEq => "uge",
+                            MirBinOp::Lt => if signed { "slt" } else { "ult" },
+                            MirBinOp::LtEq => if signed { "sle" } else { "ule" },
+                            MirBinOp::Gt => if signed { "sgt" } else { "ugt" },
+                            MirBinOp::GtEq => if signed { "sge" } else { "uge" },
                             _ => unreachable!(),
                         };
                         let cmp = self.fresh("cmp");
@@ -568,6 +1114,38 @@ impl LlvmLowerCtx {
                 }
                 dst
             }
+        }
+    }
+
+    fn emit_unsigned_range_check(&mut self, out: &mut String, val: &str, bits: u16, err_code: u64) {
+        if bits > 0 && bits < 128 {
+            let max_u = unsigned_max(bits);
+            let bad = self.fresh("urange_bad");
+            let ok_lbl = format!("urange_ok_{}", self.tmp_counter);
+            let fail_lbl = format!("urange_err_{}", self.tmp_counter);
+            self.tmp_counter += 1;
+            out.push_str(&format!("  {bad} = icmp ugt i128 {val}, {max_u}\n"));
+            out.push_str(&format!("  br i1 {bad}, label %{fail_lbl}, label %{ok_lbl}\n"));
+            out.push_str(&format!("{fail_lbl}:\n  ret i64 {err_code}\n"));
+            out.push_str(&format!("{ok_lbl}:\n"));
+        }
+    }
+
+    fn emit_signed_range_check(&mut self, out: &mut String, val: &str, bits: u16, err_code: u64) {
+        if bits > 0 && bits < 128 {
+            let (min_v, max_v) = signed_bounds(bits);
+            let lo_bad = self.fresh("srange_lo");
+            let hi_bad = self.fresh("srange_hi");
+            let bad = self.fresh("srange_bad");
+            let ok_lbl = format!("srange_ok_{}", self.tmp_counter);
+            let fail_lbl = format!("srange_err_{}", self.tmp_counter);
+            self.tmp_counter += 1;
+            out.push_str(&format!("  {lo_bad} = icmp slt i128 {val}, {min_v}\n"));
+            out.push_str(&format!("  {hi_bad} = icmp sgt i128 {val}, {max_v}\n"));
+            out.push_str(&format!("  {bad} = or i1 {lo_bad}, {hi_bad}\n"));
+            out.push_str(&format!("  br i1 {bad}, label %{fail_lbl}, label %{ok_lbl}\n"));
+            out.push_str(&format!("{fail_lbl}:\n  ret i64 {err_code}\n"));
+            out.push_str(&format!("{ok_lbl}:\n"));
         }
     }
 
@@ -598,6 +1176,19 @@ impl LlvmLowerCtx {
                         out.push_str(&format!(
                             "  {rc} = call i64 @zork_kv_set(ptr %data, i64 %data_len, i128 {key_reg}, i128 {vv})\n"
                         ));
+                        self.check_rc(out, &rc);
+                    }
+                } else if let MirValue::Local(name) = target {
+                    let vv = self.lower_val(out, value);
+                    if let Some(slot) = self.local_slots.get(name).cloned() {
+                        out.push_str(&format!("  store i128 {vv}, ptr {slot}, align 1\n"));
+                    } else {
+                        let key = self.lower_key(out, target);
+                        let rc = self.fresh("rc");
+                        out.push_str(&format!(
+                            "  {rc} = call i64 @zork_kv_set(ptr %data, i64 %data_len, i128 {key}, i128 {vv})\n"
+                        ));
+                        self.check_rc(out, &rc);
                     }
                 } else {
                     let vv = self.lower_val(out, value);
@@ -606,21 +1197,27 @@ impl LlvmLowerCtx {
                     out.push_str(&format!(
                         "  {rc} = call i64 @zork_kv_set(ptr %data, i64 %data_len, i128 {key}, i128 {vv})\n"
                     ));
-                    if let MirValue::Local(name) = target {
-                        self.locals.insert(name.clone(), vv);
-                    }
+                    self.check_rc(out, &rc);
                 }
             }
-            MirStmt::CheckedBinOp { dst, op, lhs, rhs, .. } => {
+            MirStmt::CheckedBinOp { dst, op, lhs, rhs, ty } => {
                 let l = self.lower_val(out, lhs);
                 let r = self.lower_val(out, rhs);
+                let is_signed_arith = matches!(ty, MirType::Int(_));
+                let is_signed_cmp = matches!(
+                    op,
+                    MirBinOp::Lt | MirBinOp::LtEq | MirBinOp::Gt | MirBinOp::GtEq
+                ) && (self.is_signed_val(lhs) || self.is_signed_val(rhs));
                 let res = self.fresh("chk_res");
                 match op {
                     MirBinOp::Add | MirBinOp::Sub | MirBinOp::Mul => {
-                        let intr = match op {
-                            MirBinOp::Add => "llvm.uadd.with.overflow.i128",
-                            MirBinOp::Sub => "llvm.usub.with.overflow.i128",
-                            MirBinOp::Mul => "llvm.umul.with.overflow.i128",
+                        let callee = match (op, is_signed_arith) {
+                            (MirBinOp::Add, false) => "llvm.uadd.with.overflow.i128",
+                            (MirBinOp::Sub, false) => "llvm.usub.with.overflow.i128",
+                            (MirBinOp::Mul, false) => "zork_umul_ov_i128",
+                            (MirBinOp::Add, true) => "llvm.sadd.with.overflow.i128",
+                            (MirBinOp::Sub, true) => "llvm.ssub.with.overflow.i128",
+                            (MirBinOp::Mul, true) => "zork_smul_ov_i128",
                             _ => unreachable!(),
                         };
                         let pair = self.fresh("ov_pair");
@@ -628,12 +1225,21 @@ impl LlvmLowerCtx {
                         let ok_lbl = format!("chk_ok_{}", self.tmp_counter);
                         let fail_lbl = format!("chk_ov_{}", self.tmp_counter);
                         self.tmp_counter += 1;
-                        out.push_str(&format!("  {pair} = call {{ i128, i1 }} @{intr}(i128 {l}, i128 {r})\n"));
+                        out.push_str(&format!("  {pair} = call {{ i128, i1 }} @{callee}(i128 {l}, i128 {r})\n"));
                         out.push_str(&format!("  {res} = extractvalue {{ i128, i1 }} {pair}, 0\n"));
                         out.push_str(&format!("  {ov} = extractvalue {{ i128, i1 }} {pair}, 1\n"));
                         out.push_str(&format!("  br i1 {ov}, label %{fail_lbl}, label %{ok_lbl}\n"));
                         out.push_str(&format!("{fail_lbl}:\n  ret i64 11\n"));
                         out.push_str(&format!("{ok_lbl}:\n"));
+                        match ty {
+                            MirType::Uint(bits) | MirType::Amount { bits, .. } if *bits > 0 && *bits < 128 => {
+                                self.emit_unsigned_range_check(out, &res, *bits, 11);
+                            }
+                            MirType::Int(bits) if *bits > 0 && *bits < 128 => {
+                                self.emit_signed_range_check(out, &res, *bits, 11);
+                            }
+                            _ => {}
+                        }
                     }
                     MirBinOp::Div | MirBinOp::Rem => {
                         let nz = self.fresh("nz");
@@ -644,26 +1250,69 @@ impl LlvmLowerCtx {
                         out.push_str(&format!("  br i1 {nz}, label %{ok_lbl}, label %{fail_lbl}\n"));
                         out.push_str(&format!("{fail_lbl}:\n  ret i64 11\n"));
                         out.push_str(&format!("{ok_lbl}:\n"));
-                        let inst = if *op == MirBinOp::Div { "udiv" } else { "urem" };
-                        out.push_str(&format!("  {res} = {inst} i128 {l}, {r}\n"));
+                        if is_signed_arith {
+                            let is_min = self.fresh("is_smin");
+                            let is_neg1 = self.fresh("is_neg1");
+                            let is_ov = self.fresh("sdiv_ov");
+                            let ok2_lbl = format!("sdiv_ok_{}", self.tmp_counter);
+                            let ov_lbl = format!("sdiv_ov_{}", self.tmp_counter);
+                            self.tmp_counter += 1;
+                            out.push_str(&format!("  {is_min} = icmp eq i128 {l}, {}\n", i128::MIN));
+                            out.push_str(&format!("  {is_neg1} = icmp eq i128 {r}, -1\n"));
+                            out.push_str(&format!("  {is_ov} = and i1 {is_min}, {is_neg1}\n"));
+                            out.push_str(&format!("  br i1 {is_ov}, label %{ov_lbl}, label %{ok2_lbl}\n"));
+                            out.push_str(&format!("{ov_lbl}:\n  ret i64 11\n"));
+                            out.push_str(&format!("{ok2_lbl}:\n"));
+                            let helper = if *op == MirBinOp::Div { "zork_sdiv_i128" } else { "zork_srem_i128" };
+                            out.push_str(&format!("  {res} = call i128 @{helper}(i128 {l}, i128 {r})\n"));
+                            if let MirType::Int(bits) = ty {
+                                if *bits > 0 && *bits < 128 {
+                                    self.emit_signed_range_check(out, &res, *bits, 11);
+                                }
+                            }
+                        } else {
+                            let helper = if *op == MirBinOp::Div { "zork_udiv_i128" } else { "zork_urem_i128" };
+                            out.push_str(&format!("  {res} = call i128 @{helper}(i128 {l}, i128 {r})\n"));
+                            if let MirType::Uint(bits) | MirType::Amount { bits, .. } = ty {
+                                if *bits > 0 && *bits < 128 {
+                                    self.emit_unsigned_range_check(out, &res, *bits, 11);
+                                }
+                            }
+                        }
                     }
-                    _ => {
-                        let v = self.lower_val(
-                            out,
-                            &MirValue::Binary {
-                                op: *op,
-                                lhs: Box::new(lhs.clone()),
-                                rhs: Box::new(rhs.clone()),
-                            },
-                        );
-                        out.push_str(&format!("  {res} = add i128 {v}, 0\n"));
+                    MirBinOp::And | MirBinOp::Or => {
+                        let lb = self.fresh("lbool");
+                        let rb = self.fresh("rbool");
+                        let comb = self.fresh("lcomb");
+                        let instr = if *op == MirBinOp::And { "and" } else { "or" };
+                        out.push_str(&format!("  {lb} = icmp ne i128 {l}, 0\n"));
+                        out.push_str(&format!("  {rb} = icmp ne i128 {r}, 0\n"));
+                        out.push_str(&format!("  {comb} = {instr} i1 {lb}, {rb}\n"));
+                        out.push_str(&format!("  {res} = zext i1 {comb} to i128\n"));
+                    }
+                    MirBinOp::Eq | MirBinOp::NotEq | MirBinOp::Lt | MirBinOp::LtEq | MirBinOp::Gt | MirBinOp::GtEq => {
+                        let pred = match op {
+                            MirBinOp::Eq => "eq",
+                            MirBinOp::NotEq => "ne",
+                            MirBinOp::Lt => if is_signed_cmp { "slt" } else { "ult" },
+                            MirBinOp::LtEq => if is_signed_cmp { "sle" } else { "ule" },
+                            MirBinOp::Gt => if is_signed_cmp { "sgt" } else { "ugt" },
+                            MirBinOp::GtEq => if is_signed_cmp { "sge" } else { "uge" },
+                            _ => unreachable!(),
+                        };
+                        let cmp = self.fresh("cmp");
+                        out.push_str(&format!("  {cmp} = icmp {pred} i128 {l}, {r}\n"));
+                        out.push_str(&format!("  {res} = zext i1 {cmp} to i128\n"));
                     }
                 }
-                self.locals.insert(dst.clone(), res);
+                if let Some(slot) = self.local_slots.get(dst).cloned() {
+                    out.push_str(&format!("  store i128 {res}, ptr {slot}, align 1\n"));
+                }
             }
             MirStmt::Mint { amount, to } => {
                 let amt = self.lower_val(out, amount);
-                let tk = self.lower_key(out, to);
+                let tk = self.lower_res_key(out, to);
+                let bits_opt = self.resource_op_bits(to, amount);
                 let cur = self.fresh("bal");
                 let pair = self.fresh("mint_ov");
                 let next = self.fresh("mint_next");
@@ -678,12 +1327,16 @@ impl LlvmLowerCtx {
                 out.push_str(&format!("  br i1 {ov}, label %{fail_lbl}, label %{ok_lbl}\n"));
                 out.push_str(&format!("{fail_lbl}:\n  ret i64 11\n"));
                 out.push_str(&format!("{ok_lbl}:\n"));
+                if let Some(bits) = bits_opt {
+                    self.emit_unsigned_range_check(out, &next, bits, 11);
+                }
                 let rc = self.fresh("rc");
                 out.push_str(&format!("  {rc} = call i64 @zork_kv_set(ptr %data, i64 %data_len, i128 {tk}, i128 {next})\n"));
+                self.check_rc(out, &rc);
             }
             MirStmt::Burn { amount, from } => {
                 let amt = self.lower_val(out, amount);
-                let fk = self.lower_key(out, from);
+                let fk = self.lower_res_key(out, from);
                 let cur = self.fresh("bal");
                 let pair = self.fresh("burn_ov");
                 let next = self.fresh("burn_next");
@@ -700,11 +1353,16 @@ impl LlvmLowerCtx {
                 out.push_str(&format!("{ok_lbl}:\n"));
                 let rc = self.fresh("rc");
                 out.push_str(&format!("  {rc} = call i64 @zork_kv_set(ptr %data, i64 %data_len, i128 {fk}, i128 {next})\n"));
+                self.check_rc(out, &rc);
             }
             MirStmt::Transfer { amount, from, to } => {
                 let amt = self.lower_val(out, amount);
-                let fk = self.lower_key(out, from);
-                let tk = self.lower_key(out, to);
+                let fk = self.lower_res_key(out, from);
+                let tk = self.lower_res_key(out, to);
+                let bits_opt = self
+                    .resource_op_bits(to, amount)
+                    .or_else(|| self.resource_op_bits(from, amount));
+                let same = self.fresh("tr_same");
                 let fcur = self.fresh("fbal");
                 let fpair = self.fresh("tr_sub");
                 let fnext = self.fresh("fnext");
@@ -713,10 +1371,15 @@ impl LlvmLowerCtx {
                 let tpair = self.fresh("tr_add");
                 let tnext = self.fresh("tnext");
                 let tov = self.fresh("tov");
+                let do_lbl = format!("tr_do_{}", self.tmp_counter);
                 let mid_lbl = format!("tr_mid_{}", self.tmp_counter);
                 let ok_lbl = format!("tr_ok_{}", self.tmp_counter);
                 let fail_lbl = format!("tr_err_{}", self.tmp_counter);
+                let done_lbl = format!("tr_done_{}", self.tmp_counter);
                 self.tmp_counter += 1;
+                out.push_str(&format!("  {same} = icmp eq i128 {fk}, {tk}\n"));
+                out.push_str(&format!("  br i1 {same}, label %{done_lbl}, label %{do_lbl}\n"));
+                out.push_str(&format!("{do_lbl}:\n"));
                 out.push_str(&format!("  {fcur} = call i128 @zork_kv_get(ptr %data, i64 %data_len, i128 {fk})\n"));
                 out.push_str(&format!("  {fpair} = call {{ i128, i1 }} @llvm.usub.with.overflow.i128(i128 {fcur}, i128 {amt})\n"));
                 out.push_str(&format!("  {fnext} = extractvalue {{ i128, i1 }} {fpair}, 0\n"));
@@ -730,22 +1393,83 @@ impl LlvmLowerCtx {
                 out.push_str(&format!("  br i1 {tov}, label %{fail_lbl}, label %{ok_lbl}\n"));
                 out.push_str(&format!("{fail_lbl}:\n  ret i64 11\n"));
                 out.push_str(&format!("{ok_lbl}:\n"));
+                if let Some(bits) = bits_opt {
+                    self.emit_unsigned_range_check(out, &tnext, bits, 11);
+                }
                 let rc1 = self.fresh("rc1");
                 let rc2 = self.fresh("rc2");
                 out.push_str(&format!("  {rc1} = call i64 @zork_kv_set(ptr %data, i64 %data_len, i128 {fk}, i128 {fnext})\n"));
+                self.check_rc(out, &rc1);
                 out.push_str(&format!("  {rc2} = call i64 @zork_kv_set(ptr %data, i64 %data_len, i128 {tk}, i128 {tnext})\n"));
+                self.check_rc(out, &rc2);
+                out.push_str(&format!("  br label %{done_lbl}\n"));
+                out.push_str(&format!("{done_lbl}:\n"));
             }
             MirStmt::Emit { event_name, .. } => {
-                if let Some((sym, len)) = self.event_globals.get(event_name) {
-                    out.push_str(&format!("  call void @sol_log_(ptr {sym}, i64 {len})\n"));
+                let (ptr_expr, len_expr, comment) = if let Some((sym, len)) = self.event_globals.get(event_name) {
+                    (format!("ptr {sym}"), len.to_string(), String::new())
                 } else {
-                    out.push_str(&format!("  call void @sol_log_(ptr null, i64 0) ; event {event_name}\n"));
+                    ("ptr null".to_string(), "0".to_string(), format!(" ; event {event_name}"))
+                };
+                if self.sbf_v3_syscalls {
+                    out.push_str(&format!(
+                        "  call void inttoptr (i64 {SYSCALL_SOL_LOG} to ptr)({ptr_expr}, i64 {len_expr}){comment}\n"
+                    ));
+                } else {
+                    out.push_str(&format!(
+                        "  call void @sol_log_({ptr_expr}, i64 {len_expr}){comment}\n"
+                    ));
                 }
             }
             MirStmt::Destroy { target } => {
-                let tk = self.lower_key(out, target);
+                let mut clear_key = None;
+                let dk = if let MirValue::Local(name) = target {
+                    if let Some(rec_type) = self.record_types.get(name).cloned() {
+                        let dbase = const_hash_key_128(&format!("__destroyed.{rec_type}"));
+                        let id_reg = self.lower_val(out, &MirValue::Local(name.clone()));
+                        let dk = self.fresh("dkey");
+                        out.push_str(&format!(
+                            "  {dk} = call i128 @zork_hash_combine(i128 {dbase}, i128 {id_reg})\n"
+                        ));
+                        dk
+                    } else {
+                        let tk = self.lower_key(out, target);
+                        let dbase = const_hash_key_128("__destroyed.field");
+                        let dk = self.fresh("dkey");
+                        out.push_str(&format!(
+                            "  {dk} = call i128 @zork_hash_combine(i128 {dbase}, i128 {tk})\n"
+                        ));
+                        clear_key = Some(tk);
+                        dk
+                    }
+                } else {
+                    let tk = self.lower_key(out, target);
+                    let dbase = const_hash_key_128("__destroyed.field");
+                    let dk = self.fresh("dkey");
+                    out.push_str(&format!(
+                        "  {dk} = call i128 @zork_hash_combine(i128 {dbase}, i128 {tk})\n"
+                    ));
+                    clear_key = Some(tk);
+                    dk
+                };
+                let cur = self.fresh("dcur");
+                let ok = self.fresh("dok");
+                let ok_lbl = format!("dest_ok_{}", self.tmp_counter);
+                let fail_lbl = format!("dest_err_{}", self.tmp_counter);
+                self.tmp_counter += 1;
+                out.push_str(&format!("  {cur} = call i128 @zork_kv_get(ptr %data, i64 %data_len, i128 {dk})\n"));
+                out.push_str(&format!("  {ok} = icmp eq i128 {cur}, 0\n"));
+                out.push_str(&format!("  br i1 {ok}, label %{ok_lbl}, label %{fail_lbl}\n"));
+                out.push_str(&format!("{fail_lbl}:\n  ret i64 12\n"));
+                out.push_str(&format!("{ok_lbl}:\n"));
                 let rc = self.fresh("rc");
-                out.push_str(&format!("  {rc} = call i64 @zork_kv_set(ptr %data, i64 %data_len, i128 {tk}, i128 0)\n"));
+                out.push_str(&format!("  {rc} = call i64 @zork_kv_set(ptr %data, i64 %data_len, i128 {dk}, i128 1)\n"));
+                self.check_rc(out, &rc);
+                if let Some(tk) = clear_key {
+                    let rc2 = self.fresh("rc2");
+                    out.push_str(&format!("  {rc2} = call i64 @zork_kv_set(ptr %data, i64 %data_len, i128 {tk}, i128 0)\n"));
+                    self.check_rc(out, &rc2);
+                }
             }
             MirStmt::Create { type_name } => {
                 let ck = const_hash_key_128(&format!("__count.{type_name}"));
@@ -755,51 +1479,275 @@ impl LlvmLowerCtx {
                 out.push_str(&format!("  {cur} = call i128 @zork_kv_get(ptr %data, i64 %data_len, i128 {ck})\n"));
                 out.push_str(&format!("  {next} = add i128 {cur}, 1\n"));
                 out.push_str(&format!("  {rc} = call i64 @zork_kv_set(ptr %data, i64 %data_len, i128 {ck}, i128 {next})\n"));
+                self.check_rc(out, &rc);
             }
             MirStmt::ExternalCall { target, .. } => {
                 out.push_str(&format!("  ; sol_invoke_signed CPI {target}\n"));
             }
         }
     }
+
+    fn prepare_slots(&mut self, out: &mut String, func: &MirFunction) {
+        let has_ret_val = func
+            .blocks
+            .iter()
+            .any(|bb| matches!(bb.terminator, MirTerminator::Return(Some(_))));
+        if has_ret_val {
+            let slot = self.fresh("ret_slot");
+            out.push_str(&format!("  {slot} = alloca i128, align 1\n"));
+            self.ret_slot = Some(slot);
+        }
+        let locals = collect_local_vars(func);
+        for name in locals {
+            let slot = self.fresh("var");
+            out.push_str(&format!("  {slot} = alloca i128, align 1\n"));
+            out.push_str(&format!("  store i128 0, ptr {slot}, align 1\n"));
+            self.local_slots.insert(name, slot);
+        }
+    }
+
+    fn decode_params(&mut self, out: &mut String, func: &MirFunction, tag: &str) {
+        if func.params.is_empty() {
+            return;
+        }
+        let min_ix_len = 1 + func.params.len() * 16;
+        let ok = self.fresh("ix_ok");
+        let ok_lbl = format!("ix_pass_{tag}");
+        let fail_lbl = format!("ix_err_{tag}");
+        out.push_str(&format!("  {ok} = icmp sge i64 %ix_len, {min_ix_len}\n"));
+        out.push_str(&format!("  br i1 {ok}, label %{ok_lbl}, label %{fail_lbl}\n"));
+        out.push_str(&format!("{fail_lbl}:\n  ret i64 9\n"));
+        out.push_str(&format!("{ok_lbl}:\n"));
+        for (idx, (name, pty, _)) in func.params.iter().enumerate() {
+            if let Some(slot) = self.local_slots.get(name).cloned() {
+                let off = 1 + idx * 16;
+                let aptr = self.fresh("arg_ptr");
+                let aval = self.fresh("arg_val");
+                out.push_str(&format!(
+                    "  {aptr} = getelementptr i8, ptr %ix_data, i64 {off}\n"
+                ));
+                out.push_str(&format!("  {aval} = load i128, ptr {aptr}, align 1\n"));
+                match pty {
+                    MirType::Bool => {
+                        self.emit_unsigned_range_check(out, &aval, 1, 9);
+                    }
+                    MirType::Uint(bits) | MirType::Amount { bits, .. } if *bits > 0 && *bits < 128 => {
+                        self.emit_unsigned_range_check(out, &aval, *bits, 9);
+                    }
+                    MirType::Int(bits) if *bits > 0 && *bits < 128 => {
+                        self.emit_signed_range_check(out, &aval, *bits, 9);
+                    }
+                    MirType::Address if self.is_init => {
+                        let nz = self.fresh("addr_nz");
+                        let aok = format!("addr_ok_{}", self.tmp_counter);
+                        let afail = format!("addr_zero_{}", self.tmp_counter);
+                        self.tmp_counter += 1;
+                        out.push_str(&format!("  {nz} = icmp ne i128 {aval}, 0\n"));
+                        out.push_str(&format!("  br i1 {nz}, label %{aok}, label %{afail}\n"));
+                        out.push_str(&format!("{afail}:\n  ret i64 17\n"));
+                        out.push_str(&format!("{aok}:\n"));
+                    }
+                    _ => {}
+                }
+                out.push_str(&format!("  store i128 {aval}, ptr {slot}, align 1\n"));
+            }
+        }
+    }
+
+    fn lower_terminator(&mut self, out: &mut String, term: &MirTerminator) {
+        match term {
+            MirTerminator::Return(Some(val)) => {
+                let vv = self.lower_val(out, val);
+                if self.is_init {
+                    let irc = self.fresh("init_rc");
+                    out.push_str(&format!(
+                        "  {irc} = call i64 @zork_kv_set(ptr %data, i64 %data_len, i128 {INIT_KEY}, i128 1)\n"
+                    ));
+                    self.check_rc(out, &irc);
+                }
+                let slot = self.ret_slot.clone().unwrap_or_else(|| {
+                    let s = self.fresh("ret_slot");
+                    out.push_str(&format!("  {s} = alloca i128, align 1\n"));
+                    s
+                });
+                out.push_str(&format!("  store i128 {vv}, ptr {slot}, align 1\n"));
+                if self.sbf_v3_syscalls {
+                    out.push_str(&format!(
+                        "  call void inttoptr (i64 {SYSCALL_SOL_SET_RETURN_DATA} to ptr)(ptr {slot}, i64 16)\n"
+                    ));
+                } else {
+                    out.push_str(&format!("  call void @sol_set_return_data(ptr {slot}, i64 16)\n"));
+                }
+                out.push_str("  ret i64 0\n");
+            }
+            MirTerminator::Return(None) => {
+                if self.is_init {
+                    let irc = self.fresh("init_rc");
+                    out.push_str(&format!(
+                        "  {irc} = call i64 @zork_kv_set(ptr %data, i64 %data_len, i128 {INIT_KEY}, i128 1)\n"
+                    ));
+                    self.check_rc(out, &irc);
+                }
+                out.push_str("  ret i64 0\n");
+            }
+            MirTerminator::Jump(next) => {
+                out.push_str(&format!("  br label %bb_{next}\n"));
+            }
+            MirTerminator::Branch { cond, then_bb, else_bb } => {
+                let cv = self.lower_val(out, cond);
+                let b = self.fresh("br_cond");
+                out.push_str(&format!("  {b} = icmp ne i128 {cv}, 0\n"));
+                out.push_str(&format!("  br i1 {b}, label %bb_{then_bb}, label %bb_{else_bb}\n"));
+            }
+            MirTerminator::Revert(_) => {
+                out.push_str("  ret i64 12\n");
+            }
+        }
+    }
+
+    fn lower_blocks(&mut self, out: &mut String, blocks: &[MirBlock]) {
+        if blocks.is_empty() {
+            if self.is_init {
+                let irc = self.fresh("init_rc");
+                out.push_str(&format!(
+                    "  {irc} = call i64 @zork_kv_set(ptr %data, i64 %data_len, i128 {INIT_KEY}, i128 1)\n"
+                ));
+                self.check_rc(out, &irc);
+            }
+            out.push_str("  ret i64 0\n");
+            return;
+        }
+        out.push_str(&format!("  br label %bb_{}\n", blocks[0].id));
+        for bb in blocks {
+            out.push_str(&format!("bb_{}:\n", bb.id));
+            for stmt in &bb.stmts {
+                self.lower_stmt(out, stmt);
+            }
+            self.lower_terminator(out, &bb.terminator);
+        }
+    }
 }
 
 /// Lowers a typed `MirModule` into valid Solana SBF LLVM IR (`sbf-solana-solana`).
 ///
-/// NOTE: For full SBPF v3 binary compilation via `cargo-build-sbf` (including
-/// complete account deserialization, open-addressed 128-bit KV storage, and
-/// `u128` instruction decoding), prefer `emit_sbf_rust_crate`.
+/// Emits self-contained `nounwind` SBF LLVM IR with full parity to `emit_sbf_rust_crate`:
+/// - Account deserialization, signer pubkey hashing, writable/owner checks, and direct `%caller`/`%signers` passing
+/// - Open-addressed 32-byte KV store (`@zork_kv_get`/`@zork_kv_set`) with `INIT_KEY`/`OWNER_KEY` lifecycle
+/// - Self-contained 128-bit division/remainder/multiplication/hash helpers (zero compiler-rt libcalls)
+/// - `sol_get_clock_sysvar` `timestamp` & `automated` interval guards
+/// - Typed parameter range checks, signed/unsigned arithmetic overflow checks, and `Destroy` guards
 pub fn emit_llvm_ir_from_mir(mir: &MirModule) -> String {
+    emit_llvm_ir_with_options(mir, false)
+}
+
+/// Lowers a typed `MirModule` into SBPF v3-ready Solana LLVM IR where syscalls are emitted
+/// as direct `murmur3_32` hash calls (`call ... inttoptr (i64 <hash> to ptr)(...)`) accepted
+/// by Agave 4.4.2's strict SBPF v3 verifier without external symbol relocations.
+pub fn emit_llvm_ir_sbf_v3_from_mir(mir: &MirModule) -> String {
+    emit_llvm_ir_with_options(mir, true)
+}
+
+/// Lowers a typed `MirModule` into Solana SBF LLVM IR.
+///
+/// When `sbf_v3_syscalls` is `false`, syscall calls target external declarations
+/// (`@sol_log_`, `@sol_set_return_data`, `@sol_get_clock_sysvar`, `@abort`) for native
+/// host-harness linking and SBPF v0 symbol-relocated linking.
+/// When `sbf_v3_syscalls` is `true`, syscall calls use direct `murmur3_32` hash addresses
+/// for SBPF v3 (`llc -march=sbf -mcpu=v3`).
+pub fn emit_llvm_ir_with_options(mir: &MirModule, sbf_v3_syscalls: bool) -> String {
+    let mod_info = ModuleTypeInfo::from_mir(mir);
     let mut out = String::new();
     out.push_str("; Generated by zorkc for Solana SBF (LLVM IR from MIR)\n");
     out.push_str(&format!("; Contract: {} (version {})\n", mir.name, mir.version));
     out.push_str("target triple = \"sbf-solana-solana\"\n\n");
 
-    // Solana syscall declarations and checked-overflow intrinsics
-    out.push_str("declare void @sol_log_(ptr, i64)\n");
-    out.push_str("declare void @sol_set_return_data(ptr, i64)\n");
-    out.push_str("declare i64 @sol_invoke_signed_c(ptr, ptr, i64, ptr, i64)\n");
-    out.push_str("declare { i128, i1 } @llvm.uadd.with.overflow.i128(i128, i128)\n");
-    out.push_str("declare { i128, i1 } @llvm.usub.with.overflow.i128(i128, i128)\n");
-    out.push_str("declare { i128, i1 } @llvm.umul.with.overflow.i128(i128, i128)\n\n");
+    // Solana syscall declarations (symbol mode only) and LLVM i128 add/sub overflow intrinsics
+    if !sbf_v3_syscalls {
+        out.push_str("declare void @sol_log_(ptr, i64) nounwind\n");
+        out.push_str("declare void @sol_set_return_data(ptr, i64) nounwind\n");
+        out.push_str("declare i64 @sol_get_clock_sysvar(ptr) nounwind\n");
+        out.push_str("declare i64 @sol_invoke_signed_c(ptr, ptr, i64, ptr, i64) nounwind\n");
+        out.push_str("declare void @abort() noreturn nounwind\n");
+    }
+    out.push_str("declare { i128, i1 } @llvm.uadd.with.overflow.i128(i128, i128) nounwind\n");
+    out.push_str("declare { i128, i1 } @llvm.usub.with.overflow.i128(i128, i128) nounwind\n");
+    out.push_str("declare { i128, i1 } @llvm.sadd.with.overflow.i128(i128, i128) nounwind\n");
+    out.push_str("declare { i128, i1 } @llvm.ssub.with.overflow.i128(i128, i128) nounwind\n\n");
 
-    // Self-contained Zork runtime helpers (32-byte open-addressed KV table & 128-bit hash mixer)
-    out.push_str(
-        r#"define internal i128 @zork_hash_combine(i128 %seed, i128 %val) {
+    // Self-contained Zork runtime helpers (zero compiler-rt libcalls)
+    let runtime_helpers = r#"define internal i128 @zork_hash_combine(i128 %seed, i128 %val) nounwind {
 entry:
   %lo0 = trunc i128 %seed to i64
   %hi_shift = lshr i128 %seed, 64
   %hi0 = trunc i128 %hi_shift to i64
+  %vlo0 = trunc i128 %val to i64
+  %vhi_shift = lshr i128 %val, 64
+  %vhi0 = trunc i128 %vhi_shift to i64
+  br label %loop_lo
+
+loop_lo:
+  %i0 = phi i64 [ 0, %entry ], [ %i0_next, %loop_lo ]
+  %lo1 = phi i64 [ %lo0, %entry ], [ %lo1_mul, %loop_lo ]
+  %hi1 = phi i64 [ %hi0, %entry ], [ %hi1_mul, %loop_lo ]
+  %cur_vlo = phi i64 [ %vlo0, %entry ], [ %vlo_next, %loop_lo ]
+  %b0 = and i64 %cur_vlo, 255
+  %vlo_next = lshr i64 %cur_vlo, 8
+  %lo1_xor = xor i64 %lo1, %b0
+  %lo1_mul = mul i64 %lo1_xor, 1099511628211
+  %b0_add = add i64 %b0, -7046029254386353131
+  %hi1_xor = xor i64 %hi1, %b0_add
+  %hi1_rl1 = shl i64 %hi1_xor, 13
+  %hi1_rl2 = lshr i64 %hi1_xor, 51
+  %hi1_rot = or i64 %hi1_rl1, %hi1_rl2
+  %hi1_mul = mul i64 %hi1_rot, -4658895280553007687
+  %i0_next = add i64 %i0, 1
+  %cond0 = icmp ult i64 %i0_next, 8
+  br i1 %cond0, label %loop_lo, label %loop_hi
+
+loop_hi:
+  %i1 = phi i64 [ 0, %loop_lo ], [ %i1_next, %loop_hi ]
+  %lo2 = phi i64 [ %lo1_mul, %loop_lo ], [ %lo2_mul, %loop_hi ]
+  %hi2 = phi i64 [ %hi1_mul, %loop_lo ], [ %hi2_mul, %loop_hi ]
+  %cur_vhi = phi i64 [ %vhi0, %loop_lo ], [ %vhi_next, %loop_hi ]
+  %b1 = and i64 %cur_vhi, 255
+  %vhi_next = lshr i64 %cur_vhi, 8
+  %lo2_xor = xor i64 %lo2, %b1
+  %lo2_mul = mul i64 %lo2_xor, 1099511628211
+  %b1_add = add i64 %b1, -7046029254386353131
+  %hi2_xor = xor i64 %hi2, %b1_add
+  %hi2_rl1 = shl i64 %hi2_xor, 13
+  %hi2_rl2 = lshr i64 %hi2_xor, 51
+  %hi2_rot = or i64 %hi2_rl1, %hi2_rl2
+  %hi2_mul = mul i64 %hi2_rot, -4658895280553007687
+  %i1_next = add i64 %i1, 1
+  %cond1 = icmp ult i64 %i1_next, 8
+  br i1 %cond1, label %loop_hi, label %done
+
+done:
+  %lo_rr1 = lshr i64 %lo2_mul, 17
+  %lo_rr2 = shl i64 %lo2_mul, 47
+  %lo_rr = or i64 %lo_rr1, %lo_rr2
+  %hi_f1 = xor i64 %hi2_mul, %lo_rr
+  %hi_f2 = mul i64 %hi_f1, -7723592293110705685
+  %hi_ext = zext i64 %hi_f2 to i128
+  %hi_up = shl i128 %hi_ext, 64
+  %lo_ext = zext i64 %lo2_mul to i128
+  %res0 = or i128 %hi_up, %lo_ext
+  %res = or i128 %res0, 1
+  ret i128 %res
+}
+
+define internal i128 @zork_hash_pubkey(ptr %key_ptr) nounwind {
+entry:
   br label %loop
 
 loop:
   %i = phi i64 [ 0, %entry ], [ %i_next, %loop ]
-  %lo = phi i64 [ %lo0, %entry ], [ %lo_mul, %loop ]
-  %hi = phi i64 [ %hi0, %entry ], [ %hi_mul, %loop ]
-  %sh = shl i64 %i, 3
-  %sh128 = zext i64 %sh to i128
-  %vshr = lshr i128 %val, %sh128
-  %b128 = and i128 %vshr, 255
-  %b = trunc i128 %b128 to i64
+  %lo = phi i64 [ -3750763034362895579, %entry ], [ %lo_mul, %loop ]
+  %hi = phi i64 [ -8925532866252464924, %entry ], [ %hi_mul, %loop ]
+  %bptr = getelementptr i8, ptr %key_ptr, i64 %i
+  %b8 = load i8, ptr %bptr, align 1
+  %b = zext i8 %b8 to i64
   %lo_xor = xor i64 %lo, %b
   %lo_mul = mul i64 %lo_xor, 1099511628211
   %b_add = add i64 %b, -7046029254386353131
@@ -809,7 +1757,7 @@ loop:
   %hi_rot = or i64 %hi_rl1, %hi_rl2
   %hi_mul = mul i64 %hi_rot, -4658895280553007687
   %i_next = add i64 %i, 1
-  %cond = icmp ult i64 %i_next, 16
+  %cond = icmp ult i64 %i_next, 32
   br i1 %cond, label %loop, label %done
 
 done:
@@ -826,11 +1774,324 @@ done:
   ret i128 %res
 }
 
-define internal i128 @zork_kv_get(ptr %data, i64 %data_len, i128 %key) {
+define internal i1 @zork_is_signer_pubkey(ptr %signers, i64 %num_signers, i128 %expected) nounwind {
+entry:
+  br label %cond
+
+cond:
+  %i = phi i64 [ 0, %entry ], [ %i_next, %next ]
+  %more = icmp ult i64 %i, %num_signers
+  br i1 %more, label %body, label %not_found
+
+body:
+  %sptr = getelementptr i128, ptr %signers, i64 %i
+  %sval = load i128, ptr %sptr, align 8
+  %hit = icmp eq i128 %sval, %expected
+  br i1 %hit, label %found, label %next
+
+next:
+  %i_next = add i64 %i, 1
+  br label %cond
+
+found:
+  ret i1 1
+
+not_found:
+  ret i1 0
+}
+
+define internal i128 @zork_get_clock_timestamp() nounwind {
+entry:
+  %buf = alloca [40 x i8], align 8
+  %p0 = getelementptr i64, ptr %buf, i64 0
+  store i64 0, ptr %p0, align 8
+  %p1 = getelementptr i64, ptr %buf, i64 1
+  store i64 0, ptr %p1, align 8
+  %p2 = getelementptr i64, ptr %buf, i64 2
+  store i64 0, ptr %p2, align 8
+  %p3 = getelementptr i64, ptr %buf, i64 3
+  store i64 0, ptr %p3, align 8
+  %p4 = getelementptr i64, ptr %buf, i64 4
+  store i64 0, ptr %p4, align 8
+  %rc = call i64 @sol_get_clock_sysvar(ptr %buf)
+  %ok = icmp eq i64 %rc, 0
+  br i1 %ok, label %read_ts, label %fail
+
+fail:
+  call void @abort()
+  unreachable
+
+read_ts:
+  %ts_ptr = getelementptr i8, ptr %buf, i64 32
+  %ts = load i64, ptr %ts_ptr, align 1
+  %neg = icmp slt i64 %ts, 0
+  br i1 %neg, label %clamp, label %pos
+
+clamp:
+  ret i128 0
+
+pos:
+  %ext = zext i64 %ts to i128
+  ret i128 %ext
+}
+
+define internal { i128, i128 } @zork_udivrem_i128(i128 %lhs, i128 %rhs) nounwind {
+entry:
+  %is_zero = icmp eq i128 %rhs, 0
+  br i1 %is_zero, label %div_zero, label %setup
+
+div_zero:
+  ret { i128, i128 } zeroinitializer
+
+setup:
+  %n_lo0 = trunc i128 %lhs to i64
+  %n_sh = lshr i128 %lhs, 64
+  %n_hi0 = trunc i128 %n_sh to i64
+  %d_lo = trunc i128 %rhs to i64
+  %d_sh = lshr i128 %rhs, 64
+  %d_hi = trunc i128 %d_sh to i64
+  br label %loop
+
+loop:
+  %i = phi i64 [ 0, %setup ], [ %i_next, %loop ]
+  %q_hi = phi i64 [ 0, %setup ], [ %q_hi_next, %loop ]
+  %q_lo = phi i64 [ 0, %setup ], [ %q_lo_next, %loop ]
+  %r_hi = phi i64 [ 0, %setup ], [ %r_hi_next, %loop ]
+  %r_lo = phi i64 [ 0, %setup ], [ %r_lo_next, %loop ]
+  %n_hi = phi i64 [ %n_hi0, %setup ], [ %n_hi_next, %loop ]
+  %n_lo = phi i64 [ %n_lo0, %setup ], [ %n_lo_next, %loop ]
+  %n_hi_top = lshr i64 %n_hi, 63
+  %n_lo_top = lshr i64 %n_lo, 63
+  %r_lo_top = lshr i64 %r_lo, 63
+  %r_hi_sh = shl i64 %r_hi, 1
+  %r_hi_new = or i64 %r_hi_sh, %r_lo_top
+  %r_lo_sh = shl i64 %r_lo, 1
+  %r_lo_new = or i64 %r_lo_sh, %n_hi_top
+  %n_hi_sh = shl i64 %n_hi, 1
+  %n_hi_next = or i64 %n_hi_sh, %n_lo_top
+  %n_lo_next = shl i64 %n_lo, 1
+  %hi_gt = icmp ugt i64 %r_hi_new, %d_hi
+  %hi_eq = icmp eq i64 %r_hi_new, %d_hi
+  %lo_ge = icmp uge i64 %r_lo_new, %d_lo
+  %eq_ge = and i1 %hi_eq, %lo_ge
+  %ge = or i1 %hi_gt, %eq_ge
+  %borrow = icmp ult i64 %r_lo_new, %d_lo
+  %borrow64 = zext i1 %borrow to i64
+  %r_lo_sub = sub i64 %r_lo_new, %d_lo
+  %r_hi_sub0 = sub i64 %r_hi_new, %d_hi
+  %r_hi_sub = sub i64 %r_hi_sub0, %borrow64
+  %r_hi_next = select i1 %ge, i64 %r_hi_sub, i64 %r_hi_new
+  %r_lo_next = select i1 %ge, i64 %r_lo_sub, i64 %r_lo_new
+  %q_lo_top = lshr i64 %q_lo, 63
+  %q_hi_sh = shl i64 %q_hi, 1
+  %q_hi_next = or i64 %q_hi_sh, %q_lo_top
+  %q_lo_sh = shl i64 %q_lo, 1
+  %q_bit = zext i1 %ge to i64
+  %q_lo_next = or i64 %q_lo_sh, %q_bit
+  %i_next = add i64 %i, 1
+  %more = icmp ult i64 %i_next, 128
+  br i1 %more, label %loop, label %done
+
+done:
+  %q_hi128 = zext i64 %q_hi_next to i128
+  %q_hi_up = shl i128 %q_hi128, 64
+  %q_lo128 = zext i64 %q_lo_next to i128
+  %q = or i128 %q_hi_up, %q_lo128
+  %r_hi128 = zext i64 %r_hi_next to i128
+  %r_hi_up = shl i128 %r_hi128, 64
+  %r_lo128 = zext i64 %r_lo_next to i128
+  %r = or i128 %r_hi_up, %r_lo128
+  %p0 = insertvalue { i128, i128 } undef, i128 %q, 0
+  %p1 = insertvalue { i128, i128 } %p0, i128 %r, 1
+  ret { i128, i128 } %p1
+}
+
+define internal i128 @zork_udiv_i128(i128 %lhs, i128 %rhs) nounwind {
+entry:
+  %pair = call { i128, i128 } @zork_udivrem_i128(i128 %lhs, i128 %rhs)
+  %q = extractvalue { i128, i128 } %pair, 0
+  ret i128 %q
+}
+
+define internal i128 @zork_urem_i128(i128 %lhs, i128 %rhs) nounwind {
+entry:
+  %pair = call { i128, i128 } @zork_udivrem_i128(i128 %lhs, i128 %rhs)
+  %r = extractvalue { i128, i128 } %pair, 1
+  ret i128 %r
+}
+
+define internal { i128, i1 } @zork_umul_ov_i128(i128 %lhs, i128 %rhs) nounwind {
+entry:
+  %a_lo = trunc i128 %lhs to i64
+  %a_sh = lshr i128 %lhs, 64
+  %a_hi = trunc i128 %a_sh to i64
+  %b_lo = trunc i128 %rhs to i64
+  %b_sh = lshr i128 %rhs, 64
+  %b_hi = trunc i128 %b_sh to i64
+  %a0 = and i64 %a_lo, 4294967295
+  %a1 = lshr i64 %a_lo, 32
+  %a2 = and i64 %a_hi, 4294967295
+  %a3 = lshr i64 %a_hi, 32
+  %b0 = and i64 %b_lo, 4294967295
+  %b1 = lshr i64 %b_lo, 32
+  %b2 = and i64 %b_hi, 4294967295
+  %b3 = lshr i64 %b_hi, 32
+
+  %p00 = mul i64 %a0, %b0
+  %p01 = mul i64 %a0, %b1
+  %p10 = mul i64 %a1, %b0
+  %p02 = mul i64 %a0, %b2
+  %p11 = mul i64 %a1, %b1
+  %p20 = mul i64 %a2, %b0
+  %p03 = mul i64 %a0, %b3
+  %p12 = mul i64 %a1, %b2
+  %p21 = mul i64 %a2, %b1
+  %p30 = mul i64 %a3, %b0
+
+  %limb0 = and i64 %p00, 4294967295
+  %c1 = lshr i64 %p00, 32
+
+  %p01_lo = and i64 %p01, 4294967295
+  %p01_hi = lshr i64 %p01, 32
+  %p10_lo = and i64 %p10, 4294967295
+  %p10_hi = lshr i64 %p10, 32
+  %s1_0 = add i64 %c1, %p01_lo
+  %s1 = add i64 %s1_0, %p10_lo
+  %limb1 = and i64 %s1, 4294967295
+  %c2_0 = lshr i64 %s1, 32
+  %c2_1 = add i64 %c2_0, %p01_hi
+  %c2 = add i64 %c2_1, %p10_hi
+
+  %p02_lo = and i64 %p02, 4294967295
+  %p02_hi = lshr i64 %p02, 32
+  %p11_lo = and i64 %p11, 4294967295
+  %p11_hi = lshr i64 %p11, 32
+  %p20_lo = and i64 %p20, 4294967295
+  %p20_hi = lshr i64 %p20, 32
+  %s2_0 = add i64 %c2, %p02_lo
+  %s2_1 = add i64 %s2_0, %p11_lo
+  %s2 = add i64 %s2_1, %p20_lo
+  %limb2 = and i64 %s2, 4294967295
+  %c3_0 = lshr i64 %s2, 32
+  %c3_1 = add i64 %c3_0, %p02_hi
+  %c3_2 = add i64 %c3_1, %p11_hi
+  %c3 = add i64 %c3_2, %p20_hi
+
+  %p03_lo = and i64 %p03, 4294967295
+  %p03_hi = lshr i64 %p03, 32
+  %p12_lo = and i64 %p12, 4294967295
+  %p12_hi = lshr i64 %p12, 32
+  %p21_lo = and i64 %p21, 4294967295
+  %p21_hi = lshr i64 %p21, 32
+  %p30_lo = and i64 %p30, 4294967295
+  %p30_hi = lshr i64 %p30, 32
+  %s3_0 = add i64 %c3, %p03_lo
+  %s3_1 = add i64 %s3_0, %p12_lo
+  %s3_2 = add i64 %s3_1, %p21_lo
+  %s3 = add i64 %s3_2, %p30_lo
+  %limb3 = and i64 %s3, 4294967295
+  %c4_0 = lshr i64 %s3, 32
+  %c4_1 = add i64 %c4_0, %p03_hi
+  %c4_2 = add i64 %c4_1, %p12_hi
+  %c4_3 = add i64 %c4_2, %p21_hi
+  %c4 = add i64 %c4_3, %p30_hi
+
+  %ov_c4 = icmp ne i64 %c4, 0
+  %a1_nz = icmp ne i64 %a1, 0
+  %b3_nz = icmp ne i64 %b3, 0
+  %ov_13 = and i1 %a1_nz, %b3_nz
+  %a2_nz = icmp ne i64 %a2, 0
+  %b23_or = or i64 %b2, %b3
+  %b23_nz = icmp ne i64 %b23_or, 0
+  %ov_2x = and i1 %a2_nz, %b23_nz
+  %a3_nz = icmp ne i64 %a3, 0
+  %b123_or0 = or i64 %b1, %b2
+  %b123_or = or i64 %b123_or0, %b3
+  %b123_nz = icmp ne i64 %b123_or, 0
+  %ov_3x = and i1 %a3_nz, %b123_nz
+  %ov_0 = or i1 %ov_c4, %ov_13
+  %ov_1 = or i1 %ov_2x, %ov_3x
+  %ov = or i1 %ov_0, %ov_1
+
+  %limb1_up = shl i64 %limb1, 32
+  %res_lo = or i64 %limb0, %limb1_up
+  %limb3_up = shl i64 %limb3, 32
+  %res_hi = or i64 %limb2, %limb3_up
+  %res_hi128 = zext i64 %res_hi to i128
+  %res_hi_up = shl i128 %res_hi128, 64
+  %res_lo128 = zext i64 %res_lo to i128
+  %res = or i128 %res_hi_up, %res_lo128
+  %out0 = insertvalue { i128, i1 } undef, i128 %res, 0
+  %out1 = insertvalue { i128, i1 } %out0, i1 %ov, 1
+  ret { i128, i1 } %out1
+}
+
+define internal i128 @zork_sdiv_i128(i128 %lhs, i128 %rhs) nounwind {
+entry:
+  %neg_a = icmp slt i128 %lhs, 0
+  %neg_b = icmp slt i128 %rhs, 0
+  %neg = xor i1 %neg_a, %neg_b
+  %a_neg = sub i128 0, %lhs
+  %abs_a = select i1 %neg_a, i128 %a_neg, i128 %lhs
+  %b_neg = sub i128 0, %rhs
+  %abs_b = select i1 %neg_b, i128 %b_neg, i128 %rhs
+  %q = call i128 @zork_udiv_i128(i128 %abs_a, i128 %abs_b)
+  %q_neg = sub i128 0, %q
+  %res = select i1 %neg, i128 %q_neg, i128 %q
+  ret i128 %res
+}
+
+define internal i128 @zork_srem_i128(i128 %lhs, i128 %rhs) nounwind {
+entry:
+  %neg_a = icmp slt i128 %lhs, 0
+  %neg_b = icmp slt i128 %rhs, 0
+  %a_neg = sub i128 0, %lhs
+  %abs_a = select i1 %neg_a, i128 %a_neg, i128 %lhs
+  %b_neg = sub i128 0, %rhs
+  %abs_b = select i1 %neg_b, i128 %b_neg, i128 %rhs
+  %r = call i128 @zork_urem_i128(i128 %abs_a, i128 %abs_b)
+  %r_neg = sub i128 0, %r
+  %res = select i1 %neg_a, i128 %r_neg, i128 %r
+  ret i128 %res
+}
+
+define internal { i128, i1 } @zork_smul_ov_i128(i128 %lhs, i128 %rhs) nounwind {
+entry:
+  %a_zero = icmp eq i128 %lhs, 0
+  %b_zero = icmp eq i128 %rhs, 0
+  %any_zero = or i1 %a_zero, %b_zero
+  br i1 %any_zero, label %ret_zero, label %calc
+
+ret_zero:
+  ret { i128, i1 } zeroinitializer
+
+calc:
+  %neg_a = icmp slt i128 %lhs, 0
+  %neg_b = icmp slt i128 %rhs, 0
+  %neg = xor i1 %neg_a, %neg_b
+  %a_neg = sub i128 0, %lhs
+  %abs_a = select i1 %neg_a, i128 %a_neg, i128 %lhs
+  %b_neg = sub i128 0, %rhs
+  %abs_b = select i1 %neg_b, i128 %b_neg, i128 %rhs
+  %upair = call { i128, i1 } @zork_umul_ov_i128(i128 %abs_a, i128 %abs_b)
+  %mag = extractvalue { i128, i1 } %upair, 0
+  %uov = extractvalue { i128, i1 } %upair, 1
+  %ov_pos = icmp ugt i128 %mag, 170141183460469231731687303715884105727
+  %ov_neg = icmp ugt i128 %mag, 170141183460469231731687303715884105728
+  %mag_ov = select i1 %neg, i1 %ov_neg, i1 %ov_pos
+  %ov = or i1 %uov, %mag_ov
+  %neg_mag = sub i128 0, %mag
+  %res = select i1 %neg, i128 %neg_mag, i128 %mag
+  %out0 = insertvalue { i128, i1 } undef, i128 %res, 0
+  %out1 = insertvalue { i128, i1 } %out0, i1 %ov, 1
+  ret { i128, i1 } %out1
+}
+
+define internal i128 @zork_kv_get(ptr %data, i64 %data_len, i128 %key) nounwind {
 entry:
   %slots = udiv i64 %data_len, 32
   %empty = icmp eq i64 %slots, 0
-  br i1 %empty, label %not_found, label %init
+  br i1 %empty, label %full_abort, label %init
 
 init:
   %k = or i128 %key, 1
@@ -861,13 +2122,17 @@ check_zero:
 next:
   %step_next = add i64 %step, 1
   %more = icmp ult i64 %step_next, %slots
-  br i1 %more, label %loop, label %not_found
+  br i1 %more, label %loop, label %full_abort
 
 not_found:
   ret i128 0
+
+full_abort:
+  call void @abort()
+  unreachable
 }
 
-define internal i64 @zork_kv_set(ptr %data, i64 %data_len, i128 %key, i128 %val) {
+define internal i64 @zork_kv_set(ptr %data, i64 %data_len, i128 %key, i128 %val) nounwind {
 entry:
   %slots = udiv i64 %data_len, 32
   %empty = icmp eq i64 %slots, 0
@@ -907,8 +2172,21 @@ full:
   ret i64 4
 }
 
-"#,
-    );
+"#;
+    if sbf_v3_syscalls {
+        let v3_helpers = runtime_helpers
+            .replace(
+                "call i64 @sol_get_clock_sysvar(ptr %buf)",
+                &format!("call i64 inttoptr (i64 {SYSCALL_SOL_GET_CLOCK_SYSVAR} to ptr)(ptr %buf)"),
+            )
+            .replace(
+                "call void @abort()",
+                &format!("call void inttoptr (i64 {SYSCALL_ABORT} to ptr)()"),
+            );
+        out.push_str(&v3_helpers);
+    } else {
+        out.push_str(runtime_helpers);
+    }
 
     // Emit global string constants for emitted events
     let mut event_globals: BTreeMap<String, (String, usize)> = BTreeMap::new();
@@ -939,30 +2217,78 @@ full:
         out.push('\n');
     }
 
+    let has_init = mir.init.is_some();
     if let Some(init) = &mir.init {
         let disc = mir.functions.len();
         let sym = format!("zork_{}_init", mir.name.to_lowercase());
         out.push_str(&format!("; init (entity field defaults, discriminant={disc})\n"));
         out.push_str(&format!(
-            "define i64 @{sym}(ptr %accounts, i64 %num_accounts, ptr %data, i64 %data_len) {{\nentry:\n"
+            "define i64 @{sym}(ptr %accounts, i64 %num_accounts, ptr %data, i64 %data_len, ptr %ix_data, i64 %ix_len, i128 %caller, i1 %has_signer, ptr %signers, i64 %num_signers) nounwind {{\nentry:\n"
         ));
-        let mut ctx = LlvmLowerCtx::new(init);
+        let mut ctx = LlvmLowerCtx::new(init, &mod_info, true, sbf_v3_syscalls);
         ctx.event_globals = event_globals.clone();
-        for bb in &init.blocks {
-            for stmt in &bb.stmts {
-                ctx.lower_stmt(&mut out, stmt);
+        ctx.prepare_slots(&mut out, init);
+        ctx.decode_params(&mut out, init, "init");
+
+        // Require signer, check not already initialized, set OWNER_KEY = caller
+        out.push_str("  br i1 %has_signer, label %init_chk, label %init_no_signer\n");
+        out.push_str("init_no_signer:\n  ret i64 13\n");
+        out.push_str("init_chk:\n");
+        let init_cur = ctx.fresh("init_cur");
+        let init_fresh = ctx.fresh("init_fresh");
+        out.push_str(&format!(
+            "  {init_cur} = call i128 @zork_kv_get(ptr %data, i64 %data_len, i128 {INIT_KEY})\n"
+        ));
+        out.push_str(&format!("  {init_fresh} = icmp eq i128 {init_cur}, 0\n"));
+        out.push_str(&format!("  br i1 {init_fresh}, label %init_set_owner, label %init_already\n"));
+        out.push_str("init_already:\n  ret i64 5\n");
+        out.push_str("init_set_owner:\n");
+        let own_rc = ctx.fresh("own_rc");
+        out.push_str(&format!(
+            "  {own_rc} = call i64 @zork_kv_set(ptr %data, i64 %data_len, i128 {OWNER_KEY}, i128 %caller)\n"
+        ));
+        ctx.check_rc(&mut out, &own_rc);
+
+        for (name, pty, _) in &init.params {
+            if let MirType::Record(rec) = pty {
+                if mod_info.destroyed_records.contains(rec) {
+                    if let Some(slot) = ctx.local_slots.get(name).cloned() {
+                        let dbase = const_hash_key_128(&format!("__destroyed.{rec}"));
+                        let id_v = ctx.fresh("rec_id");
+                        let dk = ctx.fresh("rec_dk");
+                        let dv = ctx.fresh("rec_dv");
+                        let dok = ctx.fresh("rec_dok");
+                        let ok_l = format!("rec_ok_{}", ctx.tmp_counter);
+                        let fail_l = format!("rec_dest_{}", ctx.tmp_counter);
+                        ctx.tmp_counter += 1;
+                        out.push_str(&format!("  {id_v} = load i128, ptr {slot}, align 1\n"));
+                        out.push_str(&format!("  {dk} = call i128 @zork_hash_combine(i128 {dbase}, i128 {id_v})\n"));
+                        out.push_str(&format!("  {dv} = call i128 @zork_kv_get(ptr %data, i64 %data_len, i128 {dk})\n"));
+                        out.push_str(&format!("  {dok} = icmp eq i128 {dv}, 0\n"));
+                        out.push_str(&format!("  br i1 {dok}, label %{ok_l}, label %{fail_l}\n"));
+                        out.push_str(&format!("{fail_l}:\n  ret i64 12\n"));
+                        out.push_str(&format!("{ok_l}:\n"));
+                    }
+                }
             }
         }
-        out.push_str("  ret i64 0\n}\n\n");
+
+        ctx.lower_blocks(&mut out, &init.blocks);
+        out.push_str("}\n\n");
     }
 
     for (idx, func) in mir.functions.iter().enumerate() {
         let sym = format!("zork_{}_{}", mir.name.to_lowercase(), func.name);
         out.push_str(&format!("; action {} (discriminant={})\n", func.name, idx));
         out.push_str(&format!(
-            "define i64 @{sym}(ptr %accounts, i64 %num_accounts, ptr %data, i64 %data_len) {{\n"
+            "define i64 @{sym}(ptr %accounts, i64 %num_accounts, ptr %data, i64 %data_len, ptr %ix_data, i64 %ix_len, i128 %caller, i1 %has_signer, ptr %signers, i64 %num_signers) nounwind {{\n"
         ));
         out.push_str("entry:\n");
+
+        let mut ctx = LlvmLowerCtx::new(func, &mod_info, false, sbf_v3_syscalls);
+        ctx.event_globals = event_globals.clone();
+        ctx.prepare_slots(&mut out, func);
+        ctx.decode_params(&mut out, func, &idx.to_string());
 
         // Verify minimum account count
         let min_accounts = func
@@ -974,35 +2300,58 @@ full:
             out.push_str(&format!(
                 "  %enough_accts = icmp sge i64 %num_accounts, {min_accounts}\n"
             ));
-            out.push_str(&format!("  br i1 %enough_accts, label %auth_{idx}, label %err_accts_{idx}\n"));
+            out.push_str(&format!("  br i1 %enough_accts, label %init_chk_{idx}, label %err_accts_{idx}\n"));
             out.push_str(&format!("err_accts_{idx}:\n  ret i64 1\n"));
-            out.push_str(&format!("auth_{idx}:\n"));
+            out.push_str(&format!("init_chk_{idx}:\n"));
         }
 
-        let mut ctx = LlvmLowerCtx::new(func);
-        ctx.event_globals = event_globals.clone();
+        // Verify contract initialized when mir.init.is_some()
+        if has_init {
+            let init_v = ctx.fresh("is_init");
+            let init_ok = ctx.fresh("init_ok");
+            out.push_str(&format!(
+                "  {init_v} = call i128 @zork_kv_get(ptr %data, i64 %data_len, i128 {INIT_KEY})\n"
+            ));
+            out.push_str(&format!("  {init_ok} = icmp ne i128 {init_v}, 0\n"));
+            out.push_str(&format!("  br i1 {init_ok}, label %auth_{idx}, label %err_uninit_{idx}\n"));
+            out.push_str(&format!("err_uninit_{idx}:\n  ret i64 18\n"));
+            out.push_str(&format!("auth_{idx}:\n"));
+        }
 
         // Auth / signer check
         if let Some(auth) = &func.auth_check {
             match auth {
                 MirValue::Bool(true) => {}
                 MirValue::Caller => {
-                    let caller_key = const_hash_key_128("ZORKCALLER");
-                    let cv = ctx.fresh("auth_caller");
+                    out.push_str(&format!("  br i1 %has_signer, label %body_{idx}, label %err_auth_{idx}\n"));
+                    out.push_str(&format!("err_auth_{idx}:\n  ret i64 13\n"));
+                    out.push_str(&format!("body_{idx}:\n"));
+                }
+                MirValue::Owner => {
+                    let ow = ctx.fresh("auth_owner");
+                    let eq = ctx.fresh("auth_eq");
                     let ok = ctx.fresh("auth_ok");
-                    out.push_str(&format!("  {cv} = call i128 @zork_kv_get(ptr %data, i64 %data_len, i128 {caller_key})\n"));
-                    out.push_str(&format!("  {ok} = icmp ne i128 {cv}, 0\n"));
+                    out.push_str(&format!(
+                        "  {ow} = call i128 @zork_kv_get(ptr %data, i64 %data_len, i128 {OWNER_KEY})\n"
+                    ));
+                    out.push_str(&format!("  {eq} = icmp eq i128 %caller, {ow}\n"));
+                    out.push_str(&format!("  {ok} = and i1 %has_signer, {eq}\n"));
                     out.push_str(&format!("  br i1 {ok}, label %body_{idx}, label %err_auth_{idx}\n"));
                     out.push_str(&format!("err_auth_{idx}:\n  ret i64 13\n"));
                     out.push_str(&format!("body_{idx}:\n"));
                 }
                 other => {
-                    let caller_key = const_hash_key_128("ZORKCALLER");
-                    let cv = ctx.fresh("auth_caller");
                     let expected = ctx.lower_val(&mut out, other);
+                    let eq_caller = ctx.fresh("auth_eq_c");
+                    let in_signers = ctx.fresh("auth_in_s");
+                    let any_match = ctx.fresh("auth_match");
                     let ok = ctx.fresh("auth_ok");
-                    out.push_str(&format!("  {cv} = call i128 @zork_kv_get(ptr %data, i64 %data_len, i128 {caller_key})\n"));
-                    out.push_str(&format!("  {ok} = icmp eq i128 {cv}, {expected}\n"));
+                    out.push_str(&format!("  {eq_caller} = icmp eq i128 %caller, {expected}\n"));
+                    out.push_str(&format!(
+                        "  {in_signers} = call i1 @zork_is_signer_pubkey(ptr %signers, i64 %num_signers, i128 {expected})\n"
+                    ));
+                    out.push_str(&format!("  {any_match} = or i1 {eq_caller}, {in_signers}\n"));
+                    out.push_str(&format!("  {ok} = and i1 %has_signer, {any_match}\n"));
                     out.push_str(&format!("  br i1 {ok}, label %body_{idx}, label %err_auth_{idx}\n"));
                     out.push_str(&format!("err_auth_{idx}:\n  ret i64 13\n"));
                     out.push_str(&format!("body_{idx}:\n"));
@@ -1010,25 +2359,111 @@ full:
             }
         }
 
-        // Lower statements into real LLVM IR
-        for bb in &func.blocks {
-            for stmt in &bb.stmts {
-                ctx.lower_stmt(&mut out, stmt);
+        // Reject destroyed record instances if any Destroy exists for that record type
+        for (name, pty, _) in &func.params {
+            if let MirType::Record(rec) = pty {
+                if mod_info.destroyed_records.contains(rec) {
+                    if let Some(slot) = ctx.local_slots.get(name).cloned() {
+                        let dbase = const_hash_key_128(&format!("__destroyed.{rec}"));
+                        let id_v = ctx.fresh("rec_id");
+                        let dk = ctx.fresh("rec_dk");
+                        let dv = ctx.fresh("rec_dv");
+                        let dok = ctx.fresh("rec_dok");
+                        let ok_l = format!("rec_ok_{}", ctx.tmp_counter);
+                        let fail_l = format!("rec_dest_{}", ctx.tmp_counter);
+                        ctx.tmp_counter += 1;
+                        out.push_str(&format!("  {id_v} = load i128, ptr {slot}, align 1\n"));
+                        out.push_str(&format!("  {dk} = call i128 @zork_hash_combine(i128 {dbase}, i128 {id_v})\n"));
+                        out.push_str(&format!("  {dv} = call i128 @zork_kv_get(ptr %data, i64 %data_len, i128 {dk})\n"));
+                        out.push_str(&format!("  {dok} = icmp eq i128 {dv}, 0\n"));
+                        out.push_str(&format!("  br i1 {dok}, label %{ok_l}, label %{fail_l}\n"));
+                        out.push_str(&format!("{fail_l}:\n  ret i64 12\n"));
+                        out.push_str(&format!("{ok_l}:\n"));
+                    }
+                }
             }
         }
 
-        out.push_str("  ret i64 0\n");
+        // Automated keeper Clock sysvar interval guard
+        if func.automated {
+            let lr_base = const_hash_key_128(&format!("fn.{}.last_run", func.name));
+            let now_reg = ctx.fresh("auto_now");
+            out.push_str(&format!("  {now_reg} = call i128 @zork_get_clock_timestamp()\n"));
+            let lr_key = match &func.automated_interval {
+                Some(MirValue::Field { base, .. }) if ctx.record_types.contains_key(base) && ctx.local_slots.contains_key(base) => {
+                    let id_reg = ctx.lower_val(&mut out, &MirValue::Local(base.clone()));
+                    let kreg = ctx.fresh("lr_key");
+                    out.push_str(&format!(
+                        "  {kreg} = call i128 @zork_hash_combine(i128 {lr_base}, i128 {id_reg})\n"
+                    ));
+                    kreg
+                }
+                _ => format!("{lr_base}"),
+            };
+            let lr_cur = ctx.fresh("last_run");
+            let due = ctx.fresh("auto_due");
+            out.push_str(&format!(
+                "  {lr_cur} = call i128 @zork_kv_get(ptr %data, i64 %data_len, i128 {lr_key})\n"
+            ));
+            out.push_str(&format!("  {due} = icmp uge i128 {now_reg}, {lr_cur}\n"));
+            out.push_str(&format!("  br i1 {due}, label %auto_upd_{idx}, label %err_auto_{idx}\n"));
+            out.push_str(&format!("err_auto_{idx}:\n  ret i64 16\n"));
+            out.push_str(&format!("auto_upd_{idx}:\n"));
+            let next_ts = match &func.automated_interval {
+                Some(iv) => {
+                    let iv_reg = ctx.lower_val(&mut out, iv);
+                    let pair = ctx.fresh("auto_pair");
+                    let nreg = ctx.fresh("auto_next");
+                    let ov = ctx.fresh("auto_ov");
+                    out.push_str(&format!(
+                        "  {pair} = call {{ i128, i1 }} @llvm.uadd.with.overflow.i128(i128 {now_reg}, i128 {iv_reg})\n"
+                    ));
+                    out.push_str(&format!("  {nreg} = extractvalue {{ i128, i1 }} {pair}, 0\n"));
+                    out.push_str(&format!("  {ov} = extractvalue {{ i128, i1 }} {pair}, 1\n"));
+                    out.push_str(&format!("  br i1 {ov}, label %err_auto_ov_{idx}, label %auto_set_{idx}\n"));
+                    out.push_str(&format!("err_auto_ov_{idx}:\n  ret i64 11\n"));
+                    out.push_str(&format!("auto_set_{idx}:\n"));
+                    nreg
+                }
+                None => now_reg,
+            };
+            let arc = ctx.fresh("auto_rc");
+            out.push_str(&format!(
+                "  {arc} = call i64 @zork_kv_set(ptr %data, i64 %data_len, i128 {lr_key}, i128 {next_ts})\n"
+            ));
+            ctx.check_rc(&mut out, &arc);
+        }
+
+        // Lower CFG blocks and terminators (including sol_set_return_data for view/return values)
+        ctx.lower_blocks(&mut out, &func.blocks);
         out.push_str("}\n\n");
     }
 
-    // Solana BPF/SBF entrypoint: walk serialized accounts to reach instruction_data, then dispatch
-    out.push_str("define i64 @entrypoint(ptr %input) {\n");
+    // Solana BPF/SBF entrypoint: walk serialized accounts, hash signers, verify owner/writable, and dispatch
+    out.push_str("define i64 @entrypoint(ptr %input) nounwind {\n");
     out.push_str("entry:\n");
+    out.push_str("  %signers = alloca [8 x i128], align 8\n");
+    out.push_str("  %caller_slot = alloca i128, align 8\n");
+    out.push_str("  %has_signer_slot = alloca i1, align 1\n");
+    out.push_str("  %num_signers_slot = alloca i64, align 8\n");
+    out.push_str("  %state_data_slot = alloca ptr, align 8\n");
+    out.push_str("  %state_writable_slot = alloca i1, align 1\n");
+    out.push_str("  %state_owner_slot = alloca ptr, align 8\n");
+    out.push_str("  %input_null = icmp eq ptr %input, null\n");
+    out.push_str("  br i1 %input_null, label %null_input, label %check_num_accts\n");
+    out.push_str("null_input:\n  ret i64 1\n");
+    out.push_str("check_num_accts:\n");
     out.push_str("  %num_accounts = load i64, ptr %input, align 1\n");
     out.push_str("  %has_accounts = icmp sgt i64 %num_accounts, 0\n");
     out.push_str("  br i1 %has_accounts, label %walk_init, label %no_accounts\n");
     out.push_str("no_accounts:\n  ret i64 2\n");
     out.push_str("walk_init:\n");
+    out.push_str("  store i128 0, ptr %caller_slot, align 8\n");
+    out.push_str("  store i1 0, ptr %has_signer_slot, align 1\n");
+    out.push_str("  store i64 0, ptr %num_signers_slot, align 8\n");
+    out.push_str("  store ptr null, ptr %state_data_slot, align 8\n");
+    out.push_str("  store i1 0, ptr %state_writable_slot, align 1\n");
+    out.push_str("  store ptr null, ptr %state_owner_slot, align 8\n");
     out.push_str("  %start_off = add i64 0, 8\n");
     out.push_str("  br label %walk_cond\n");
     out.push_str("walk_cond:\n");
@@ -1045,10 +2480,47 @@ full:
     out.push_str("  %off_dup = add i64 %off, 8\n");
     out.push_str("  br label %walk_step_end\n");
     out.push_str("walk_new:\n");
+    out.push_str("  %signer_ptr = getelementptr i8, ptr %acct_ptr, i64 1\n");
+    out.push_str("  %signer_byte = load i8, ptr %signer_ptr, align 1\n");
+    out.push_str("  %is_signer = icmp ne i8 %signer_byte, 0\n");
+    out.push_str("  %writable_ptr = getelementptr i8, ptr %acct_ptr, i64 2\n");
+    out.push_str("  %writable_byte = load i8, ptr %writable_ptr, align 1\n");
+    out.push_str("  %is_writable = icmp ne i8 %writable_byte, 0\n");
+    out.push_str("  %key_ptr = getelementptr i8, ptr %acct_ptr, i64 8\n");
+    out.push_str("  %owner_ptr = getelementptr i8, ptr %acct_ptr, i64 40\n");
     out.push_str("  %dlen_off = add i64 %off, 80\n");
     out.push_str("  %dlen_ptr = getelementptr i8, ptr %input, i64 %dlen_off\n");
     out.push_str("  %dlen = load i64, ptr %dlen_ptr, align 1\n");
     out.push_str("  %after_hdr = add i64 %dlen_off, 8\n");
+    out.push_str("  %data_ptr = getelementptr i8, ptr %input, i64 %after_hdr\n");
+    out.push_str("  %is_acct0 = icmp eq i64 %i, 0\n");
+    out.push_str("  br i1 %is_acct0, label %save_acct0, label %check_signer\n");
+    out.push_str("save_acct0:\n");
+    out.push_str("  store ptr %data_ptr, ptr %state_data_slot, align 8\n");
+    out.push_str("  store i1 %is_writable, ptr %state_writable_slot, align 1\n");
+    out.push_str("  store ptr %owner_ptr, ptr %state_owner_slot, align 8\n");
+    out.push_str("  br label %check_signer\n");
+    out.push_str("check_signer:\n");
+    out.push_str("  br i1 %is_signer, label %record_signer, label %advance_new\n");
+    out.push_str("record_signer:\n");
+    out.push_str("  %pk_hash = call i128 @zork_hash_pubkey(ptr %key_ptr)\n");
+    out.push_str("  %already_has_signer = load i1, ptr %has_signer_slot, align 1\n");
+    out.push_str("  br i1 %already_has_signer, label %push_signer, label %set_first_signer\n");
+    out.push_str("set_first_signer:\n");
+    out.push_str("  store i1 1, ptr %has_signer_slot, align 1\n");
+    out.push_str("  store i128 %pk_hash, ptr %caller_slot, align 8\n");
+    out.push_str("  br label %push_signer\n");
+    out.push_str("push_signer:\n");
+    out.push_str("  %cur_ns = load i64, ptr %num_signers_slot, align 8\n");
+    out.push_str("  %can_push = icmp ult i64 %cur_ns, 8\n");
+    out.push_str("  br i1 %can_push, label %do_push_signer, label %advance_new\n");
+    out.push_str("do_push_signer:\n");
+    out.push_str("  %s_elem = getelementptr i128, ptr %signers, i64 %cur_ns\n");
+    out.push_str("  store i128 %pk_hash, ptr %s_elem, align 8\n");
+    out.push_str("  %next_ns = add i64 %cur_ns, 1\n");
+    out.push_str("  store i64 %next_ns, ptr %num_signers_slot, align 8\n");
+    out.push_str("  br label %advance_new\n");
+    out.push_str("advance_new:\n");
     out.push_str("  %after_data = add i64 %after_hdr, %dlen\n");
     out.push_str("  %after_pad = add i64 %after_data, 10240\n");
     out.push_str("  %aligned_tmp = add i64 %after_pad, 7\n");
@@ -1056,18 +2528,55 @@ full:
     out.push_str("  %off_new = add i64 %aligned, 8\n");
     out.push_str("  br label %walk_step_end\n");
     out.push_str("walk_step_end:\n");
-    out.push_str("  %off_next = phi i64 [ %off_dup, %walk_dup ], [ %off_new, %walk_new ]\n");
+    out.push_str("  %off_next = phi i64 [ %off_dup, %walk_dup ], [ %off_new, %advance_new ]\n");
     out.push_str("  %i_next = add i64 %i, 1\n");
     out.push_str("  br label %walk_cond\n");
     out.push_str("read_ix:\n");
+    out.push_str("  %st_data_chk = load ptr, ptr %state_data_slot, align 8\n");
+    out.push_str("  %st_owner_chk = load ptr, ptr %state_owner_slot, align 8\n");
+    out.push_str("  %data_null = icmp eq ptr %st_data_chk, null\n");
+    out.push_str("  %owner_null = icmp eq ptr %st_owner_chk, null\n");
+    out.push_str("  %missing_state = or i1 %data_null, %owner_null\n");
+    out.push_str("  br i1 %missing_state, label %no_accounts, label %check_ix_len\n");
+    out.push_str("check_ix_len:\n");
     out.push_str("  %ixlen_ptr = getelementptr i8, ptr %input, i64 %off\n");
     out.push_str("  %ixlen = load i64, ptr %ixlen_ptr, align 1\n");
     out.push_str("  %has_ix = icmp sgt i64 %ixlen, 0\n");
-    out.push_str("  br i1 %has_ix, label %dispatch, label %no_ix\n");
+    out.push_str("  br i1 %has_ix, label %check_owner_init, label %no_ix\n");
     out.push_str("no_ix:\n  ret i64 3\n");
-    out.push_str("dispatch:\n");
+    out.push_str("check_owner_init:\n");
     out.push_str("  %ixdata_off = add i64 %off, 8\n");
     out.push_str("  %ixdata_ptr = getelementptr i8, ptr %input, i64 %ixdata_off\n");
+    out.push_str("  %program_id = getelementptr i8, ptr %ixdata_ptr, i64 %ixlen\n");
+    out.push_str("  br label %owner_loop\n");
+    out.push_str("owner_loop:\n");
+    out.push_str("  %oi = phi i64 [ 0, %check_owner_init ], [ %oi_next, %owner_next ]\n");
+    out.push_str("  %oi_more = icmp ult i64 %oi, 32\n");
+    out.push_str("  br i1 %oi_more, label %owner_cmp, label %dispatch\n");
+    out.push_str("owner_cmp:\n");
+    out.push_str("  %so_p = getelementptr i8, ptr %st_owner_chk, i64 %oi\n");
+    out.push_str("  %pid_p = getelementptr i8, ptr %program_id, i64 %oi\n");
+    out.push_str("  %so_b = load i8, ptr %so_p, align 1\n");
+    out.push_str("  %pid_b = load i8, ptr %pid_p, align 1\n");
+    out.push_str("  %ob_eq = icmp eq i8 %so_b, %pid_b\n");
+    out.push_str("  br i1 %ob_eq, label %owner_next, label %bad_owner\n");
+    out.push_str("owner_next:\n");
+    out.push_str("  %oi_next = add i64 %oi, 1\n");
+    out.push_str("  br label %owner_loop\n");
+    out.push_str("bad_owner:\n  ret i64 8\n");
+    out.push_str("dispatch:\n");
+    out.push_str("  %acct0_hdr = getelementptr i8, ptr %input, i64 8\n");
+    out.push_str("  %acct0_dup = load i8, ptr %acct0_hdr, align 1\n");
+    out.push_str("  %acct0_is_new = icmp eq i8 %acct0_dup, -1\n");
+    out.push_str("  br i1 %acct0_is_new, label %load_acct0, label %no_accounts\n");
+    out.push_str("load_acct0:\n");
+    out.push_str("  %acct0_dlen_ptr = getelementptr i8, ptr %input, i64 88\n");
+    out.push_str("  %acct0_dlen = load i64, ptr %acct0_dlen_ptr, align 1\n");
+    out.push_str("  %acct0_data = getelementptr i8, ptr %input, i64 96\n");
+    out.push_str("  %caller_val = load i128, ptr %caller_slot, align 8\n");
+    out.push_str("  %has_signer_val = load i1, ptr %has_signer_slot, align 1\n");
+    out.push_str("  %num_signers_val = load i64, ptr %num_signers_slot, align 8\n");
+    out.push_str("  %state_writable_val = load i1, ptr %state_writable_slot, align 1\n");
     out.push_str("  %disc = load i8, ptr %ixdata_ptr, align 1\n");
     out.push_str("  switch i8 %disc, label %invalid [\n");
     for (idx, func) in mir.functions.iter().enumerate() {
@@ -1080,18 +2589,26 @@ full:
     out.push_str("  ]\n");
     for func in &mir.functions {
         let sym = format!("zork_{}_{}", mir.name.to_lowercase(), func.name);
-        out.push_str(&format!(
-            "dispatch_{}:\n  %rc_{} = call i64 @{sym}(ptr %input, i64 %num_accounts, ptr %ixdata_ptr, i64 %ixlen)\n  ret i64 %rc_{}\n",
-            func.name, func.name, func.name
-        ));
+        if func.is_action {
+            out.push_str(&format!(
+                "dispatch_{}:\n  br i1 %state_writable_val, label %do_dispatch_{}, label %not_writable\ndo_dispatch_{}:\n  %rc_{} = call i64 @{sym}(ptr %input, i64 %num_accounts, ptr %acct0_data, i64 %acct0_dlen, ptr %ixdata_ptr, i64 %ixlen, i128 %caller_val, i1 %has_signer_val, ptr %signers, i64 %num_signers_val)\n  ret i64 %rc_{}\n",
+                func.name, func.name, func.name, func.name, func.name
+            ));
+        } else {
+            out.push_str(&format!(
+                "dispatch_{}:\n  %rc_{} = call i64 @{sym}(ptr %input, i64 %num_accounts, ptr %acct0_data, i64 %acct0_dlen, ptr %ixdata_ptr, i64 %ixlen, i128 %caller_val, i1 %has_signer_val, ptr %signers, i64 %num_signers_val)\n  ret i64 %rc_{}\n",
+                func.name, func.name, func.name
+            ));
+        }
     }
     if mir.init.is_some() {
         let sym = format!("zork_{}_init", mir.name.to_lowercase());
         out.push_str(&format!(
-            "dispatch_init:\n  %rc_init = call i64 @{sym}(ptr %input, i64 %num_accounts, ptr %ixdata_ptr, i64 %ixlen)\n  ret i64 %rc_init\n"
+            "dispatch_init:\n  br i1 %state_writable_val, label %do_dispatch_init, label %not_writable\ndo_dispatch_init:\n  %rc_init = call i64 @{sym}(ptr %input, i64 %num_accounts, ptr %acct0_data, i64 %acct0_dlen, ptr %ixdata_ptr, i64 %ixlen, i128 %caller_val, i1 %has_signer_val, ptr %signers, i64 %num_signers_val)\n  ret i64 %rc_init\n"
         ));
     }
-    out.push_str("invalid:\n  ret i64 3\n");
+    out.push_str("not_writable:\n  ret i64 7\n");
+    out.push_str("invalid:\n  ret i64 15\n");
     out.push_str("}\n");
     out
 }
@@ -1133,6 +2650,53 @@ fn panic(_info: &core::panic::PanicInfo) -> ! {
 const SYSCALL_SOL_LOG: u64 = 0x2075_59bd;
 #[cfg(target_os = "solana")]
 const SYSCALL_SOL_SET_RETURN_DATA: u64 = 0xa226_d3eb;
+#[cfg(target_os = "solana")]
+const SYSCALL_SOL_GET_CLOCK_SYSVAR: u64 = 0xd56b_5fe9;
+#[cfg(target_os = "solana")]
+const SYSCALL_ABORT: u64 = 0xb6fc_1a11;
+
+#[allow(dead_code)]
+#[inline(always)]
+fn sol_abort() -> ! {
+    #[cfg(target_os = "solana")]
+    unsafe {
+        let f: extern "C" fn() -> ! = core::mem::transmute(SYSCALL_ABORT);
+        f()
+    }
+    #[cfg(not(target_os = "solana"))]
+    panic!("zork runtime abort")
+}
+
+#[allow(dead_code)]
+#[inline(always)]
+fn get_clock_timestamp() -> u128 {
+    #[cfg(target_os = "solana")]
+    unsafe {
+        let mut clock_buf = [0u8; 40];
+        let f: extern "C" fn(*mut u8) -> u64 = core::mem::transmute(SYSCALL_SOL_GET_CLOCK_SYSVAR);
+        if f(clock_buf.as_mut_ptr()) != 0 {
+            sol_abort();
+        }
+        // unix_timestamp: i64 at offset 32
+        let ts = core::ptr::read_unaligned(clock_buf.as_ptr().add(32) as *const i64);
+        if ts < 0 { 0u128 } else { ts as u128 }
+    }
+    #[cfg(not(target_os = "solana"))]
+    0u128
+}
+
+#[allow(dead_code)]
+#[inline(always)]
+fn is_signer_pubkey(signers: &[u128; MAX_ACCOUNTS], num_signers: usize, expected: u128) -> bool {
+    let mut i = 0;
+    while i < num_signers {
+        if signers[i] == expected {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
 
 #[allow(dead_code)]
 #[inline(always)]
@@ -1214,20 +2778,17 @@ unsafe fn write_u128(ptr: *mut u8, val: u128) {
 #[inline(always)]
 unsafe fn read_arg_u128(ix_data: *const u8, ix_len: usize, arg_idx: usize) -> u128 {
     let off = 1 + arg_idx * 16;
-    if off + 16 <= ix_len {
-        read_u128(ix_data.add(off))
-    } else if off + 8 <= ix_len {
-        read_u64(ix_data.add(off)) as u128
-    } else {
-        0
+    if off + 16 > ix_len {
+        sol_abort();
     }
+    read_u128(ix_data.add(off))
 }
 
 #[inline(always)]
 unsafe fn kv_get(data: *mut u8, data_len: usize, key: u128) -> u128 {
     let slots = data_len / KV_SLOT_BYTES;
     if slots == 0 {
-        return 0;
+        sol_abort();
     }
     let k = key | 1;
     let start = ((k as u64) as usize) % slots;
@@ -1244,7 +2805,8 @@ unsafe fn kv_get(data: *mut u8, data_len: usize, key: u128) -> u128 {
         }
         step += 1;
     }
-    0
+    // Table is completely full: abort instead of silently returning 0
+    sol_abort()
 }
 
 #[inline(always)]
@@ -1273,13 +2835,15 @@ unsafe fn kv_set(data: *mut u8, data_len: usize, key: u128, val: u128) -> u64 {
 "#,
     );
 
+    let mod_info = ModuleTypeInfo::from_mir(mir);
+    let has_init = mir.init.is_some();
     if let Some(init) = &mir.init {
-        emit_rust_function(&mut out, "zork_init", init, true);
+        emit_rust_function(&mut out, "zork_init", init, true, false, &mod_info);
     }
 
     for (idx, func) in mir.functions.iter().enumerate() {
         let fn_sym = format!("zork_action_{idx}");
-        emit_rust_function(&mut out, &fn_sym, func, false);
+        emit_rust_function(&mut out, &fn_sym, func, false, has_init, &mod_info);
     }
 
     out.push_str(
@@ -1294,8 +2858,11 @@ pub unsafe extern "C" fn entrypoint(input: *mut u8) -> u64 {
     let mut state_data: *mut u8 = core::ptr::null_mut();
     let mut state_len: usize = 0;
     let mut state_writable: bool = false;
+    let mut state_owner: *const u8 = core::ptr::null();
     let mut caller: u128 = 0;
     let mut has_signer: bool = false;
+    let mut signers: [u128; MAX_ACCOUNTS] = [0u128; MAX_ACCOUNTS];
+    let mut num_signers: usize = 0;
 
     let mut i: usize = 0;
     while i < num_accounts {
@@ -1304,6 +2871,7 @@ pub unsafe extern "C" fn entrypoint(input: *mut u8) -> u64 {
             let is_signer = *input.add(off + 1) != 0;
             let is_writable = *input.add(off + 2) != 0;
             let key_ptr = input.add(off + 8);
+            let owner_ptr = input.add(off + 8 + 32);
             // skip executable(1) + original_data_len(4) + key(32) + owner(32) + lamports(8)
             off += 8 + 32 + 32 + 8;
             let data_len = read_u64(input.add(off)) as usize;
@@ -1313,10 +2881,18 @@ pub unsafe extern "C" fn entrypoint(input: *mut u8) -> u64 {
                 state_data = data_ptr;
                 state_len = data_len;
                 state_writable = is_writable;
+                state_owner = owner_ptr;
             }
-            if is_signer && !has_signer {
-                has_signer = true;
-                caller = hash_pubkey(key_ptr);
+            if is_signer {
+                let pk_hash = hash_pubkey(key_ptr);
+                if !has_signer {
+                    has_signer = true;
+                    caller = pk_hash;
+                }
+                if num_signers < MAX_ACCOUNTS {
+                    signers[num_signers] = pk_hash;
+                    num_signers += 1;
+                }
             }
             off += data_len;
             // MAX_PERMITTED_DATA_INCREASE = 10_240 in Solana runtime ABI
@@ -1332,11 +2908,20 @@ pub unsafe extern "C" fn entrypoint(input: *mut u8) -> u64 {
         i += 1;
     }
 
-    if state_data.is_null() { return 2; }
+    if state_data.is_null() || state_owner.is_null() { return 2; }
     let ix_len = read_u64(input.add(off)) as usize;
     off += 8;
     if ix_len == 0 { return 3; }
     let ix_data = input.add(off);
+    let program_id = ix_data.add(ix_len);
+    // Verify state account is owned by this program
+    let mut oi: usize = 0;
+    while oi < 32 {
+        if *state_owner.add(oi) != *program_id.add(oi) {
+            return 8;
+        }
+        oi += 1;
+    }
     let disc = *ix_data;
 
     // Require account 0 writable for mutating instructions
@@ -1347,7 +2932,7 @@ pub unsafe extern "C" fn entrypoint(input: *mut u8) -> u64 {
     if mir.init.is_some() {
         let init_disc = mir.functions.len();
         out.push_str(&format!(
-            "        {init_disc} => {{ if !state_writable {{ return 7; }} zork_init(state_data, state_len, ix_data, ix_len, caller, has_signer) }}\n"
+            "        {init_disc} => {{ if !state_writable {{ return 7; }} zork_init(state_data, state_len, ix_data, ix_len, caller, has_signer, &signers, num_signers, num_accounts) }}\n"
         ));
     }
 
@@ -1355,11 +2940,11 @@ pub unsafe extern "C" fn entrypoint(input: *mut u8) -> u64 {
         let fn_sym = format!("zork_action_{idx}");
         if func.is_action {
             out.push_str(&format!(
-                "        {idx} => {{ if !state_writable {{ return 7; }} {fn_sym}(state_data, state_len, ix_data, ix_len, caller, has_signer) }}\n"
+                "        {idx} => {{ if !state_writable {{ return 7; }} {fn_sym}(state_data, state_len, ix_data, ix_len, caller, has_signer, &signers, num_signers, num_accounts) }}\n"
             ));
         } else {
             out.push_str(&format!(
-                "        {idx} => {fn_sym}(state_data, state_len, ix_data, ix_len, caller, has_signer),\n"
+                "        {idx} => {fn_sym}(state_data, state_len, ix_data, ix_len, caller, has_signer, &signers, num_signers, num_accounts),\n"
             ));
         }
     }
@@ -1389,44 +2974,57 @@ fn solana_type_name(ty: &MirType) -> String {
 pub fn emit_idl_json_from_mir(mir: &MirModule) -> String {
     let mut instrs = Vec::new();
     for (idx, func) in mir.functions.iter().enumerate() {
-        let accounts: Vec<String> = func
-            .params
-            .iter()
-            .map(|(name, ty, is_mut)| {
-                format!(
-                    r#"{{"name":"{}","type":"{}","isMut":{},"isSigner":{}}}"#,
-                    name,
-                    solana_type_name(ty),
-                    is_mut,
-                    !func.automated && func.auth_check.is_some()
-                )
-            })
-            .collect();
-        instrs.push(format!(
-            r#"  {{"name":"{}","discriminant":{},"automated":{},"accounts":[{}]}}"#,
-            func.name,
-            idx,
-            func.automated,
-            accounts.join(",")
-        ));
-    }
-    if let Some(init) = &mir.init {
-        let accounts: Vec<String> = init
-            .params
-            .iter()
-            .map(|(name, ty, is_mut)| {
-                format!(
+        let mut accounts = Vec::new();
+        let mut args = Vec::new();
+        for (name, ty, is_mut) in &func.params {
+            if matches!(ty, MirType::Record(_)) {
+                accounts.push(format!(
                     r#"{{"name":"{}","type":"{}","isMut":{},"isSigner":false}}"#,
                     name,
                     solana_type_name(ty),
                     is_mut
-                )
-            })
-            .collect();
+                ));
+            } else {
+                args.push(format!(
+                    r#"{{"name":"{}","type":"{}"}}"#,
+                    name,
+                    solana_type_name(ty)
+                ));
+            }
+        }
         instrs.push(format!(
-            r#"  {{"name":"init","discriminant":{},"automated":false,"accounts":[{}]}}"#,
+            r#"  {{"name":"{}","discriminant":{},"automated":{},"accounts":[{}],"args":[{}]}}"#,
+            func.name,
+            idx,
+            func.automated,
+            accounts.join(","),
+            args.join(",")
+        ));
+    }
+    if let Some(init) = &mir.init {
+        let mut accounts = Vec::new();
+        let mut args = Vec::new();
+        for (name, ty, is_mut) in &init.params {
+            if matches!(ty, MirType::Record(_)) {
+                accounts.push(format!(
+                    r#"{{"name":"{}","type":"{}","isMut":{},"isSigner":false}}"#,
+                    name,
+                    solana_type_name(ty),
+                    is_mut
+                ));
+            } else {
+                args.push(format!(
+                    r#"{{"name":"{}","type":"{}"}}"#,
+                    name,
+                    solana_type_name(ty)
+                ));
+            }
+        }
+        instrs.push(format!(
+            r#"  {{"name":"init","discriminant":{},"automated":false,"accounts":[{}],"args":[{}]}}"#,
             mir.functions.len(),
-            accounts.join(",")
+            accounts.join(","),
+            args.join(",")
         ));
     }
     format!(
@@ -1448,7 +3046,7 @@ pub fn emit_llvm_ir(module: &ZirModule) -> String {
     for action in &module.actions {
         out.push_str(&format!("; action {} (by {})\n", action.name, action.auth));
         out.push_str(&format!(
-            "define i64 @zork_{}_{}(ptr %accounts, i64 %num_accounts, ptr %data, i64 %data_len) {{\n",
+            "define i64 @zork_{}_{}(ptr %accounts, i64 %num_accounts, ptr %data, i64 %data_len) nounwind {{\n",
             module.name.to_lowercase(),
             action.name
         ));
@@ -1456,7 +3054,7 @@ pub fn emit_llvm_ir(module: &ZirModule) -> String {
         out.push_str("  ret i64 0\n");
         out.push_str("}\n\n");
     }
-    out.push_str("define i64 @entrypoint(ptr %input) {\nentry:\n  ret i64 0\n}\n");
+    out.push_str("define i64 @entrypoint(ptr %input) nounwind {\nentry:\n  ret i64 0\n}\n");
     out
 }
 

@@ -174,19 +174,44 @@ pub fn lex(source: &str) -> Result<Vec<Token>, Diagnostic> {
                     if ch == b'\\' && pos + 1 < len {
                         pos += 1;
                         match bytes[pos] {
-                            b'n' => val.push('\n'),
-                            b'"' => val.push('"'),
-                            b'\\' => val.push('\\'),
-                            other => val.push(other as char),
+                            b'n' => {
+                                val.push('\n');
+                                pos += 1;
+                            }
+                            b'r' => {
+                                val.push('\r');
+                                pos += 1;
+                            }
+                            b't' => {
+                                val.push('\t');
+                                pos += 1;
+                            }
+                            b'0' => {
+                                val.push('\0');
+                                pos += 1;
+                            }
+                            b'"' => {
+                                val.push('"');
+                                pos += 1;
+                            }
+                            b'\\' => {
+                                val.push('\\');
+                                pos += 1;
+                            }
+                            _ => {
+                                let escaped = source[pos..].chars().next().unwrap();
+                                val.push(escaped);
+                                pos += escaped.len_utf8();
+                            }
                         }
-                        pos += 1;
                     } else if ch == b'"' {
                         pos += 1;
                         closed = true;
                         break;
                     } else {
-                        val.push(ch as char);
-                        pos += 1;
+                        let decoded = source[pos..].chars().next().unwrap();
+                        val.push(decoded);
+                        pos += decoded.len_utf8();
                     }
                 }
                 if !closed {
@@ -237,12 +262,14 @@ pub fn lex(source: &str) -> Result<Vec<Token>, Diagnostic> {
                 let kind = lookup_keyword(word).unwrap_or_else(|| TokenKind::Ident(word.to_string()));
                 tokens.push(Token::new(kind, start, pos));
             }
-            other => {
+            _ => {
+                let ch = source[pos..].chars().next().unwrap();
+                let end = pos + ch.len_utf8();
                 return Err(Diagnostic {
                     severity: Severity::Error,
                     code: "E0005",
-                    message: format!("unexpected character '{}'", other as char),
-                    span: Span { start: pos, end: pos + 1 },
+                    message: format!("unexpected character '{}'", ch),
+                    span: Span { start: pos, end },
                 });
             }
         }
@@ -257,4 +284,29 @@ pub fn lex(source: &str) -> Result<Vec<Token>, Diagnostic> {
     }
     tokens.push(Token::new(TokenKind::Eof, len, len));
     Ok(tokens)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lexes_utf8_string_literals_without_corruption() {
+        let src = "let s = \"héllo 世界 🚀 café\"\n";
+        let tokens = lex(src).expect("UTF-8 string should lex cleanly");
+        assert!(tokens.iter().any(|t| matches!(
+            &t.kind,
+            TokenKind::Str(v) if v == "héllo 世界 🚀 café"
+        )));
+    }
+
+    #[test]
+    fn lexes_all_string_escape_sequences() {
+        let src = "let s = \"a\\nb\\rc\\td\\0e\\\"f\\\\g\"\n";
+        let tokens = lex(src).expect("escaped string should lex cleanly");
+        assert!(tokens.iter().any(|t| matches!(
+            &t.kind,
+            TokenKind::Str(v) if v == "a\nb\rc\td\0e\"f\\g"
+        )));
+    }
 }

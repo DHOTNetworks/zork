@@ -2,10 +2,12 @@
 
 use std::collections::{HashMap, HashSet};
 
-use zork_ir::mir::{MirFunction, MirModule, MirStmt, MirTerminator, MirType, MirValue};
+use zork_ir::mir::{MirBinOp, MirFunction, MirModule, MirStmt, MirTerminator, MirType, MirValue};
 
 /// Slot 0 is always reserved for the compiler-managed reentrancy guard.
 pub const REENTRANCY_GUARD_SLOT: u64 = 0;
+/// Slot 1 is always reserved for the contract deployer (`owner`).
+pub const OWNER_SLOT: u64 = 1;
 
 #[derive(Debug, Clone)]
 pub struct StorageLayout {
@@ -19,7 +21,7 @@ impl StorageLayout {
         let mut layout = Self {
             slots: HashMap::new(),
             record_names: HashSet::new(),
-            next_slot: 1u64,
+            next_slot: 2u64,
         };
         if let Some(init) = &mir.init {
             for (_, ty, _) in &init.params {
@@ -82,7 +84,23 @@ impl StorageLayout {
                     MirStmt::CheckedBinOp { dst, lhs, rhs, .. } => {
                         self.preallocate_val(lhs, &rec_params);
                         self.preallocate_val(rhs, &rec_params);
-                        self.slot_of_field(&func.name, dst);
+                        if !dst.starts_with("__tmp_") {
+                            self.slot_of_field(&func.name, dst);
+                        }
+                    }
+                    MirStmt::Create { type_name } => {
+                        self.slot_of_field("__count", type_name);
+                    }
+                    MirStmt::Destroy { target } => {
+                        self.preallocate_val(target, &rec_params);
+                        let rec_name = match target {
+                            MirValue::Local(n) => rec_params
+                                .get(n)
+                                .map(|s| s.as_str())
+                                .unwrap_or("record"),
+                            _ => "record",
+                        };
+                        self.slot_of_field("__destroyed", rec_name);
                     }
                     MirStmt::Transfer { amount, from, to } => {
                         self.preallocate_val(amount, &rec_params);
@@ -105,8 +123,10 @@ impl StorageLayout {
                     _ => {}
                 }
             }
-            if let MirTerminator::Return(Some(v)) = &bb.terminator {
-                self.preallocate_val(v, &rec_params);
+            match &bb.terminator {
+                MirTerminator::Return(Some(v)) => self.preallocate_val(v, &rec_params),
+                MirTerminator::Branch { cond, .. } => self.preallocate_val(cond, &rec_params),
+                _ => {}
             }
         }
     }
@@ -215,7 +235,7 @@ pub fn is_dynamic_abi_type(ty: &MirType) -> bool {
 /// ABI-encodes a dynamic byte payload (`string` / `bytes`) into right-zero-padded 32-byte words.
 /// Returns `(byte_length, data_words)`.
 pub fn abi_encode_dynamic_words(bytes: &[u8]) -> (usize, Vec<[u8; 32]>) {
-    let mut words = Vec::with_capacity((bytes.len() + 31) / 32);
+    let mut words = Vec::with_capacity(bytes.len().div_ceil(32));
     for chunk in bytes.chunks(32) {
         let mut word = [0u8; 32];
         word[..chunk.len()].copy_from_slice(chunk);
@@ -263,9 +283,7 @@ fn keccak_f1600(st: &mut [u64; 25]) {
         }
         for j in (0..25).step_by(5) {
             let mut b = [0u64; 5];
-            for i in 0..5 {
-                b[i] = st[j + i];
-            }
+            b.copy_from_slice(&st[j..(5 + j)]);
             for i in 0..5 {
                 st[j + i] ^= (!b[(i + 1) % 5]) & b[(i + 2) % 5];
             }
@@ -306,4 +324,317 @@ pub fn keccak256(input: &[u8]) -> [u8; 32] {
         out[i * 8..(i + 1) * 8].copy_from_slice(&state[i].to_le_bytes());
     }
     out
+}
+
+/// Parses an integer literal (decimal, `0x` hex, or negative `-...`) into 256-bit
+/// big-endian two's complement bytes.
+pub fn parse_int_256_be(s: &str) -> [u8; 32] {
+    let trimmed = s.trim();
+    let (neg, body) = if let Some(rest) = trimmed.strip_prefix('-') {
+        (true, rest.trim())
+    } else {
+        (false, trimmed)
+    };
+    let mut acc = [0u8; 32];
+    if let Some(hex) = body.strip_prefix("0x").or_else(|| body.strip_prefix("0X")) {
+        let mut h = hex.replace('_', "");
+        if h.is_empty() {
+            return acc;
+        }
+        if h.len() % 2 == 1 {
+            h.insert(0, '0');
+        }
+        let mut bytes = Vec::with_capacity(h.len() / 2);
+        for chunk in h.as_bytes().chunks(2) {
+            if let Ok(pair) = std::str::from_utf8(chunk) {
+                if let Ok(b) = u8::from_str_radix(pair, 16) {
+                    bytes.push(b);
+                } else {
+                    return acc;
+                }
+            }
+        }
+        let copy_len = bytes.len().min(32);
+        acc[32 - copy_len..].copy_from_slice(&bytes[bytes.len() - copy_len..]);
+    } else {
+        let clean = body.replace('_', "");
+        if clean.is_empty() || !clean.bytes().all(|b| b.is_ascii_digit()) {
+            return acc;
+        }
+        for ch in clean.bytes() {
+            let digit = (ch - b'0') as u16;
+            let mut carry = digit;
+            for byte in acc.iter_mut().rev() {
+                let val = (*byte as u16) * 10 + carry;
+                *byte = (val & 0xff) as u8;
+                carry = val >> 8;
+            }
+        }
+    }
+    if neg && acc.iter().any(|&b| b != 0) {
+        for b in &mut acc {
+            *b = !*b;
+        }
+        let mut carry = 1u16;
+        for b in acc.iter_mut().rev() {
+            let sum = (*b as u16) + carry;
+            *b = (sum & 0xff) as u8;
+            carry = sum >> 8;
+            if carry == 0 {
+                break;
+            }
+        }
+    }
+    acc
+}
+
+pub fn mir_type_bits(ty: &MirType) -> Option<u16> {
+    match ty {
+        MirType::Uint(b) | MirType::Int(b) | MirType::Amount { bits: b, .. } => Some(*b),
+        _ => None,
+    }
+}
+
+pub fn is_signed_mir_type(ty: &MirType) -> bool {
+    matches!(ty, MirType::Int(_))
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ModuleTypeInfo {
+    pub field_types: HashMap<(String, String), MirType>,
+    pub local_types: HashMap<(String, String), MirType>,
+    pub res_balance_types: HashMap<String, MirType>,
+}
+
+impl ModuleTypeInfo {
+    pub fn from_mir(mir: &MirModule) -> Self {
+        let mut info = Self::default();
+        let all_fns: Vec<&MirFunction> = mir.init.iter().chain(mir.functions.iter()).collect();
+        for func in &all_fns {
+            for (pname, pty, _) in &func.params {
+                info.local_types
+                    .insert((func.name.clone(), pname.clone()), pty.clone());
+            }
+        }
+        for _pass in 0..3 {
+            for func in &all_fns {
+                let rec_params = StorageLayout::record_params_of(func);
+                for bb in &func.blocks {
+                    for stmt in &bb.stmts {
+                        match stmt {
+                            MirStmt::CheckedBinOp {
+                                dst,
+                                op,
+                                lhs,
+                                rhs,
+                                ty,
+                            } => {
+                                info.local_types
+                                    .insert((func.name.clone(), dst.clone()), ty.clone());
+                                let is_arith = matches!(
+                                    op,
+                                    MirBinOp::Add
+                                        | MirBinOp::Sub
+                                        | MirBinOp::Mul
+                                        | MirBinOp::Div
+                                        | MirBinOp::Rem
+                                );
+                                if is_arith && mir_type_bits(ty).is_some() {
+                                    for side in [lhs, rhs] {
+                                        if let MirValue::Field { base, field } = side {
+                                            let rec = rec_params
+                                                .get(base)
+                                                .cloned()
+                                                .unwrap_or_else(|| base.clone());
+                                            info.field_types
+                                                .entry((rec, field.clone()))
+                                                .or_insert_with(|| ty.clone());
+                                        }
+                                    }
+                                }
+                            }
+                            MirStmt::Assign { target, value } => {
+                                let vt = info.infer_val_type(&func.name, value, &rec_params);
+                                let tt = info.infer_val_type(&func.name, target, &rec_params);
+                                if let Some(t) = vt {
+                                    info.record_val_type(&func.name, target, t, &rec_params);
+                                } else if let Some(t) = tt {
+                                    info.record_val_type(&func.name, value, t, &rec_params);
+                                }
+                            }
+                            MirStmt::Transfer { amount, from, to } => {
+                                info.propagate_resource_op(&func.name, amount, from, &rec_params);
+                                info.propagate_resource_op(&func.name, amount, to, &rec_params);
+                            }
+                            MirStmt::Mint { amount, to } => {
+                                info.propagate_resource_op(&func.name, amount, to, &rec_params);
+                            }
+                            MirStmt::Burn { amount, from } => {
+                                info.propagate_resource_op(&func.name, amount, from, &rec_params);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+        info
+    }
+
+    fn record_val_type(
+        &mut self,
+        func_name: &str,
+        val: &MirValue,
+        ty: MirType,
+        rec_params: &HashMap<String, String>,
+    ) {
+        match val {
+            MirValue::Local(n) => {
+                self.local_types
+                    .entry((func_name.to_string(), n.clone()))
+                    .or_insert(ty);
+            }
+            MirValue::Field { base, field } => {
+                let rec = rec_params
+                    .get(base)
+                    .cloned()
+                    .unwrap_or_else(|| base.clone());
+                self.field_types
+                    .entry((rec, field.clone()))
+                    .or_insert(ty);
+            }
+            _ => {}
+        }
+    }
+
+    fn propagate_resource_op(
+        &mut self,
+        func_name: &str,
+        amount: &MirValue,
+        res: &MirValue,
+        rec_params: &HashMap<String, String>,
+    ) {
+        let amt_ty = self
+            .infer_val_type(func_name, amount, rec_params)
+            .filter(|t| mir_type_bits(t).is_some());
+        let res_ty = self.infer_res_type(func_name, res, rec_params);
+        if let Some(t) = amt_ty {
+            self.record_res_type(res, t, rec_params);
+        } else if let Some(t) = res_ty {
+            self.record_val_type(func_name, amount, t, rec_params);
+        }
+    }
+
+    fn record_res_type(
+        &mut self,
+        res: &MirValue,
+        ty: MirType,
+        rec_params: &HashMap<String, String>,
+    ) {
+        match res {
+            MirValue::Local(n) => {
+                let rec = rec_params.get(n).cloned().unwrap_or_else(|| n.clone());
+                self.res_balance_types.entry(rec.clone()).or_insert_with(|| ty.clone());
+                self.field_types.entry((rec, "amount".to_string())).or_insert(ty);
+            }
+            MirValue::Field { base, field } => {
+                let rec = rec_params
+                    .get(base)
+                    .cloned()
+                    .unwrap_or_else(|| base.clone());
+                self.field_types.entry((rec, field.clone())).or_insert(ty);
+            }
+            _ => {}
+        }
+    }
+
+    pub fn infer_res_type(
+        &self,
+        func_name: &str,
+        res: &MirValue,
+        rec_params: &HashMap<String, String>,
+    ) -> Option<MirType> {
+        match res {
+            MirValue::Local(n) => {
+                let rec = rec_params.get(n).map(|s| s.as_str()).unwrap_or(n.as_str());
+                self.res_balance_types
+                    .get(rec)
+                    .cloned()
+                    .or_else(|| self.field_types.get(&(rec.to_string(), "amount".to_string())).cloned())
+            }
+            MirValue::Field { base, field } => {
+                let rec = rec_params.get(base).map(|s| s.as_str()).unwrap_or(base.as_str());
+                self.field_types.get(&(rec.to_string(), field.clone())).cloned()
+            }
+            other => self.infer_val_type(func_name, other, rec_params),
+        }
+    }
+
+    pub fn infer_val_type(
+        &self,
+        func_name: &str,
+        val: &MirValue,
+        rec_params: &HashMap<String, String>,
+    ) -> Option<MirType> {
+        match val {
+            MirValue::Local(n) => {
+                if n == "timestamp" && !self.local_types.contains_key(&(func_name.to_string(), n.clone())) {
+                    Some(MirType::Uint(64))
+                } else {
+                    self.local_types
+                        .get(&(func_name.to_string(), n.clone()))
+                        .cloned()
+                }
+            }
+            MirValue::Field { base, field } => {
+                let rec = rec_params.get(base).map(|s| s.as_str()).unwrap_or(base.as_str());
+                self.field_types.get(&(rec.to_string(), field.clone())).cloned()
+            }
+            MirValue::Bool(_) => Some(MirType::Bool),
+            MirValue::Caller | MirValue::Owner => Some(MirType::Address),
+            MirValue::Str(_) => Some(MirType::String),
+            MirValue::Int(s) if s.trim_start().starts_with('-') => Some(MirType::Int(256)),
+            MirValue::Not(_) => Some(MirType::Bool),
+            MirValue::Binary { op, lhs, rhs } => match op {
+                MirBinOp::Eq
+                | MirBinOp::NotEq
+                | MirBinOp::Lt
+                | MirBinOp::LtEq
+                | MirBinOp::Gt
+                | MirBinOp::GtEq
+                | MirBinOp::And
+                | MirBinOp::Or => Some(MirType::Bool),
+                _ => self
+                    .infer_val_type(func_name, lhs, rec_params)
+                    .or_else(|| self.infer_val_type(func_name, rhs, rec_params)),
+            },
+            _ => None,
+        }
+    }
+
+    pub fn is_signed_val(
+        &self,
+        func_name: &str,
+        val: &MirValue,
+        rec_params: &HashMap<String, String>,
+    ) -> bool {
+        self.infer_val_type(func_name, val, rec_params)
+            .is_some_and(|t| is_signed_mir_type(&t))
+    }
+
+    pub fn transfer_check_bits(
+        &self,
+        func_name: &str,
+        amount: &MirValue,
+        to: &MirValue,
+        rec_params: &HashMap<String, String>,
+    ) -> Option<u16> {
+        self.infer_res_type(func_name, to, rec_params)
+            .and_then(|t| mir_type_bits(&t))
+            .or_else(|| {
+                self.infer_val_type(func_name, amount, rec_params)
+                    .and_then(|t| mir_type_bits(&t))
+            })
+            .filter(|&b| b < 256)
+    }
 }

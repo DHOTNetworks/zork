@@ -1,0 +1,119 @@
+contract ProdVault
+  version 1
+
+  const BPS_DENOM: u128 = 10000
+
+  resource TokenBalance
+    owner: Address
+    amount: Amount<u128, decimals: 6>
+
+  entity VaultConfig
+    admin: Address
+    paused: Bool = false
+    fee_bps: u128 = 100
+    cap: Amount<u128, decimals: 6> = 1000000
+    total_assets: Amount<u128, decimals: 6> = 0
+    total_shares: u128 = 0
+
+  entity Shares
+    balances: Dict<Address, u128>
+
+  event Deposited(user: indexed Address, gross: Amount<u128, decimals: 6>, net: Amount<u128, decimals: 6>, fee: Amount<u128, decimals: 6>)
+  event Withdrawn(user: indexed Address, shares: u128, assets: Amount<u128, decimals: 6>)
+  event FeeUpdated(fee_bps: u128)
+  event PauseChanged(paused: Bool)
+  event Minted(to: indexed Address, amount: Amount<u128, decimals: 6>)
+
+  invariant fee_bounded
+    cfg.fee_bps <= 1000
+
+  invariant assets_capped
+    cfg.total_assets <= cfg.cap
+
+  helper calc_fee(amount: u128, fee_bps: u128) -> u128
+    if amount >= 1000
+      let eff = fee_bps / 2
+      return (amount * eff) / 10000
+    else
+      return (amount * fee_bps) / 10000
+
+  init(cfg: mut VaultConfig, admin: Address, cap: Amount<u128, decimals: 6>, fee_bps: u128)
+    requires cap > 0
+    requires fee_bps <= 1000
+    does
+      cfg.admin = admin
+      cfg.paused = false
+      cfg.cap = cap
+      cfg.fee_bps = fee_bps
+      cfg.total_assets = 0
+      cfg.total_shares = 0
+
+  action mint_tokens(cfg: VaultConfig, vault: mut TokenBalance, recipient: Address, amount: Amount<u128, decimals: 6>)
+    by cfg.admin
+    requires recipient != 0
+    requires amount > 0
+    does
+      vault.owner = recipient
+      mint amount to vault
+    emits Minted(recipient, amount)
+
+  action deposit(cfg: mut VaultConfig, shares: mut Shares, user_vault: mut TokenBalance, pool_vault: mut TokenBalance, amount: Amount<u128, decimals: 6>)
+    by user_vault.owner
+    requires not cfg.paused
+    requires amount > 0
+    requires user_vault.amount >= amount
+    requires cfg.total_assets + amount <= cfg.cap
+    does
+      let fee = calc_fee(amount, cfg.fee_bps)
+      let net = amount - fee
+      cfg.total_assets = cfg.total_assets + net
+      cfg.total_shares = cfg.total_shares + net
+      shares.balances[caller] = shares.balances[caller] + net
+      transfer amount from user_vault to pool_vault
+    ensures cfg.total_assets <= cfg.cap
+    ensures cfg.total_assets >= old(cfg.total_assets)
+    emits Deposited(caller, amount, net, fee)
+
+  action withdraw(cfg: mut VaultConfig, shares: mut Shares, user_vault: mut TokenBalance, pool_vault: mut TokenBalance, share_amt: u128)
+    by caller
+    requires not cfg.paused
+    requires share_amt > 0
+    requires shares.balances[caller] >= share_amt
+    requires cfg.total_assets >= share_amt
+    requires cfg.total_shares >= share_amt
+    requires pool_vault.amount >= share_amt
+    does
+      shares.balances[caller] = shares.balances[caller] - share_amt
+      cfg.total_assets = cfg.total_assets - share_amt
+      cfg.total_shares = cfg.total_shares - share_amt
+      transfer share_amt from pool_vault to user_vault
+    ensures cfg.total_assets <= old(cfg.total_assets)
+    emits Withdrawn(caller, share_amt, share_amt)
+
+  action set_fee_bps(cfg: mut VaultConfig, new_fee_bps: u128)
+    by cfg.admin
+    requires new_fee_bps <= 1000
+    does
+      cfg.fee_bps = new_fee_bps
+    emits FeeUpdated(new_fee_bps)
+
+  action pause(cfg: mut VaultConfig)
+    by cfg.admin
+    does
+      cfg.paused = true
+    emits PauseChanged(true)
+
+  action unpause(cfg: mut VaultConfig)
+    by cfg.admin
+    does
+      cfg.paused = false
+    emits PauseChanged(false)
+
+  view shares_of(shares: Shares, account: Address) -> u128
+    return shares.balances[account]
+
+  view preview_fee(cfg: VaultConfig, amount: u128) -> u128
+    return calc_fee(amount, cfg.fee_bps)
+
+  view vault_balance(vault: TokenBalance) -> Amount<u128, decimals: 6>
+    return vault.amount

@@ -1,0 +1,7 @@
+contract BadImpureView
+  entity Cfg
+    x: u64 = 0
+
+  view peek(cfg: mut Cfg) -> u64
+    cfg.x = 1
+    return cfg.x

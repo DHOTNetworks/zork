@@ -1,8 +1,16 @@
 [package]
 name = "zork-verify"
+description = "SMT-LIB2 encoder and Z3 formal verifier for Zork smart contract invariants"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
 
 [dependencies]
 zork-ir.workspace = true
+
+[dev-dependencies]
+zork-syntax.workspace = true
+zork-checker.workspace = true

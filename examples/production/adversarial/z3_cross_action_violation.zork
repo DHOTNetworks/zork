@@ -1,0 +1,23 @@
+contract Z3CrossActionViolation
+  entity State
+    armed: Bool = false
+    drained: Bool = false
+
+  invariant never_drained
+    not state.drained
+
+  init(state: mut State)
+    does
+      state.armed = false
+      state.drained = false
+
+  action arm(state: mut State)
+    by anyone
+    does
+      state.armed = true
+
+  action drain(state: mut State)
+    by anyone
+    requires state.armed
+    does
+      state.drained = true

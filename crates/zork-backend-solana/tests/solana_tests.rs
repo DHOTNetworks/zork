@@ -457,4 +457,953 @@ fn llvm_ir_combines_record_id_and_dict_index_keys() {
         rc2_line.split(", i128 ").nth(1),
         "transfer must not write both legs to the same key:\n{rc1_line}\n{rc2_line}"
     );
+    assert!(
+        ll.contains("%tr_same_") && ll.contains("icmp eq i128"),
+        "LLVM IR transfer must guard against self-transfer (fk == tk):\n{ll}"
+    );
+}
+
+#[test]
+fn llvm_ir_lowers_view_return_data_and_multiblock_cfg() {
+    let mir = MirModule {
+        name: "ViewCfg".into(),
+        version: 1,
+        events: vec![],
+        init: None,
+        functions: vec![
+            MirFunction {
+                name: "get_total".into(),
+                is_action: false,
+                automated: false,
+                automated_interval: None,
+                auth_check: None,
+                params: vec![("cfg".into(), MirType::Record("Config".into()), false)],
+                ret_ty: MirType::Uint(128),
+                blocks: vec![MirBlock {
+                    id: 0,
+                    stmts: vec![],
+                    terminator: MirTerminator::Return(Some(MirValue::Field {
+                        base: "cfg".into(),
+                        field: "total".into(),
+                    })),
+                }],
+            },
+            MirFunction {
+                name: "branching_check".into(),
+                is_action: true,
+                automated: false,
+                automated_interval: None,
+                auth_check: None,
+                params: vec![("flag".into(), MirType::Bool, false)],
+                ret_ty: MirType::Unit,
+                blocks: vec![
+                    MirBlock {
+                        id: 0,
+                        stmts: vec![],
+                        terminator: MirTerminator::Branch {
+                            cond: MirValue::Local("flag".into()),
+                            then_bb: 1,
+                            else_bb: 2,
+                        },
+                    },
+                    MirBlock {
+                        id: 1,
+                        stmts: vec![],
+                        terminator: MirTerminator::Return(None),
+                    },
+                    MirBlock {
+                        id: 2,
+                        stmts: vec![],
+                        terminator: MirTerminator::Revert("bad flag".into()),
+                    },
+                ],
+            },
+        ],
+    };
+
+    let ll = emit_llvm_ir_from_mir(&mir);
+    let view_start = ll.find("define i64 @zork_viewcfg_get_total(").expect("get_total missing");
+    let view_end = ll[view_start..].find("}\n").unwrap() + view_start;
+    let view_fn = &ll[view_start..view_end];
+    assert!(
+        view_fn.contains("call i128 @zork_kv_get("),
+        "view function must read state from KV store:\n{view_fn}"
+    );
+    assert!(
+        view_fn.contains("call void @sol_set_return_data(ptr %ret_slot_"),
+        "view function must call sol_set_return_data:\n{view_fn}"
+    );
+    assert!(
+        view_fn.contains(", i64 16)"),
+        "view function must return 16-byte u128 via sol_set_return_data:\n{view_fn}"
+    );
+
+    let br_start = ll.find("define i64 @zork_viewcfg_branching_check(").expect("branching_check missing");
+    let br_end = ll[br_start..].find("}\n").unwrap() + br_start;
+    let br_fn = &ll[br_start..br_end];
+    assert!(br_fn.contains("br i1 %br_cond_") && br_fn.contains("label %bb_1, label %bb_2"), "{br_fn}");
+    assert!(br_fn.contains("bb_1:") && br_fn.contains("bb_2:"), "{br_fn}");
+    assert!(br_fn.contains("ret i64 12"), "Revert terminator must return 12:\n{br_fn}");
+
+    // Verify parameter decoding and bounds check in LLVM IR
+    assert!(
+        view_fn.contains("icmp sge i64 %ix_len, 17") && view_fn.contains("ret i64 9"),
+        "view function must bounds-check ix_len for 1 param:\n{view_fn}"
+    );
+    assert!(
+        view_fn.contains("getelementptr i8, ptr %ix_data, i64 1")
+            && view_fn.contains("load i128, ptr %arg_ptr_"),
+        "view function must decode param 0 from ix_data[1..]:\n{view_fn}"
+    );
+
+    // Verify entrypoint passes account 0 data buffer (offset 96) and data_len (offset 88)
+    let ep_start = ll.find("define i64 @entrypoint(").expect("entrypoint missing");
+    let ep_fn = &ll[ep_start..];
+    assert!(
+        ep_fn.contains("getelementptr i8, ptr %input, i64 88")
+            && ep_fn.contains("getelementptr i8, ptr %input, i64 96")
+            && ep_fn.contains("ptr %acct0_data, i64 %acct0_dlen, ptr %ixdata_ptr, i64 %ixlen"),
+        "entrypoint must pass account 0 data buffer and ix_data separately:\n{ep_fn}"
+    );
+}
+
+fn build_full_parity_mir() -> MirModule {
+    MirModule {
+        name: "FullParity".into(),
+        version: 1,
+        events: vec![],
+        init: Some(MirFunction {
+            name: "init".into(),
+            is_action: false,
+            automated: false,
+            automated_interval: None,
+            auth_check: None,
+            params: vec![
+                ("cfg".into(), MirType::Record("Config".into()), true),
+                ("guardian".into(), MirType::Address, false),
+                ("start_bal".into(), MirType::Uint(64), false),
+            ],
+            ret_ty: MirType::Unit,
+            blocks: vec![MirBlock {
+                id: 0,
+                stmts: vec![
+                    MirStmt::Assign {
+                        target: MirValue::Field {
+                            base: "cfg".into(),
+                            field: "guardian".into(),
+                        },
+                        value: MirValue::Local("guardian".into()),
+                    },
+                    MirStmt::CheckedBinOp {
+                        dst: "init_sum".into(),
+                        op: MirBinOp::Add,
+                        lhs: MirValue::Local("start_bal".into()),
+                        rhs: MirValue::Int("10".into()),
+                        ty: MirType::Uint(64),
+                    },
+                    MirStmt::Assign {
+                        target: MirValue::Field {
+                            base: "cfg".into(),
+                            field: "initial".into(),
+                        },
+                        value: MirValue::Local("init_sum".into()),
+                    },
+                ],
+                terminator: MirTerminator::Return(None),
+            }],
+        }),
+        functions: vec![
+            // 0: only_owner(cfg)
+            MirFunction {
+                name: "only_owner".into(),
+                is_action: true,
+                automated: false,
+                automated_interval: None,
+                auth_check: Some(MirValue::Owner),
+                params: vec![("cfg".into(), MirType::Record("Config".into()), true)],
+                ret_ty: MirType::Unit,
+                blocks: vec![MirBlock {
+                    id: 0,
+                    stmts: vec![MirStmt::Emit {
+                        event_name: "OwnerOk".into(),
+                        args: vec![],
+                    }],
+                    terminator: MirTerminator::Return(None),
+                }],
+            },
+            // 1: multi_signer_act(cfg) by cfg.guardian
+            MirFunction {
+                name: "multi_signer_act".into(),
+                is_action: true,
+                automated: false,
+                automated_interval: None,
+                auth_check: Some(MirValue::Field {
+                    base: "cfg".into(),
+                    field: "guardian".into(),
+                }),
+                params: vec![("cfg".into(), MirType::Record("Config".into()), true)],
+                ret_ty: MirType::Unit,
+                blocks: vec![MirBlock {
+                    id: 0,
+                    stmts: vec![],
+                    terminator: MirTerminator::Return(None),
+                }],
+            },
+            // 2: typed_math(cfg, flag, small_u, small_s, a, b) -> u128
+            MirFunction {
+                name: "typed_math".into(),
+                is_action: true,
+                automated: false,
+                automated_interval: None,
+                auth_check: Some(MirValue::Caller),
+                params: vec![
+                    ("cfg".into(), MirType::Record("Config".into()), true),
+                    ("flag".into(), MirType::Bool, false),
+                    ("small_u".into(), MirType::Uint(8), false),
+                    ("small_s".into(), MirType::Int(8), false),
+                    ("a".into(), MirType::Uint(128), false),
+                    ("b".into(), MirType::Uint(128), false),
+                ],
+                ret_ty: MirType::Uint(128),
+                blocks: vec![MirBlock {
+                    id: 0,
+                    stmts: vec![
+                        MirStmt::CheckedBinOp {
+                            dst: "u_inc".into(),
+                            op: MirBinOp::Add,
+                            lhs: MirValue::Local("small_u".into()),
+                            rhs: MirValue::Int("1".into()),
+                            ty: MirType::Uint(8),
+                        },
+                        MirStmt::CheckedBinOp {
+                            dst: "s_div".into(),
+                            op: MirBinOp::Div,
+                            lhs: MirValue::Local("small_s".into()),
+                            rhs: MirValue::Int("-1".into()),
+                            ty: MirType::Int(8),
+                        },
+                        MirStmt::CheckedBinOp {
+                            dst: "s_neg".into(),
+                            op: MirBinOp::Lt,
+                            lhs: MirValue::Local("small_s".into()),
+                            rhs: MirValue::Int("0".into()),
+                            ty: MirType::Bool,
+                        },
+                        MirStmt::Require {
+                            cond: MirValue::Local("s_neg".into()),
+                            reason: None,
+                        },
+                        MirStmt::CheckedBinOp {
+                            dst: "prod".into(),
+                            op: MirBinOp::Mul,
+                            lhs: MirValue::Local("a".into()),
+                            rhs: MirValue::Local("b".into()),
+                            ty: MirType::Uint(128),
+                        },
+                        MirStmt::Assign {
+                            target: MirValue::Field {
+                                base: "cfg".into(),
+                                field: "last_sdiv".into(),
+                            },
+                            value: MirValue::Local("s_div".into()),
+                        },
+                    ],
+                    terminator: MirTerminator::Return(Some(MirValue::Binary {
+                        op: MirBinOp::Div,
+                        lhs: Box::new(MirValue::Local("a".into())),
+                        rhs: Box::new(MirValue::Local("b".into())),
+                    })),
+                }],
+            },
+            // 3: mint_small(vault, amt)
+            MirFunction {
+                name: "mint_small".into(),
+                is_action: true,
+                automated: false,
+                automated_interval: None,
+                auth_check: Some(MirValue::Caller),
+                params: vec![
+                    ("vault".into(), MirType::Record("SmallVault".into()), true),
+                    ("amt".into(), MirType::Uint(64), false),
+                ],
+                ret_ty: MirType::Unit,
+                blocks: vec![MirBlock {
+                    id: 0,
+                    stmts: vec![MirStmt::Mint {
+                        amount: MirValue::Local("amt".into()),
+                        to: MirValue::Field {
+                            base: "vault".into(),
+                            field: "balance".into(),
+                        },
+                    }],
+                    terminator: MirTerminator::Return(None),
+                }],
+            },
+            // 4: auto_tick(sub, iv)
+            MirFunction {
+                name: "auto_tick".into(),
+                is_action: true,
+                automated: true,
+                automated_interval: Some(MirValue::Int("60".into())),
+                auth_check: Some(MirValue::Bool(true)),
+                params: vec![("sub".into(), MirType::Record("Sub".into()), true)],
+                ret_ty: MirType::Uint(128),
+                blocks: vec![MirBlock {
+                    id: 0,
+                    stmts: vec![MirStmt::Assign {
+                        target: MirValue::Field {
+                            base: "sub".into(),
+                            field: "last_ts".into(),
+                        },
+                        value: MirValue::Local("timestamp".into()),
+                    }],
+                    terminator: MirTerminator::Return(Some(MirValue::Local("timestamp".into()))),
+                }],
+            },
+            // 5: destroy_ticket(t)
+            MirFunction {
+                name: "destroy_ticket".into(),
+                is_action: true,
+                automated: false,
+                automated_interval: None,
+                auth_check: Some(MirValue::Caller),
+                params: vec![("t".into(), MirType::Record("Ticket".into()), true)],
+                ret_ty: MirType::Unit,
+                blocks: vec![MirBlock {
+                    id: 0,
+                    stmts: vec![MirStmt::Destroy {
+                        target: MirValue::Local("t".into()),
+                    }],
+                    terminator: MirTerminator::Return(None),
+                }],
+            },
+            // 6: use_ticket(t) -> u128
+            MirFunction {
+                name: "use_ticket".into(),
+                is_action: false,
+                automated: false,
+                automated_interval: None,
+                auth_check: None,
+                params: vec![("t".into(), MirType::Record("Ticket".into()), false)],
+                ret_ty: MirType::Uint(128),
+                blocks: vec![MirBlock {
+                    id: 0,
+                    stmts: vec![],
+                    terminator: MirTerminator::Return(Some(MirValue::Field {
+                        base: "t".into(),
+                        field: "id".into(),
+                    })),
+                }],
+            },
+            // 7: get_cfg_initial(cfg) -> u128 (readonly view)
+            MirFunction {
+                name: "get_cfg_initial".into(),
+                is_action: false,
+                automated: false,
+                automated_interval: None,
+                auth_check: None,
+                params: vec![("cfg".into(), MirType::Record("Config".into()), false)],
+                ret_ty: MirType::Uint(128),
+                blocks: vec![MirBlock {
+                    id: 0,
+                    stmts: vec![],
+                    terminator: MirTerminator::Return(Some(MirValue::Field {
+                        base: "cfg".into(),
+                        field: "initial".into(),
+                    })),
+                }],
+            },
+        ],
+    }
+}
+
+#[test]
+fn llvm_ir_has_nounwind_self_contained_helpers_and_links_sbf_so() {
+    let mir = build_full_parity_mir();
+    let ll = emit_llvm_ir_from_mir(&mir);
+
+    // Every `define`d function must have `nounwind`
+    for line in ll.lines().filter(|l| l.starts_with("define ")) {
+        assert!(line.contains("nounwind"), "missing nounwind on define: {line}");
+    }
+
+    // Zero raw compiler-rt libcall instructions or legacy mismatched keys
+    assert!(!ll.contains("udiv i128"), "raw udiv i128 must not appear:\n{ll}");
+    assert!(!ll.contains("urem i128"), "raw urem i128 must not appear:\n{ll}");
+    assert!(!ll.contains("sdiv i128"), "raw sdiv i128 must not appear:\n{ll}");
+    assert!(!ll.contains("srem i128"), "raw srem i128 must not appear:\n{ll}");
+    assert!(!ll.contains("mul i128"), "raw mul i128 must not appear:\n{ll}");
+    assert!(!ll.contains("llvm.umul.with.overflow.i128"));
+    assert!(!ll.contains("llvm.smul.with.overflow.i128"));
+    assert!(!ll.contains("ZORKOWNS"));
+    assert!(!ll.contains("ZORKCALLER"));
+
+    assert!(ll.contains("define internal i128 @zork_udiv_i128("));
+    assert!(ll.contains("define internal i128 @zork_urem_i128("));
+    assert!(ll.contains("define internal { i128, i1 } @zork_umul_ov_i128("));
+    assert!(ll.contains("define internal i128 @zork_sdiv_i128("));
+    assert!(ll.contains("define internal i128 @zork_srem_i128("));
+    assert!(ll.contains("define internal { i128, i1 } @zork_smul_ov_i128("));
+    assert!(ll.contains("define internal i128 @zork_hash_pubkey("));
+    assert!(ll.contains("define internal i1 @zork_is_signer_pubkey("));
+    assert!(ll.contains("define internal i128 @zork_get_clock_timestamp("));
+
+    let rs = zork_backend_solana::emit_sbf_rust_crate(&mir);
+    let tmp = std::env::temp_dir().join(format!("zork_solana_sbf_link_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    let ll_path = tmp.join("full_parity.ll");
+    let rs_path = tmp.join("full_parity.rs");
+    std::fs::write(&ll_path, &ll).unwrap();
+    std::fs::write(&rs_path, &rs).unwrap();
+
+    // Typecheck emitted SBF Rust crate
+    let rustc_out = std::process::Command::new("rustc")
+        .args(["--edition", "2021", "--crate-type", "lib", "--out-dir"])
+        .arg(&tmp)
+        .arg(&rs_path)
+        .output()
+        .expect("rustc must run");
+    assert!(
+        rustc_out.status.success(),
+        "rustc failed on emitted .rs:\n{}",
+        String::from_utf8_lossy(&rustc_out.stderr)
+    );
+
+    // Validate with LLVM 20 llvm-as if installed
+    let llvm_as = std::path::Path::new("/opt/homebrew/opt/llvm@20/bin/llvm-as");
+    if llvm_as.exists() {
+        let bc_path = tmp.join("full_parity.bc");
+        let as_out = std::process::Command::new(llvm_as)
+            .arg(&ll_path)
+            .arg("-o")
+            .arg(&bc_path)
+            .output()
+            .unwrap();
+        assert!(
+            as_out.status.success(),
+            "llvm-as failed:\n{}",
+            String::from_utf8_lossy(&as_out.stderr)
+        );
+    }
+
+    // Compile and link actual SBF .so using Solana platform-tools llc + ld.lld if installed
+    let home = std::env::var("HOME").unwrap_or_default();
+    let sbf_bin = std::path::PathBuf::from(&home).join(".cache/solana/v1.57/platform-tools/llvm/bin");
+    let llc = sbf_bin.join("llc");
+    let lld = sbf_bin.join("ld.lld");
+    if llc.exists() && lld.exists() {
+        let obj_path = tmp.join("full_parity.o");
+        let so_path = tmp.join("full_parity.so");
+        let llc_out = std::process::Command::new(&llc)
+            .args(["-march=sbf", "-O2", "-filetype=obj"])
+            .arg(&ll_path)
+            .arg("-o")
+            .arg(&obj_path)
+            .output()
+            .unwrap();
+        assert!(
+            llc_out.status.success(),
+            "llc -march=sbf failed:\n{}",
+            String::from_utf8_lossy(&llc_out.stderr)
+        );
+
+        let lld_out = std::process::Command::new(&lld)
+            .args(["-z", "notext", "-shared", "-Bsymbolic", "-e", "entrypoint"])
+            .arg(&obj_path)
+            .arg("-o")
+            .arg(&so_path)
+            .output()
+            .unwrap();
+        assert!(
+            lld_out.status.success(),
+            "ld.lld failed:\n{}",
+            String::from_utf8_lossy(&lld_out.stderr)
+        );
+
+        let llvm_nm = std::path::Path::new("/opt/homebrew/opt/llvm@20/bin/llvm-nm");
+        if llvm_nm.exists() {
+            let nm_out = std::process::Command::new(llvm_nm)
+                .args(["-u"])
+                .arg(&so_path)
+                .output()
+                .unwrap();
+            assert!(nm_out.status.success());
+            let syms = String::from_utf8_lossy(&nm_out.stdout);
+            for line in syms.lines() {
+                let sym = line.trim().trim_start_matches("U ").trim();
+                assert!(
+                    matches!(
+                        sym,
+                        "abort" | "sol_log_" | "sol_set_return_data" | "sol_get_clock_sysvar"
+                    ),
+                    "unexpected undefined symbol in SBF .so: {sym}\nfull nm:\n{syms}"
+                );
+            }
+        }
+    }
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn llvm_ir_native_execution_parity_and_adversarial_errors() {
+    let clang = std::path::Path::new("/opt/homebrew/opt/llvm@20/bin/clang");
+    if !clang.exists() {
+        return;
+    }
+
+    let mir = build_full_parity_mir();
+    let ll = emit_llvm_ir_from_mir(&mir);
+
+    let tmp = std::env::temp_dir().join(format!("zork_solana_native_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    let ll_path = tmp.join("parity.ll");
+    let c_path = tmp.join("harness.c");
+    let bin_path = tmp.join("harness");
+    std::fs::write(&ll_path, &ll).unwrap();
+
+    let c_harness = r#"
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+extern uint64_t entrypoint(uint8_t *input);
+
+static int64_t g_clock_ts = 1000;
+static uint8_t g_ret_data[64];
+static uint64_t g_ret_len = 0;
+
+void sol_log_(const uint8_t *ptr, uint64_t len) {
+    (void)ptr; (void)len;
+}
+
+void sol_set_return_data(const uint8_t *ptr, uint64_t len) {
+    g_ret_len = len < 64 ? len : 64;
+    if (ptr && g_ret_len > 0) memcpy(g_ret_data, ptr, g_ret_len);
+}
+
+uint64_t sol_get_clock_sysvar(uint8_t *buf) {
+    memset(buf, 0, 40);
+    memcpy(buf + 32, &g_clock_ts, sizeof(int64_t));
+    return 0;
+}
+
+typedef struct {
+    uint8_t is_signer;
+    uint8_t is_writable;
+    uint8_t key[32];
+    uint8_t owner[32];
+    uint8_t *data;
+    uint64_t data_len;
+} AcctSpec;
+
+static __uint128_t ref_hash_pubkey(const uint8_t *ptr) {
+    uint64_t lo = 0xcbf29ce484222325ULL;
+    uint64_t hi = 0x84222325cbf29ce4ULL;
+    for (int i = 0; i < 32; i++) {
+        uint64_t b = ptr[i];
+        lo ^= b;
+        lo *= 0x100000001b3ULL;
+        hi ^= b + 0x9e3779b97f4a7c15ULL;
+        hi = ((hi << 13) | (hi >> 51)) * 0xbf58476d1ce4e5b9ULL;
+    }
+    hi ^= (lo >> 17) | (lo << 47);
+    hi *= 0x94d049bb133111ebULL;
+    return (((__uint128_t)hi << 64) | (__uint128_t)lo) | 1;
+}
+
+static size_t build_input(
+    uint8_t *buf,
+    uint64_t num_accts,
+    const AcctSpec *accts,
+    const uint8_t *ix,
+    uint64_t ix_len,
+    const uint8_t *prog_id,
+    int force_acct0_dup
+) {
+    size_t off = 0;
+    memcpy(buf + off, &num_accts, 8);
+    off += 8;
+    for (uint64_t i = 0; i < num_accts; i++) {
+        if (i == 0 && force_acct0_dup) {
+            buf[off] = 0;
+            off += 8;
+            continue;
+        }
+        buf[off + 0] = 0xff;
+        buf[off + 1] = accts[i].is_signer;
+        buf[off + 2] = accts[i].is_writable;
+        buf[off + 3] = 0;
+        memset(buf + off + 4, 0, 4);
+        memcpy(buf + off + 8, accts[i].key, 32);
+        memcpy(buf + off + 40, accts[i].owner, 32);
+        memset(buf + off + 72, 0, 8); // lamports
+        memcpy(buf + off + 80, &accts[i].data_len, 8);
+        off += 88;
+        if (accts[i].data_len > 0 && accts[i].data) {
+            memcpy(buf + off, accts[i].data, accts[i].data_len);
+        } else if (accts[i].data_len > 0) {
+            memset(buf + off, 0, accts[i].data_len);
+        }
+        off += accts[i].data_len;
+        memset(buf + off, 0, 10240);
+        off += 10240;
+        size_t rem = off % 8;
+        if (rem != 0) off += 8 - rem;
+        memset(buf + off, 0, 8); // rent_epoch
+        off += 8;
+    }
+    memcpy(buf + off, &ix_len, 8);
+    off += 8;
+    if (ix_len > 0 && ix) {
+        memcpy(buf + off, ix, ix_len);
+    }
+    off += ix_len;
+    memcpy(buf + off, prog_id, 32);
+    off += 32;
+    return off;
+}
+
+static void write_u128_arg(uint8_t *ix, int idx, __uint128_t val) {
+    memcpy(ix + 1 + idx * 16, &val, 16);
+}
+
+static __uint128_t read_ret_u128(void) {
+    __uint128_t v = 0;
+    memcpy(&v, g_ret_data, 16);
+    return v;
+}
+
+static uint64_t run_call(
+    uint8_t *state_buf,
+    uint64_t state_len,
+    uint64_t num_accts,
+    AcctSpec *accts,
+    const uint8_t *ix,
+    uint64_t ix_len,
+    const uint8_t *prog_id,
+    int force_acct0_dup
+) {
+    static uint8_t input_buf[131072];
+    memset(input_buf, 0, sizeof(input_buf));
+    accts[0].data = state_buf;
+    accts[0].data_len = state_len;
+    build_input(input_buf, num_accts, accts, ix, ix_len, prog_id, force_acct0_dup);
+    g_ret_len = 0;
+    memset(g_ret_data, 0, sizeof(g_ret_data));
+    uint64_t rc = entrypoint(input_buf);
+    if (state_len > 0) {
+        memcpy(state_buf, input_buf + 96, state_len);
+    }
+    return rc;
+}
+
+#define CHECK(cond, msg) do { \
+    if (!(cond)) { fprintf(stderr, "FAIL: %s (line %d)\n", msg, __LINE__); return 1; } \
+} while(0)
+
+int main(void) {
+    uint8_t prog_id[32];
+    uint8_t wrong_owner[32];
+    uint8_t owner_pk[32];
+    uint8_t other_pk[32];
+    uint8_t guardian_pk[32];
+    for (int i = 0; i < 32; i++) {
+        prog_id[i] = (uint8_t)(0xA0 + i);
+        wrong_owner[i] = (uint8_t)(0xB0 + i);
+        owner_pk[i] = (uint8_t)(0x10 + i);
+        other_pk[i] = (uint8_t)(0x20 + i);
+        guardian_pk[i] = (uint8_t)(0x30 + i);
+    }
+    __uint128_t guardian_hash = ref_hash_pubkey(guardian_pk);
+
+    uint8_t state[4096];
+    memset(state, 0, sizeof(state));
+
+    AcctSpec accts[3];
+    memset(accts, 0, sizeof(accts));
+    accts[0].is_signer = 0;
+    accts[0].is_writable = 1;
+    memcpy(accts[0].key, prog_id, 32);
+    memcpy(accts[0].owner, prog_id, 32);
+
+    accts[1].is_signer = 1;
+    accts[1].is_writable = 0;
+    memcpy(accts[1].key, owner_pk, 32);
+    memcpy(accts[1].owner, prog_id, 32);
+
+    accts[2].is_signer = 1;
+    accts[2].is_writable = 0;
+    memcpy(accts[2].key, guardian_pk, 32);
+    memcpy(accts[2].owner, prog_id, 32);
+
+    // 1. Null input -> 1
+    CHECK(entrypoint(NULL) == 1, "null input -> 1");
+
+    // 2. Zero accounts -> 2
+    uint8_t zero_buf[64] = {0};
+    CHECK(entrypoint(zero_buf) == 2, "zero accounts -> 2");
+
+    // 3. Dup account 0 -> 2
+    uint8_t ix_ping[1] = {0};
+    CHECK(run_call(state, sizeof(state), 2, accts, ix_ping, 1, prog_id, 1) == 2, "dup acct0 -> 2");
+
+    // 4. Empty ix_data -> 3
+    CHECK(run_call(state, sizeof(state), 2, accts, ix_ping, 0, prog_id, 0) == 3, "empty ix -> 3");
+
+    // 5. Wrong state account owner -> 8
+    memcpy(accts[0].owner, wrong_owner, 32);
+    CHECK(run_call(state, sizeof(state), 2, accts, ix_ping, 1, prog_id, 0) == 8, "wrong owner -> 8");
+    memcpy(accts[0].owner, prog_id, 32);
+
+    // 6. Uninitialized action call -> 18
+    uint8_t ix_act0[1 + 16] = {0};
+    write_u128_arg(ix_act0, 0, 1);
+    CHECK(run_call(state, sizeof(state), 2, accts, ix_act0, sizeof(ix_act0), prog_id, 0) == 18, "uninitialized -> 18");
+
+    // 7. Init readonly account 0 -> 7
+    uint8_t ix_init[1 + 3 * 16];
+    memset(ix_init, 0, sizeof(ix_init));
+    ix_init[0] = 8; // init discriminant
+    write_u128_arg(ix_init, 0, 1);
+    write_u128_arg(ix_init, 1, guardian_hash);
+    write_u128_arg(ix_init, 2, 5);
+    accts[0].is_writable = 0;
+    CHECK(run_call(state, sizeof(state), 2, accts, ix_init, sizeof(ix_init), prog_id, 0) == 7, "readonly init -> 7");
+    accts[0].is_writable = 1;
+
+    // 8. Init without signer -> 13
+    accts[1].is_signer = 0;
+    CHECK(run_call(state, sizeof(state), 2, accts, ix_init, sizeof(ix_init), prog_id, 0) == 13, "init no signer -> 13");
+    accts[1].is_signer = 1;
+
+    // 9. Init with zero Address -> 17
+    write_u128_arg(ix_init, 1, 0);
+    CHECK(run_call(state, sizeof(state), 2, accts, ix_init, sizeof(ix_init), prog_id, 0) == 17, "init zero addr -> 17");
+    write_u128_arg(ix_init, 1, guardian_hash);
+
+    // 10. Valid init -> 0, and readonly view get_cfg_initial -> 15
+    CHECK(run_call(state, sizeof(state), 2, accts, ix_init, sizeof(ix_init), prog_id, 0) == 0, "valid init -> 0");
+    uint8_t ix_view[1 + 16] = {7};
+    write_u128_arg(ix_view, 0, 1);
+    accts[0].is_writable = 0;
+    accts[1].is_signer = 0;
+    CHECK(run_call(state, sizeof(state), 1, accts, ix_view, sizeof(ix_view), prog_id, 0) == 0, "readonly view -> 0");
+    CHECK(read_ret_u128() == 15, "view initial == 5 + 10");
+    accts[0].is_writable = 1;
+    accts[1].is_signer = 1;
+
+    // 11. Double init -> 5
+    CHECK(run_call(state, sizeof(state), 2, accts, ix_init, sizeof(ix_init), prog_id, 0) == 5, "double init -> 5");
+
+    // 12. Invalid discriminant -> 15
+    uint8_t ix_bad_disc[1] = {99};
+    CHECK(run_call(state, sizeof(state), 2, accts, ix_bad_disc, 1, prog_id, 0) == 15, "bad disc -> 15");
+
+    // 13. Readonly account 0 on action -> 7
+    accts[0].is_writable = 0;
+    CHECK(run_call(state, sizeof(state), 2, accts, ix_act0, sizeof(ix_act0), prog_id, 0) == 7, "readonly action -> 7");
+    accts[0].is_writable = 1;
+
+    // 14. Owner auth: non-owner -> 13, owner -> 0
+    memcpy(accts[1].key, other_pk, 32);
+    CHECK(run_call(state, sizeof(state), 2, accts, ix_act0, sizeof(ix_act0), prog_id, 0) == 13, "non-owner -> 13");
+    memcpy(accts[1].key, owner_pk, 32);
+    CHECK(run_call(state, sizeof(state), 2, accts, ix_act0, sizeof(ix_act0), prog_id, 0) == 0, "owner -> 0");
+
+    // 15. Multi-signer auth: guardian is acct 2 (not acct 1!)
+    uint8_t ix_act1[1 + 16] = {1};
+    write_u128_arg(ix_act1, 0, 1);
+    accts[2].is_signer = 0;
+    CHECK(run_call(state, sizeof(state), 3, accts, ix_act1, sizeof(ix_act1), prog_id, 0) == 13, "missing guardian signer -> 13");
+    accts[2].is_signer = 1;
+    CHECK(run_call(state, sizeof(state), 3, accts, ix_act1, sizeof(ix_act1), prog_id, 0) == 0, "multi-signer guardian -> 0");
+
+    // 16-24. typed_math tests
+    uint8_t ix_math[1 + 6 * 16];
+    memset(ix_math, 0, sizeof(ix_math));
+    ix_math[0] = 2;
+    // Truncated ix_data -> 9
+    CHECK(run_call(state, sizeof(state), 2, accts, ix_math, 1 + 16, prog_id, 0) == 9, "truncated ix -> 9");
+    // Bad Bool (2) -> 9
+    write_u128_arg(ix_math, 0, 1);
+    write_u128_arg(ix_math, 1, 2);
+    write_u128_arg(ix_math, 2, 1);
+    write_u128_arg(ix_math, 3, (__uint128_t)(__int128_t)(-5));
+    write_u128_arg(ix_math, 4, 10);
+    write_u128_arg(ix_math, 5, 2);
+    CHECK(run_call(state, sizeof(state), 2, accts, ix_math, sizeof(ix_math), prog_id, 0) == 9, "bad bool -> 9");
+    // Bad u8 (256) -> 9
+    write_u128_arg(ix_math, 1, 1);
+    write_u128_arg(ix_math, 2, 256);
+    CHECK(run_call(state, sizeof(state), 2, accts, ix_math, sizeof(ix_math), prog_id, 0) == 9, "bad u8 -> 9");
+    // Bad i8 (-129) -> 9
+    write_u128_arg(ix_math, 2, 1);
+    write_u128_arg(ix_math, 3, (__uint128_t)(__int128_t)(-129));
+    CHECK(run_call(state, sizeof(state), 2, accts, ix_math, sizeof(ix_math), prog_id, 0) == 9, "bad i8 -> 9");
+    // u8 CheckedBinOp overflow (255 + 1) -> 11
+    write_u128_arg(ix_math, 2, 255);
+    write_u128_arg(ix_math, 3, (__uint128_t)(__int128_t)(-5));
+    CHECK(run_call(state, sizeof(state), 2, accts, ix_math, sizeof(ix_math), prog_id, 0) == 11, "u8 add ov -> 11");
+    // i8 CheckedBinOp div overflow (-128 / -1 = 128) -> 11
+    write_u128_arg(ix_math, 2, 1);
+    write_u128_arg(ix_math, 3, (__uint128_t)(__int128_t)(-128));
+    CHECK(run_call(state, sizeof(state), 2, accts, ix_math, sizeof(ix_math), prog_id, 0) == 11, "i8 div ov -> 11");
+    // u128 mul overflow -> 11
+    write_u128_arg(ix_math, 3, (__uint128_t)(__int128_t)(-5));
+    write_u128_arg(ix_math, 4, ((__uint128_t)1 << 100));
+    write_u128_arg(ix_math, 5, ((__uint128_t)1 << 40));
+    CHECK(run_call(state, sizeof(state), 2, accts, ix_math, sizeof(ix_math), prog_id, 0) == 11, "u128 mul ov -> 11");
+    // MirValue::Binary Div by 0 -> 6
+    write_u128_arg(ix_math, 4, 100);
+    write_u128_arg(ix_math, 5, 0);
+    CHECK(run_call(state, sizeof(state), 2, accts, ix_math, sizeof(ix_math), prog_id, 0) == 6, "div0 -> 6");
+    // Valid 128-bit div + signed i8 (-5 < 0)
+    __uint128_t big_a = ((__uint128_t)0x123456789abcdef0ULL << 64) | 0xfedcba9876543210ULL;
+    __uint128_t big_b = 7;
+    write_u128_arg(ix_math, 4, big_a);
+    write_u128_arg(ix_math, 5, big_b);
+    CHECK(run_call(state, sizeof(state), 2, accts, ix_math, sizeof(ix_math), prog_id, 0) == 0, "valid 128-bit math -> 0");
+    CHECK(read_ret_u128() == (big_a / big_b), "128-bit udiv result exact");
+
+    // 25. mint_small u64 overflow -> 11
+    uint8_t ix_mint[1 + 2 * 16] = {3};
+    write_u128_arg(ix_mint, 0, 1);
+    write_u128_arg(ix_mint, 1, UINT64_MAX);
+    CHECK(run_call(state, sizeof(state), 2, accts, ix_mint, sizeof(ix_mint), prog_id, 0) == 0, "mint u64 max -> 0");
+    write_u128_arg(ix_mint, 1, 1);
+    CHECK(run_call(state, sizeof(state), 2, accts, ix_mint, sizeof(ix_mint), prog_id, 0) == 11, "mint u64 ov -> 11");
+
+    // 26. automated clock sysvar guard
+    uint8_t ix_auto[1 + 16] = {4};
+    write_u128_arg(ix_auto, 0, 1);
+    g_clock_ts = 1000;
+    CHECK(run_call(state, sizeof(state), 2, accts, ix_auto, sizeof(ix_auto), prog_id, 0) == 0, "auto 1st -> 0");
+    CHECK(read_ret_u128() == 1000, "timestamp == 1000");
+    g_clock_ts = 1059;
+    CHECK(run_call(state, sizeof(state), 2, accts, ix_auto, sizeof(ix_auto), prog_id, 0) == 16, "auto early -> 16");
+    g_clock_ts = 1060;
+    CHECK(run_call(state, sizeof(state), 2, accts, ix_auto, sizeof(ix_auto), prog_id, 0) == 0, "auto elapsed -> 0");
+
+    // 27. Destroy parity + double-destroy + no cross-type collision
+    uint8_t ix_dest[1 + 16] = {5};
+    write_u128_arg(ix_dest, 0, 1);
+    uint8_t ix_use[1 + 16] = {6};
+    write_u128_arg(ix_use, 0, 1);
+    CHECK(run_call(state, sizeof(state), 2, accts, ix_use, sizeof(ix_use), prog_id, 0) == 0, "use ticket before destroy -> 0");
+    CHECK(run_call(state, sizeof(state), 2, accts, ix_dest, sizeof(ix_dest), prog_id, 0) == 0, "destroy ticket -> 0");
+    CHECK(run_call(state, sizeof(state), 2, accts, ix_dest, sizeof(ix_dest), prog_id, 0) == 12, "double destroy -> 12");
+    CHECK(run_call(state, sizeof(state), 2, accts, ix_use, sizeof(ix_use), prog_id, 0) == 12, "use destroyed -> 12");
+    write_u128_arg(ix_use, 0, 2);
+    CHECK(run_call(state, sizeof(state), 2, accts, ix_use, sizeof(ix_use), prog_id, 0) == 0, "use other ticket -> 0");
+    CHECK(run_call(state, sizeof(state), 2, accts, ix_view, sizeof(ix_view), prog_id, 0) == 0, "Config(1) unaffected by Ticket(1) destroy");
+
+    // 28. KV full: 32-byte buffer (1 slot) -> init sets OWNER_KEY then INIT_KEY -> second kv_set returns 4;
+    // 0-byte buffer on kv_get -> aborts (SIGABRT in forked child).
+    uint8_t tiny_state[32] = {0};
+    CHECK(run_call(tiny_state, 32, 2, accts, ix_init, sizeof(ix_init), prog_id, 0) == 4, "kv_set full -> 4");
+
+    pid_t pid = fork();
+    if (pid == 0) {
+        uint8_t empty_state[1] = {0};
+        run_call(empty_state, 0, 2, accts, ix_init, sizeof(ix_init), prog_id, 0);
+        _exit(0);
+    }
+    int status = 0;
+    CHECK(waitpid(pid, &status, 0) == pid, "waitpid");
+    CHECK(WIFSIGNALED(status) && WTERMSIG(status) == SIGABRT, "kv_get 0 slots aborts");
+
+    printf("ALL NATIVE PARITY CHECKS PASSED\n");
+    return 0;
+}
+"#;
+    std::fs::write(&c_path, c_harness).unwrap();
+
+    let compile_out = std::process::Command::new(clang)
+        .args(["-O2", "-Wno-override-module"])
+        .arg(&ll_path)
+        .arg(&c_path)
+        .arg("-o")
+        .arg(&bin_path)
+        .output()
+        .expect("clang must run");
+    assert!(
+        compile_out.status.success(),
+        "clang native build failed:\n{}",
+        String::from_utf8_lossy(&compile_out.stderr)
+    );
+
+    let run_out = std::process::Command::new(&bin_path)
+        .output()
+        .expect("native harness must run");
+    assert!(
+        run_out.status.success(),
+        "native parity harness failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&run_out.stdout),
+        String::from_utf8_lossy(&run_out.stderr)
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn rust_and_llvm_enforce_min_accounts_parity() {
+    let mir = MirModule {
+        name: "MultiAcctParity".into(),
+        version: 1,
+        events: vec![],
+        init: Some(MirFunction {
+            name: "init".into(),
+            is_action: true,
+            automated: false,
+            automated_interval: None,
+            auth_check: None,
+            params: vec![
+                ("cfg".into(), MirType::Record("Config".into()), true),
+                ("a".into(), MirType::Record("Vault".into()), true),
+                ("b".into(), MirType::Record("Vault".into()), true),
+            ],
+            ret_ty: MirType::Unit,
+            blocks: vec![MirBlock {
+                id: 0,
+                stmts: vec![],
+                terminator: MirTerminator::Return(None),
+            }],
+        }),
+        functions: vec![MirFunction {
+            name: "transfer_three".into(),
+            is_action: true,
+            automated: false,
+            automated_interval: None,
+            auth_check: Some(MirValue::Caller),
+            params: vec![
+                ("cfg".into(), MirType::Record("Config".into()), true),
+                ("src".into(), MirType::Record("Vault".into()), true),
+                ("dst".into(), MirType::Record("Vault".into()), true),
+                ("amt".into(), MirType::Uint(128), false),
+            ],
+            ret_ty: MirType::Unit,
+            blocks: vec![MirBlock {
+                id: 0,
+                stmts: vec![],
+                terminator: MirTerminator::Return(None),
+            }],
+        }],
+    };
+
+    let ll = emit_llvm_ir_from_mir(&mir);
+    let rs = zork_backend_solana::emit_sbf_rust_crate(&mir);
+
+    assert!(ll.contains("icmp sge i64 %num_accounts, 3"));
+    assert!(ll.contains("err_accts_0:\n  ret i64 1"));
+    assert!(rs.contains("if num_accounts < 3 { return 1; }"));
+    assert!(rs.contains("zork_action_0(state_data, state_len, ix_data, ix_len, caller, has_signer, &signers, num_signers, num_accounts)"));
+    assert!(rs.contains("zork_init(state_data, state_len, ix_data, ix_len, caller, has_signer, &signers, num_signers, num_accounts)"));
 }

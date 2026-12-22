@@ -149,3 +149,271 @@ contract EvTest
         other => panic!("expected Event, got {other:?}"),
     }
 }
+
+#[test]
+fn parses_utf8_and_escape_strings() {
+    let src = "\
+contract StrTest
+  error Greeting(\"héllo 世界 🚀\\r\\n\\t\\0\\\"\\\\\")
+  action emit_str(x: u64) -> String
+    by anyone
+    does
+      return \"café\\t☕\\n\"
+";
+    let prog = parse_source(src).expect("UTF-8 and escaped strings should parse");
+    match &prog.contracts[0].items[0] {
+        zork_syntax::ast::ContractItem::Error(err) => {
+            assert_eq!(
+                err.message.as_deref(),
+                Some("héllo 世界 🚀\r\n\t\0\"\\")
+            );
+        }
+        other => panic!("expected Error, got {other:?}"),
+    }
+}
+
+#[test]
+fn rejects_missing_commas_in_all_lists() {
+    let cases = [
+        // param list
+        "contract C\n  action f(a: u64 b: u64)\n    by anyone\n    does\n      return\n",
+        // arg list
+        "contract C\n  action f(a: u64, b: u64)\n    by anyone\n    does\n      let x = g(a b)\n",
+        // event params
+        "contract C\n  event E(a: u64 b: u64)\n",
+        // error params
+        "contract C\n  error E(a: u64 b: u64)\n",
+        // entity seed list
+        "contract C\n  entity E\n    seed [\"cfg\" admin]\n    admin: Address\n",
+        // create field list
+        "contract C\n  resource R\n    a: u64\n    b: u64\n  action f()\n    by anyone\n    does\n      create R(a: 1 b: 2)\n",
+        // type args
+        "contract C\n  entity E\n    m: Map<Address u128>\n",
+    ];
+    for case in cases {
+        let err = parse_source(case).expect_err(&format!("expected E0100 for:\n{case}"));
+        assert_eq!(err.code, "E0100", "wrong code for:\n{case}");
+    }
+}
+
+#[test]
+fn allows_trailing_commas_in_lists() {
+    let src = "\
+contract C
+  event E(a: u64,)
+  resource R
+    a: u64
+    b: u64
+  action f(x: u64,)
+    by anyone
+    does
+      create R(a: x, b: 2,)
+";
+    parse_source(src).expect("trailing commas should remain valid");
+}
+
+#[test]
+fn rejects_invalid_or_out_of_range_decimals() {
+    let overflow = "\
+contract BadDec
+  entity State
+    amt: Amount<u128, decimals: 999>
+";
+    let err = parse_source(overflow).unwrap_err();
+    assert_eq!(err.code, "E0100");
+
+    let non_int = "\
+contract BadDec2
+  entity State
+    amt: Amount<u128, decimals: six>
+";
+    let err = parse_source(non_int).unwrap_err();
+    assert_eq!(err.code, "E0100");
+
+    let dup = "\
+contract BadDec3
+  entity State
+    amt: Amount<u128, decimals: 6, decimals: 8>
+";
+    let err = parse_source(dup).unwrap_err();
+    assert_eq!(err.code, "E0100");
+}
+
+#[test]
+fn retains_interfaces_and_upgradeable_in_ast() {
+    let src = "\
+interface TokenLike
+  view total_supply() -> u128
+  action transfer(to: Address, amt: u128) -> Bool
+
+contract Impl implements TokenLike
+  version 2
+  upgradeable by cfg.admin
+  entity Config
+    admin: Address
+  view total_supply() -> u128
+    return 0
+  action transfer(to: Address, amt: u128) -> Bool
+    by caller
+    does
+      return true
+";
+    let prog = parse_source(src).expect("should parse interface & upgradeable");
+    assert_eq!(prog.interfaces.len(), 1);
+    let iface = &prog.interfaces[0];
+    assert_eq!(iface.name, "TokenLike");
+    assert_eq!(iface.methods.len(), 2);
+    assert_eq!(iface.methods[0].name, "total_supply");
+    assert!(iface.methods[0].is_view);
+    assert_eq!(iface.methods[0].params.len(), 0);
+    assert_eq!(iface.methods[1].name, "transfer");
+    assert!(!iface.methods[1].is_view);
+    assert_eq!(iface.methods[1].params.len(), 2);
+
+    let contract = &prog.contracts[0];
+    assert_eq!(contract.implements, vec!["TokenLike"]);
+    assert!(matches!(
+        &contract.upgradeable,
+        Some(zork_syntax::ast::Expr::FieldAccess { field, .. }) if field == "admin"
+    ));
+}
+
+#[test]
+fn parses_else_if_chains() {
+    let src = "\
+contract Branchy
+  action classify(x: u64) -> u64
+    by anyone
+    does
+      if x == 0
+        return 10
+      else if x == 1
+        return 20
+      else if x == 2
+        return 30
+      else
+        return 40
+";
+    let prog = parse_source(src).expect("else if chain should parse");
+    let action = match &prog.contracts[0].items[0] {
+        zork_syntax::ast::ContractItem::Action(a) => a,
+        other => panic!("expected Action, got {other:?}"),
+    };
+    match &action.body[0] {
+        zork_syntax::ast::Stmt::If { else_body, .. } => {
+            assert_eq!(else_body.len(), 1);
+            match &else_body[0] {
+                zork_syntax::ast::Stmt::If { else_body: inner_else, .. } => {
+                    assert_eq!(inner_else.len(), 1);
+                    assert!(matches!(inner_else[0], zork_syntax::ast::Stmt::If { .. }));
+                }
+                other => panic!("expected nested Stmt::If, got {other:?}"),
+            }
+        }
+        other => panic!("expected Stmt::If, got {other:?}"),
+    }
+}
+
+#[test]
+fn parses_unary_minus_preserving_arrow_and_binary_minus() {
+    let src = "\
+contract SignedMath
+  action neg(a: i64, b: i64) -> i64
+    by anyone
+    does
+      let x = -1
+      let y = -a
+      let z = a - -b
+      return z + x - y
+";
+    let prog = parse_source(src).expect("unary minus should parse");
+    let action = match &prog.contracts[0].items[0] {
+        zork_syntax::ast::ContractItem::Action(a) => a,
+        other => panic!("expected Action, got {other:?}"),
+    };
+    assert!(action.ret_ty.as_ref().is_some_and(|t| t.name == "i64"));
+    assert_eq!(action.body.len(), 4);
+}
+
+#[test]
+fn parses_import_brace_syntax() {
+    let src = "\
+import std::{token, access}
+import std::math::{min, max,}
+import helpers
+
+contract Foo
+  version 1
+";
+    let prog = parse_source(src).expect("brace imports should parse");
+    assert_eq!(
+        prog.imports,
+        vec![
+            "std::token",
+            "std::access",
+            "std::math::min",
+            "std::math::max",
+            "helpers",
+        ]
+    );
+
+    let bad = "import std::{token access}\ncontract Foo\n  version 1\n";
+    assert_eq!(parse_source(bad).unwrap_err().code, "E0100");
+
+    let empty = "import std::{}\ncontract Foo\n  version 1\n";
+    assert_eq!(parse_source(empty).unwrap_err().code, "E0100");
+}
+
+#[test]
+fn allows_contextual_keywords_as_identifiers() {
+    let src = "\
+contract Contextual
+  version 1
+  entity State
+    seed [\"state\", role]
+    role: Address
+    version: u64
+    seed: u64
+    error: u64
+  action check_ctx(s: mut State, version: u64, role: Address, seed: u64, error: u64) -> u64
+    by role
+    does
+      s.version = version
+      s.role = role
+      s.seed = seed
+      s.error = error
+      return version + seed + error
+";
+    let prog = parse_source(src).expect("contextual keywords should work as identifiers");
+    assert_eq!(prog.contracts[0].version, Some(1));
+}
+
+#[test]
+fn parses_all_examples_and_std_zork_files() {
+    fn collect_zork_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        for entry in std::fs::read_dir(dir).expect("read_dir") {
+            let entry = entry.expect("entry");
+            let path = entry.path();
+            if path.is_dir() {
+                collect_zork_files(&path, out);
+            } else if path.extension().and_then(|e| e.to_str()) == Some("zork") {
+                out.push(path);
+            }
+        }
+    }
+
+    let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let root = manifest_dir.parent().unwrap().parent().unwrap();
+    let mut files = Vec::new();
+    collect_zork_files(&root.join("examples"), &mut files);
+    collect_zork_files(&root.join("std"), &mut files);
+    files.sort();
+    assert!(!files.is_empty(), "expected .zork files in examples/ and std/");
+
+    for path in files {
+        let src = std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
+        parse_source(&src)
+            .unwrap_or_else(|e| panic!("failed to parse {}: {}", path.display(), e.message));
+    }
+}

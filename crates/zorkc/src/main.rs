@@ -77,19 +77,221 @@ fn load_imports_recursive(
     }
 }
 
+fn print_usage() {
+    eprintln!("Usage:");
+    eprintln!("  zorkc check  <file.zork>");
+    eprintln!("  zorkc verify <file.zork>");
+    eprintln!(
+        "  zorkc build  <file.zork> [--target evm|solana|all] [--evm-version shanghai|cancun|osaka] [--emit-sbf] [-o <dir>]"
+    );
+    eprintln!("  zorkc fmt    <file.zork>");
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct BuildOptions<'a> {
+    target: &'a str,
+    out_dir: &'a str,
+    evm_cancun: bool,
+    emit_sbf: bool,
+}
+
+fn parse_build_args(args: &[String]) -> Result<BuildOptions<'_>, String> {
+    let mut target = "all";
+    let mut out_dir = "out";
+    let mut evm_cancun = false;
+    let mut emit_sbf = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--target" => {
+                let Some(val) = args.get(i + 1) else {
+                    return Err("missing value for '--target' (expected evm|solana|all)".to_string());
+                };
+                match val.as_str() {
+                    "evm" | "solana" | "all" => target = val.as_str(),
+                    other => {
+                        return Err(format!(
+                            "invalid --target '{other}' (expected evm, solana, or all)"
+                        ));
+                    }
+                }
+                i += 2;
+            }
+            "--evm-version" => {
+                let Some(val) = args.get(i + 1) else {
+                    return Err(
+                        "missing value for '--evm-version' (expected shanghai|cancun|osaka)"
+                            .to_string(),
+                    );
+                };
+                let lower = val.to_ascii_lowercase();
+                if !matches!(lower.as_str(), "shanghai" | "cancun" | "osaka") {
+                    return Err(format!(
+                        "invalid --evm-version '{val}' (expected shanghai, cancun, or osaka)"
+                    ));
+                }
+                let ver = zork_backend_evm::asm::EvmVersion::from_str_name(&lower);
+                evm_cancun = ver.uses_transient_guard();
+                i += 2;
+            }
+            "-o" => {
+                let Some(val) = args.get(i + 1) else {
+                    return Err("missing value for '-o' (expected output directory)".to_string());
+                };
+                out_dir = val.as_str();
+                i += 2;
+            }
+            "--emit-sbf" => {
+                emit_sbf = true;
+                i += 1;
+            }
+            other => {
+                return Err(format!("unknown option '{other}' for 'zorkc build'"));
+            }
+        }
+    }
+    if emit_sbf && target == "evm" {
+        return Err("--emit-sbf requires --target solana or --target all".to_string());
+    }
+    Ok(BuildOptions {
+        target,
+        out_dir,
+        evm_cancun,
+        emit_sbf,
+    })
+}
+
+fn find_sbf_tool(tool_name: &str) -> Option<PathBuf> {
+    if let Some(home) = env::var_os("HOME") {
+        let home_path = PathBuf::from(home);
+        let preferred = home_path
+            .join(".cache/solana/v1.57/platform-tools/llvm/bin")
+            .join(tool_name);
+        if preferred.is_file() {
+            return Some(preferred);
+        }
+        let solana_cache = home_path.join(".cache/solana");
+        if let Ok(entries) = fs::read_dir(&solana_cache) {
+            let mut candidates: Vec<PathBuf> = entries
+                .filter_map(|e| e.ok().map(|ent| ent.path()))
+                .map(|p| p.join("platform-tools/llvm/bin").join(tool_name))
+                .filter(|p| p.is_file())
+                .collect();
+            candidates.sort();
+            if let Some(found) = candidates.pop() {
+                return Some(found);
+            }
+        }
+    }
+    if let Some(path_var) = env::var_os("PATH") {
+        for dir in env::split_paths(&path_var) {
+            let candidate = dir.join(tool_name);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+fn compile_sbf_so(ll_path: &Path, so_path: &Path) -> Result<(), String> {
+    let llc = find_sbf_tool("llc").ok_or_else(|| {
+        "SBF 'llc' not found (install Solana platform-tools in ~/.cache/solana/)".to_string()
+    })?;
+    let lld = find_sbf_tool("ld.lld").ok_or_else(|| {
+        "SBF 'ld.lld' not found (install Solana platform-tools in ~/.cache/solana/)".to_string()
+    })?;
+
+    let stem = ll_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("contract");
+    let obj_path = env::temp_dir().join(format!("zorkc_{}_{}.o", stem, process::id()));
+    let ld_path = env::temp_dir().join(format!("zorkc_{}_{}_sbfv3.ld", stem, process::id()));
+    let sbfv3_ld = r#"PHDRS {
+  rodata PT_LOAD FLAGS(4);
+  text   PT_LOAD FLAGS(1);
+}
+SECTIONS {
+  . = 0x000000000;
+  .rodata : { *(.rodata*) } :rodata
+  . = 0x100000000;
+  .text   : { *(.text*) } :text
+  /DISCARD/ : { *(.dynamic) *(.comment) *(.eh_frame*) *(.note*) }
+}
+"#;
+    fs::write(&ld_path, sbfv3_ld)
+        .map_err(|e| format!("failed to write linker script {}: {e}", ld_path.display()))?;
+
+    let llc_out = process::Command::new(&llc)
+        .args(["-march=sbf", "-mcpu=v3", "-O2", "-filetype=obj"])
+        .arg(ll_path)
+        .arg("-o")
+        .arg(&obj_path)
+        .output()
+        .map_err(|e| format!("failed to invoke {}: {e}", llc.display()))?;
+    if !llc_out.status.success() {
+        let _ = fs::remove_file(&obj_path);
+        let _ = fs::remove_file(&ld_path);
+        return Err(format!(
+            "SBF llc failed:\n{}",
+            String::from_utf8_lossy(&llc_out.stderr)
+        ));
+    }
+
+    let lld_out = process::Command::new(&lld)
+        .args(["-z", "notext", "-shared", "-Bsymbolic", "-T"])
+        .arg(&ld_path)
+        .args(["-e", "entrypoint"])
+        .arg(&obj_path)
+        .arg("-o")
+        .arg(so_path)
+        .output()
+        .map_err(|e| format!("failed to invoke {}: {e}", lld.display()))?;
+    let _ = fs::remove_file(&obj_path);
+    let _ = fs::remove_file(&ld_path);
+    if !lld_out.status.success() {
+        return Err(format!(
+            "SBF ld.lld failed:\n{}",
+            String::from_utf8_lossy(&lld_out.stderr)
+        ));
+    }
+    Ok(())
+}
+
 fn main() {
     let args: Vec<String> = env::args().collect();
     if args.len() < 3 {
-        eprintln!("Usage:");
-        eprintln!("  zorkc check  <file.zork>");
-        eprintln!("  zorkc verify <file.zork>");
-        eprintln!("  zorkc build  <file.zork> [--target evm|solana|all] [-o <dir>]");
-        eprintln!("  zorkc fmt    <file.zork>");
+        print_usage();
         process::exit(1);
     }
 
     let cmd = args[1].as_str();
     let file = &args[2];
+    if !matches!(cmd, "check" | "verify" | "build" | "fmt") {
+        eprintln!("error: unknown command '{cmd}'");
+        print_usage();
+        process::exit(1);
+    }
+    if cmd != "build" && args.len() > 3 {
+        eprintln!(
+            "error: unexpected argument '{}' for 'zorkc {cmd}'",
+            args[3]
+        );
+        process::exit(1);
+    }
+    let build_opts = if cmd == "build" {
+        match parse_build_args(&args[3..]) {
+            Ok(opts) => Some(opts),
+            Err(err) => {
+                eprintln!("error: {err}");
+                process::exit(1);
+            }
+        }
+    } else {
+        None
+    };
+
     let source = match fs::read_to_string(file) {
         Ok(s) => s,
         Err(e) => {
@@ -106,7 +308,7 @@ fn main() {
     let mut program = match zork_syntax::parse_source(&source) {
         Ok(p) => p,
         Err(d) => {
-            eprintln!("{} [{}]: {} (bytes {}..{})", "error", d.code, d.message, d.span.start, d.span.end);
+            eprintln!("error [{}]: {} (bytes {}..{})", d.code, d.message, d.span.start, d.span.end);
             process::exit(1);
         }
     };
@@ -125,15 +327,16 @@ fn main() {
         }
     }
 
-    let modules = match zork_checker::check_program(&program) {
+    let modules_with_meta = match zork_checker::check_program_with_meta(&program) {
         Ok(m) => m,
         Err(diags) => {
             for d in diags {
-                eprintln!("{} [{}]: {} (bytes {}..{})", "error", d.code, d.message, d.span.start, d.span.end);
+                eprintln!("error [{}]: {} (bytes {}..{})", d.code, d.message, d.span.start, d.span.end);
             }
             process::exit(1);
         }
     };
+    let modules: Vec<_> = modules_with_meta.iter().map(|(m, _)| m).collect();
 
     match cmd {
         "check" => {
@@ -149,8 +352,8 @@ fn main() {
             }
         }
         "verify" => {
-            for m in &modules {
-                match zork_verify::verify_module(m) {
+            for (m, meta) in &modules_with_meta {
+                match zork_verify::verify_module_with_meta(m, meta) {
                     zork_verify::VerifyOutcome::Proved => {
                         println!("VERIFIED: {} ({} invariants proved with Z3)", m.name, m.invariants.len());
                     }
@@ -169,34 +372,20 @@ fn main() {
             }
         }
         "build" => {
-            let mut target = "all";
-            let mut out_dir = "out";
-            let mut evm_cancun = false;
-            let mut i = 3;
-            while i < args.len() {
-                match args[i].as_str() {
-                    "--target" if i + 1 < args.len() => {
-                        target = args[i + 1].as_str();
-                        i += 2;
-                    }
-                    "--evm-version" if i + 1 < args.len() => {
-                        let ver = zork_backend_evm::asm::EvmVersion::from_str_name(&args[i + 1]);
-                        evm_cancun = ver.uses_transient_guard();
-                        i += 2;
-                    }
-                    "-o" if i + 1 < args.len() => {
-                        out_dir = args[i + 1].as_str();
-                        i += 2;
-                    }
-                    _ => i += 1,
-                }
+            let opts = build_opts.expect("build options parsed");
+            let target = opts.target;
+            let out_dir = opts.out_dir;
+            let evm_cancun = opts.evm_cancun;
+            let emit_sbf = opts.emit_sbf;
+            if let Err(e) = fs::create_dir_all(out_dir) {
+                eprintln!("error: failed to create output directory '{out_dir}': {e}");
+                process::exit(1);
             }
-            fs::create_dir_all(out_dir).expect("failed to create output directory");
             for (idx, m) in modules.iter().enumerate() {
                 let stem = m.name.to_lowercase();
                 if target == "evm" || target == "all" {
                     let mir = zork_checker::lower_mir::lower_contract_to_mir(&program.contracts[idx]);
-                    let yul = zork_backend_evm::emit_yul_from_mir(&mir);
+                    let yul = zork_backend_evm::emit_yul_from_mir_with_options(&mir, evm_cancun);
                     let abi = zork_backend_evm::emit_abi_json_from_mir(&mir);
                     let hex = zork_backend_evm::asm::assemble_mir_to_evm_hex_with_options(&mir, evm_cancun);
                     let yul_path = Path::new(out_dir).join(format!("{stem}.yul"));
@@ -219,10 +408,25 @@ fn main() {
                     let ll = zork_backend_solana::emit_llvm_ir_from_mir(&mir);
                     let idl = zork_backend_solana::emit_idl_json_from_mir(&mir);
                     let sbf_rs = zork_backend_solana::emit_sbf_rust_crate(&mir);
-                    fs::write(Path::new(out_dir).join(format!("{stem}.ll")), ll).unwrap();
+                    let ll_path = Path::new(out_dir).join(format!("{stem}.ll"));
+                    fs::write(&ll_path, ll).unwrap();
                     fs::write(Path::new(out_dir).join(format!("{stem}.idl.json")), idl).unwrap();
                     fs::write(Path::new(out_dir).join(format!("{stem}.rs")), sbf_rs).unwrap();
                     println!("SOLANA: {}/{}.ll + {}.idl.json + {}.rs (MIR)", out_dir, stem, stem, stem);
+                    if emit_sbf {
+                        let v3_ll = zork_backend_solana::emit_llvm_ir_sbf_v3_from_mir(&mir);
+                        let v3_ll_path =
+                            env::temp_dir().join(format!("zorkc_{}_{}_v3.ll", stem, process::id()));
+                        fs::write(&v3_ll_path, v3_ll).unwrap();
+                        let so_path = Path::new(out_dir).join(format!("{stem}.so"));
+                        let res = compile_sbf_so(&v3_ll_path, &so_path);
+                        let _ = fs::remove_file(&v3_ll_path);
+                        if let Err(e) = res {
+                            eprintln!("error: {e}");
+                            process::exit(1);
+                        }
+                        println!("SOLANA: {}/{}.so (SBPF v3 ELF)", out_dir, stem);
+                    }
                 }
             }
         }
@@ -230,5 +434,68 @@ fn main() {
             eprintln!("error: unknown command '{other}'");
             process::exit(1);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn s(items: &[&str]) -> Vec<String> {
+        items.iter().map(|x| (*x).to_string()).collect()
+    }
+
+    #[test]
+    fn parses_valid_build_flags() {
+        assert_eq!(
+            parse_build_args(&[]).unwrap(),
+            BuildOptions {
+                target: "all",
+                out_dir: "out",
+                evm_cancun: false,
+                emit_sbf: false,
+            }
+        );
+        assert_eq!(
+            parse_build_args(&s(&["--target", "evm", "--evm-version", "cancun", "-o", "dist"]))
+                .unwrap(),
+            BuildOptions {
+                target: "evm",
+                out_dir: "dist",
+                evm_cancun: true,
+                emit_sbf: false,
+            }
+        );
+        assert_eq!(
+            parse_build_args(&s(&["--target", "solana", "--emit-sbf"])).unwrap(),
+            BuildOptions {
+                target: "solana",
+                out_dir: "out",
+                evm_cancun: false,
+                emit_sbf: true,
+            }
+        );
+        assert!(
+            !parse_build_args(&s(&["--evm-version", "Shanghai"]))
+                .unwrap()
+                .evm_cancun
+        );
+        assert!(
+            parse_build_args(&s(&["--evm-version", "osaka"]))
+                .unwrap()
+                .evm_cancun
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_or_unknown_build_flags() {
+        assert!(parse_build_args(&s(&["--target", "wasm"])).is_err());
+        assert!(parse_build_args(&s(&["--target"])).is_err());
+        assert!(parse_build_args(&s(&["--evm-version", "london"])).is_err());
+        assert!(parse_build_args(&s(&["--evm-version"])).is_err());
+        assert!(parse_build_args(&s(&["-o"])).is_err());
+        assert!(parse_build_args(&s(&["--unknown-flag"])).is_err());
+        assert!(parse_build_args(&s(&["extra-positional"])).is_err());
+        assert!(parse_build_args(&s(&["--target", "evm", "--emit-sbf"])).is_err());
     }
 }

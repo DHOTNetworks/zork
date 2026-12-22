@@ -3,18 +3,37 @@ use zork_diagnostics::Span;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Program {
     pub imports: Vec<String>,
+    pub interfaces: Vec<InterfaceDecl>,
     pub contracts: Vec<Contract>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InterfaceDecl {
+    pub name: String,
+    pub methods: Vec<InterfaceMethod>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InterfaceMethod {
+    pub name: String,
+    pub is_view: bool,
+    pub params: Vec<Param>,
+    pub ret_ty: Option<TypeExpr>,
+    pub span: Span,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Contract {
     pub name: String,
     pub version: Option<u64>,
+    pub upgradeable: Option<Expr>,
     pub implements: Vec<String>,
     pub items: Vec<ContractItem>,
     pub span: Span,
 }
 
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ContractItem {
     Const(ConstDecl),

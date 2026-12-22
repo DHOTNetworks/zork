@@ -1,0 +1,159 @@
+contract ProdAmm
+  version 1
+
+  const BPS_DENOM: u128 = 10000
+
+  resource TokenBalance
+    owner: Address
+    amount: Amount<u128, decimals: 6>
+
+  entity Pool
+    admin: Address
+    paused: Bool = false
+    reserve_a: Amount<u128, decimals: 6> = 0
+    reserve_b: Amount<u128, decimals: 6> = 0
+    total_lp: u128 = 0
+    fee_bps: u128 = 30
+    lp: Dict<Address, u128>
+
+  event LiquidityAdded(provider: indexed Address, amt_a: Amount<u128, decimals: 6>, amt_b: Amount<u128, decimals: 6>, minted: u128)
+  event LiquidityRemoved(provider: indexed Address, amt_a: Amount<u128, decimals: 6>, amt_b: Amount<u128, decimals: 6>, burned: u128)
+  event Swapped(trader: indexed Address, amt_in: Amount<u128, decimals: 6>, amt_out: Amount<u128, decimals: 6>)
+  event PauseChanged(paused: Bool)
+  event Minted(to: indexed Address, amount: Amount<u128, decimals: 6>)
+
+  invariant fee_bounded
+    pool.fee_bps <= 500
+
+  invariant reserve_a_non_negative
+    pool.reserve_a >= 0
+
+  invariant reserve_b_non_negative
+    pool.reserve_b >= 0
+
+  helper quote_swap(amt_in: u128, r_in: u128, r_out: u128, fee_bps: u128) -> u128
+    let dx_net = (amt_in * (10000 - fee_bps)) / 10000
+    let num = dx_net * r_out
+    let den = r_in + dx_net
+    if den == 0
+      return 0
+    else
+      return num / den
+
+  init(pool: mut Pool, admin: Address, fee_bps: u128)
+    requires admin != 0
+    requires fee_bps <= 500
+    does
+      pool.admin = admin
+      pool.paused = false
+      pool.reserve_a = 0
+      pool.reserve_b = 0
+      pool.total_lp = 0
+      pool.fee_bps = fee_bps
+
+  action mint_tokens(pool: Pool, vault: mut TokenBalance, recipient: Address, amount: Amount<u128, decimals: 6>)
+    by pool.admin
+    requires recipient != 0
+    requires amount > 0
+    does
+      vault.owner = recipient
+      mint amount to vault
+    emits Minted(recipient, amount)
+
+  action add_liquidity(pool: mut Pool, user_a: mut TokenBalance, user_b: mut TokenBalance, pool_a: mut TokenBalance, pool_b: mut TokenBalance, amt_a: Amount<u128, decimals: 6>, amt_b: Amount<u128, decimals: 6>)
+    by caller
+    requires not pool.paused
+    requires amt_a > 0
+    requires amt_b > 0
+    requires user_a.amount >= amt_a
+    requires user_b.amount >= amt_b
+    does
+      let mut minted = amt_a
+      if pool.total_lp == 0
+        minted = amt_a + amt_b
+      else
+        let share_a = (amt_a * pool.total_lp) / pool.reserve_a
+        let share_b = (amt_b * pool.total_lp) / pool.reserve_b
+        if share_a < share_b
+          minted = share_a
+        else
+          minted = share_b
+      pool.reserve_a = pool.reserve_a + amt_a
+      pool.reserve_b = pool.reserve_b + amt_b
+      pool.total_lp = pool.total_lp + minted
+      pool.lp[caller] = pool.lp[caller] + minted
+      transfer amt_a from user_a to pool_a
+      transfer amt_b from user_b to pool_b
+    emits LiquidityAdded(caller, amt_a, amt_b, minted)
+
+  action remove_liquidity(pool: mut Pool, user_a: mut TokenBalance, user_b: mut TokenBalance, pool_a: mut TokenBalance, pool_b: mut TokenBalance, lp_amt: u128)
+    by caller
+    requires not pool.paused
+    requires lp_amt > 0
+    requires pool.total_lp > 0
+    requires pool.lp[caller] >= lp_amt
+    does
+      let out_a = (lp_amt * pool.reserve_a) / pool.total_lp
+      let out_b = (lp_amt * pool.reserve_b) / pool.total_lp
+      pool.lp[caller] = pool.lp[caller] - lp_amt
+      pool.total_lp = pool.total_lp - lp_amt
+      pool.reserve_a = pool.reserve_a - out_a
+      pool.reserve_b = pool.reserve_b - out_b
+      transfer out_a from pool_a to user_a
+      transfer out_b from pool_b to user_b
+    emits LiquidityRemoved(caller, out_a, out_b, lp_amt)
+
+  action swap_a_for_b(pool: mut Pool, user_a: mut TokenBalance, user_b: mut TokenBalance, pool_a: mut TokenBalance, pool_b: mut TokenBalance, amt_in: Amount<u128, decimals: 6>, min_out: Amount<u128, decimals: 6>)
+    by caller
+    requires not pool.paused
+    requires amt_in > 0
+    requires pool.reserve_a > 0
+    requires pool.reserve_b > 0
+    requires user_a.amount >= amt_in
+    does
+      let out_b = quote_swap(amt_in, pool.reserve_a, pool.reserve_b, pool.fee_bps)
+      if out_b < min_out
+        fail("slippage exceeded")
+      pool.reserve_a = pool.reserve_a + amt_in
+      pool.reserve_b = pool.reserve_b - out_b
+      transfer amt_in from user_a to pool_a
+      transfer out_b from pool_b to user_b
+    emits Swapped(caller, amt_in, out_b)
+
+  action swap_b_for_a(pool: mut Pool, user_a: mut TokenBalance, user_b: mut TokenBalance, pool_a: mut TokenBalance, pool_b: mut TokenBalance, amt_in: Amount<u128, decimals: 6>, min_out: Amount<u128, decimals: 6>)
+    by caller
+    requires not pool.paused
+    requires amt_in > 0
+    requires pool.reserve_a > 0
+    requires pool.reserve_b > 0
+    requires user_b.amount >= amt_in
+    does
+      let out_a = quote_swap(amt_in, pool.reserve_b, pool.reserve_a, pool.fee_bps)
+      if out_a < min_out
+        fail("slippage exceeded")
+      pool.reserve_b = pool.reserve_b + amt_in
+      pool.reserve_a = pool.reserve_a - out_a
+      transfer amt_in from user_b to pool_b
+      transfer out_a from pool_a to user_a
+    emits Swapped(caller, amt_in, out_a)
+
+  action pause(pool: mut Pool)
+    by pool.admin
+    does
+      pool.paused = true
+    emits PauseChanged(true)
+
+  action unpause(pool: mut Pool)
+    by pool.admin
+    does
+      pool.paused = false
+    emits PauseChanged(false)
+
+  view quote_a_for_b(pool: Pool, amt_in: u128) -> u128
+    return quote_swap(amt_in, pool.reserve_a, pool.reserve_b, pool.fee_bps)
+
+  view lp_of(pool: Pool, provider: Address) -> u128
+    return pool.lp[provider]
+
+  view vault_balance(vault: TokenBalance) -> Amount<u128, decimals: 6>
+    return vault.amount

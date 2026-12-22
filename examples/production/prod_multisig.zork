@@ -1,0 +1,135 @@
+contract ProdMultisig
+  version 1
+
+  entity Council
+    admin: Address
+    owner_count: u64 = 0
+    threshold: u64 = 1
+    delay: u64 = 60
+    owners: Dict<Address, Bool>
+
+  entity TxProposal
+    id: u64 = 0
+    approvals: u64 = 0
+    eta: u64 = 0
+    queued: Bool = false
+    executed: Bool = false
+    canceled: Bool = false
+    approved_by: Dict<Address, Bool>
+
+  event OwnerAdded(owner_addr: indexed Address)
+  event OwnerRemoved(owner_addr: indexed Address)
+  event ThresholdUpdated(threshold: u64)
+  event TxSubmitted(id: indexed u64)
+  event TxApproved(id: indexed u64, approver: indexed Address)
+  event TxRevoked(id: indexed u64, approver: indexed Address)
+  event TxQueued(id: indexed u64, eta: u64)
+  event TxExecuted(id: indexed u64)
+
+  invariant threshold_positive
+    council.threshold >= 1
+
+  invariant threshold_lte_owners
+    council.threshold <= council.owner_count
+
+  init(council: mut Council, admin: Address, owner_count: u64, threshold: u64, delay: u64)
+    requires admin != 0
+    requires threshold >= 1
+    requires owner_count >= threshold
+    does
+      council.admin = admin
+      council.owner_count = owner_count
+      council.threshold = threshold
+      council.delay = delay
+      council.owners[admin] = true
+
+  action add_owner(council: mut Council, new_owner: Address)
+    by council.admin
+    requires new_owner != 0
+    requires not council.owners[new_owner]
+    does
+      council.owners[new_owner] = true
+      council.owner_count = council.owner_count + 1
+    ensures council.threshold <= council.owner_count
+    emits OwnerAdded(new_owner)
+
+  action remove_owner(council: mut Council, old_owner: Address)
+    by council.admin
+    requires council.owners[old_owner]
+    requires council.owner_count > council.threshold
+    does
+      council.owners[old_owner] = false
+      council.owner_count = council.owner_count - 1
+    ensures council.threshold <= council.owner_count
+    emits OwnerRemoved(old_owner)
+
+  action set_threshold(council: mut Council, new_t: u64)
+    by council.admin
+    requires new_t >= 1
+    requires new_t <= council.owner_count
+    does
+      council.threshold = new_t
+    ensures council.threshold >= 1
+    ensures council.threshold <= council.owner_count
+    emits ThresholdUpdated(new_t)
+
+  action submit_tx(council: Council, tx: mut TxProposal, id: u64)
+    by caller
+    requires council.owners[caller]
+    requires id > 0
+    does
+      tx.id = id
+      tx.approvals = 0
+      tx.eta = 0
+      tx.queued = false
+      tx.executed = false
+      tx.canceled = false
+    emits TxSubmitted(id)
+
+  action approve_tx(council: Council, tx: mut TxProposal)
+    by caller
+    requires council.owners[caller]
+    requires not tx.executed
+    requires not tx.canceled
+    requires not tx.approved_by[caller]
+    does
+      tx.approved_by[caller] = true
+      tx.approvals = tx.approvals + 1
+    emits TxApproved(tx.id, caller)
+
+  action revoke_tx(council: Council, tx: mut TxProposal)
+    by caller
+    requires council.owners[caller]
+    requires not tx.executed
+    requires tx.approved_by[caller]
+    requires tx.approvals > 0
+    does
+      tx.approved_by[caller] = false
+      tx.approvals = tx.approvals - 1
+    emits TxRevoked(tx.id, caller)
+
+  action queue_tx(council: Council, tx: mut TxProposal, eta: u64)
+    by caller
+    requires council.owners[caller]
+    requires not tx.queued
+    requires not tx.executed
+    requires tx.approvals >= council.threshold
+    requires eta >= timestamp + council.delay
+    does
+      tx.eta = eta
+      tx.queued = true
+    emits TxQueued(tx.id, eta)
+
+  action execute_tx(council: Council, tx: mut TxProposal)
+    by caller
+    requires council.owners[caller]
+    requires tx.queued
+    requires not tx.executed
+    requires not tx.canceled
+    requires timestamp >= tx.eta
+    does
+      tx.executed = true
+    emits TxExecuted(tx.id)
+
+  view get_approvals(tx: TxProposal) -> u64
+    return tx.approvals

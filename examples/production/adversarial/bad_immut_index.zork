@@ -1,0 +1,8 @@
+contract BadImmutIndex
+  entity Ledger
+    balances: Dict<Address, u128>
+
+  action write(ledger: Ledger, who: Address, amt: u128)
+    by anyone
+    does
+      ledger.balances[who] = amt

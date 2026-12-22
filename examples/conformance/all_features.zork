@@ -1,0 +1,288 @@
+import std::math
+import helpers
+
+interface IConformance
+  view get_total(cfg: Config) -> u128
+
+contract AllFeaturesConformance implements IConformance
+  version 3
+  upgradeable by config.admin
+
+  const BPS_DENOM: u128 = 10000
+  const MAX_FEE_BPS: u128 = 1000
+  const MAGIC_HEX: u64 = 0xdeadbeef
+
+  role Admin = config.admin
+  role Keeper = config.keeper
+
+  enum Status
+    Open
+    Paused
+    Closed
+
+  struct Pair
+    left: u128 = 0
+    right: u128 = 0
+
+  resource TokenBalance
+    owner: Address
+    amount: Amount<u128, decimals: 6>
+
+  resource CustomVault
+    owner: Address
+    balance: Amount<u128, decimals: 6>
+
+  resource Ticket
+    owner: Address
+    id: u64
+
+  entity Config
+    seed ["config", admin]
+    admin: Address
+    keeper: Address
+    paused: Bool = false
+    fee_bps: u128 = 50
+    limit: u128 = 1000
+    total_deposited: Amount<u128, decimals: 6> = 0
+    ops_count: u64 = 0
+    interval: u64 = 60
+    active: Bool = true
+    ratio_flag: Bool = false
+    note: u128 = 0
+    max_u8: u8 = 0
+    max_u16: u16 = 0
+    max_u32: u32 = 0
+    big_u256: u256 = 0
+
+  entity Ledger
+    scores: Dict<Address, u128>
+    flags: Map<Address, Bool>
+    labels: Dict<String, u128>
+    matrix: Dict<Address, Dict<u64, u128>>
+    slots: Array<u128, 4>
+    members: List<Address>
+
+  entity Subscription
+    payer: Address
+    interval: u64 = 60
+    active: Bool = true
+    charges: u64 = 0
+
+  event Ping()
+  event Deposited(user: indexed Address, vault_id: indexed u64, amount: Amount<u128, decimals: 6>)
+  event NoteLogged(user: indexed Address, label: String, value: u128)
+  event FeeApplied(gross: u128, fee: u128, net: u128)
+  event ResourceMoved(from: indexed Address, to: indexed Address, amount: Amount<u128, decimals: 6>)
+  event TicketCreated(holder: indexed Address)
+  event TicketBurned(holder: indexed Address)
+  event ExternalPinged(caller: Address)
+  event AdminFlagSet(admin: indexed Address, flag: Bool)
+
+  error ZeroAmount("amount must be positive")
+  error Unauthorized(caller: Address)
+
+  invariant supply_non_negative
+    config.total_deposited >= 0
+
+  invariant fee_bounded
+    config.fee_bps <= 1000
+
+  invariant limit_positive
+    config.limit >= 1
+
+  helper compute_fee(amount: u128, bps: u128) -> u128
+    let prod = amount * bps
+    let fee = prod / 10000
+    return fee
+
+  init(config: mut Config, admin: Address, keeper: Address, limit: u128)
+    requires limit > 0
+    does
+      config.admin = admin
+      config.keeper = keeper
+      config.limit = limit
+      config.paused = false
+
+  action ping()
+    by anyone
+    does
+      return
+    emits Ping()
+
+  action test_arith_ops(cfg: mut Config, a: u128, b: u128) -> u128
+    by anyone
+    requires b > 0
+    requires not cfg.paused
+    does
+      let sum = a + b
+      let diff = sum - b
+      let prod = diff * 2
+      let quot = prod / 2
+      let rem = quot % b
+      let eq_v = a == b
+      let ne_v = a != b
+      let lt_v = a < b
+      let le_v = a <= b
+      let gt_v = a > b
+      let ge_v = a >= b
+      let and_v = eq_v and ge_v
+      let or_v = ne_v or lt_v
+      cfg.ratio_flag = or_v
+      cfg.note = rem
+      let fee = compute_fee(a, cfg.fee_bps)
+      cfg.total_deposited = fee
+      return fee
+    emits FeeApplied(a, cfg.total_deposited, diff)
+
+  action test_direct_assign(cfg: mut Config)
+    by caller
+    requires not cfg.paused
+    does
+      cfg.ops_count = cfg.ops_count + 1
+      cfg.big_u256 = 0x123456789abcdef0123456789abcdef0
+    emits AdminFlagSet(caller, cfg.paused)
+
+  action test_mut_local(cfg: mut Config, x: u128) -> u128
+    by caller
+    does
+      let mut acc = x
+      acc = x + 10
+      cfg.note = acc
+      return acc
+
+  action test_small_ints(cfg: mut Config, a: u8, b: u16, c: u32, d: u256)
+    by cfg.admin
+    requires a > 0 and b > 0
+    requires c >= 1
+    does
+      cfg.max_u8 = a
+      cfg.max_u16 = b
+      cfg.max_u32 = c
+      cfg.big_u256 = d
+    emits AdminFlagSet(caller, true)
+
+  action test_owner_auth(cfg: mut Config, flag: Bool)
+    by owner
+    does
+      cfg.paused = flag
+    emits AdminFlagSet(caller, flag)
+
+  action test_owner_param(cfg: mut Config, owner: Address)
+    by owner
+    does
+      cfg.admin = owner
+    emits AdminFlagSet(owner, false)
+
+  action test_field_auth_and_note(cfg: mut Config, val: u128)
+    by cfg.admin
+    requires val != 0
+    does
+      cfg.note = val
+    emits NoteLogged(caller, "admin_note", val)
+
+  action deposit_tokens(cfg: mut Config, vault: mut TokenBalance, amount: Amount<u128, decimals: 6>)
+    by cfg.admin
+    requires not cfg.paused
+    requires amount > 0
+    does
+      let next_total = cfg.total_deposited + amount
+      cfg.total_deposited = next_total
+      mint amount to vault
+    ensures cfg.total_deposited >= old(cfg.total_deposited)
+    emits Deposited(caller, vault, amount)
+
+  action transfer_tokens(cfg: mut Config, src: mut TokenBalance, dst: mut TokenBalance, amount: Amount<u128, decimals: 6>)
+    by src.owner
+    requires not cfg.paused
+    requires amount > 0
+    requires src.amount >= amount
+    does
+      let next_ops = cfg.ops_count + 1
+      cfg.ops_count = next_ops
+      transfer amount from src to dst
+    emits ResourceMoved(src, dst, amount)
+
+  action burn_tokens(cfg: mut Config, vault: mut TokenBalance, amount: Amount<u128, decimals: 6>)
+    by cfg.admin
+    requires amount > 0
+    requires vault.amount >= amount
+    does
+      let next_total = cfg.total_deposited - amount
+      cfg.total_deposited = next_total
+      burn amount from vault
+    emits ResourceMoved(vault, caller, amount)
+
+  action custom_balance_ops(src: mut CustomVault, dst: mut CustomVault, amount: Amount<u128, decimals: 6>)
+    by src.owner
+    requires amount > 0
+    does
+      mint amount to src
+      burn amount from src
+      transfer amount from src to dst
+    emits ResourceMoved(src, dst, amount)
+
+  action test_dicts_and_arrays(ledger: mut Ledger, user: Address, slot_idx: u64, val: u128)
+    by caller
+    requires slot_idx < 4
+    does
+      ledger.scores[user] = val
+      ledger.flags[user] = true
+      ledger.labels["alpha"] = val
+      ledger.matrix[user][slot_idx] = val
+      ledger.slots[slot_idx] = val
+    emits NoteLogged(user, "dict_set", val)
+
+  action test_dict_literal(ledger: mut Ledger, a: Address, b: Address)
+    by caller
+    does
+      ledger.scores = { a: 100, b: 200 }
+    emits Ping()
+
+  action test_automated(sub: mut Subscription)
+    by anyone
+    automated every sub.interval when sub.active
+    does
+      let next_c = sub.charges + 1
+      sub.charges = next_c
+    emits Ping()
+
+  action test_lifecycle_and_call(ticket: mut Ticket, amount: u128)
+    by caller
+    does
+      create Ticket(owner: caller, id: amount)
+      destroy ticket
+      call external_hook(caller, amount)
+    emits TicketCreated(caller)
+    emits TicketBurned(caller)
+    emits ExternalPinged(caller)
+
+  action test_set_resource_owner(bal: mut TokenBalance, new_owner: Address)
+    by caller
+    does
+      bal.owner = new_owner
+    emits Ping()
+
+  action test_set_sub(sub: mut Subscription, payer: Address, interval: u64, active: Bool)
+    by caller
+    does
+      sub.payer = payer
+      sub.interval = interval
+      sub.active = active
+    emits Ping()
+
+  view get_total(cfg: Config) -> u128
+    return cfg.total_deposited
+
+  view get_score(ledger: Ledger, user: Address) -> u128
+    return ledger.scores[user]
+
+  view get_slot(ledger: Ledger, idx: u64) -> u128
+    return ledger.slots[idx]
+
+  view compute_double(x: u128) -> u128
+    let d = lib_double(x)
+    return d
+
+  view check_fee_within_limit(cfg: Config, fee: u128) -> Bool
+    let ok = fee <= cfg.limit
+    return ok

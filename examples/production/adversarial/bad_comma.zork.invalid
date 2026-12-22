@@ -1,0 +1,8 @@
+contract BadComma
+  entity S
+    x: u64 = 0
+
+  action f(s: mut S a: u64)
+    by anyone
+    does
+      s.x = a

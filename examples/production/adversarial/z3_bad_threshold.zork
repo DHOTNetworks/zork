@@ -1,0 +1,22 @@
+contract Z3BadThreshold
+  entity Council
+    admin: Address
+    owner_count: u64 = 3
+    threshold: u64 = 2
+
+  invariant threshold_lte_owners
+    council.threshold <= council.owner_count
+
+  init(council: mut Council, admin: Address, owner_count: u64, threshold: u64)
+    requires threshold >= 1
+    requires owner_count >= threshold
+    does
+      council.admin = admin
+      council.owner_count = owner_count
+      council.threshold = threshold
+
+  action set_threshold(council: mut Council, new_t: u64)
+    by council.admin
+    requires new_t >= 1
+    does
+      council.threshold = new_t

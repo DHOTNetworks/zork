@@ -1,0 +1,115 @@
+contract ProdToken
+  version 1
+
+  resource TokenBalance
+    owner: Address
+    amount: Amount<u128, decimals: 6>
+
+  entity TokenConfig
+    admin: Address
+    paused: Bool = false
+    total_supply: Amount<u128, decimals: 6> = 0
+    max_supply: Amount<u128, decimals: 6> = 1000000
+
+  entity Ledger
+    balances: Dict<Address, Amount<u128, decimals: 6>>
+    allowances: Dict<Address, Dict<Address, Amount<u128, decimals: 6>>>
+
+  event Minted(to: indexed Address, amount: Amount<u128, decimals: 6>)
+  event Burned(from: indexed Address, amount: Amount<u128, decimals: 6>)
+  event Transferred(from: indexed Address, to: indexed Address, amount: Amount<u128, decimals: 6>)
+  event Approved(owner: indexed Address, spender: indexed Address, amount: Amount<u128, decimals: 6>)
+  event PauseChanged(paused: Bool)
+
+  invariant supply_non_negative
+    cfg.total_supply >= 0
+
+  invariant supply_capped
+    cfg.total_supply <= cfg.max_supply
+
+  init(cfg: mut TokenConfig, admin: Address, max_supply: Amount<u128, decimals: 6>)
+    requires max_supply > 0
+    does
+      cfg.admin = admin
+      cfg.paused = false
+      cfg.total_supply = 0
+      cfg.max_supply = max_supply
+
+  action mint(cfg: mut TokenConfig, ledger: mut Ledger, recipient: Address, amount: Amount<u128, decimals: 6>)
+    by cfg.admin
+    requires not cfg.paused
+    requires amount > 0
+    requires recipient != 0
+    requires cfg.total_supply + amount <= cfg.max_supply
+    does
+      cfg.total_supply = cfg.total_supply + amount
+      ledger.balances[recipient] = ledger.balances[recipient] + amount
+    ensures cfg.total_supply >= old(cfg.total_supply)
+    ensures cfg.total_supply <= cfg.max_supply
+    emits Minted(recipient, amount)
+
+  action burn(cfg: mut TokenConfig, ledger: mut Ledger, amount: Amount<u128, decimals: 6>)
+    by caller
+    requires not cfg.paused
+    requires amount > 0
+    requires ledger.balances[caller] >= amount
+    requires cfg.total_supply >= amount
+    does
+      ledger.balances[caller] = ledger.balances[caller] - amount
+      cfg.total_supply = cfg.total_supply - amount
+    ensures cfg.total_supply <= old(cfg.total_supply)
+    emits Burned(caller, amount)
+
+  action transfer(cfg: mut TokenConfig, ledger: mut Ledger, recipient: Address, amount: Amount<u128, decimals: 6>)
+    by caller
+    requires not cfg.paused
+    requires amount > 0
+    requires recipient != 0
+    requires ledger.balances[caller] >= amount
+    does
+      ledger.balances[caller] = ledger.balances[caller] - amount
+      ledger.balances[recipient] = ledger.balances[recipient] + amount
+    emits Transferred(caller, recipient, amount)
+
+  action approve(cfg: mut TokenConfig, ledger: mut Ledger, spender: Address, amount: Amount<u128, decimals: 6>)
+    by caller
+    requires not cfg.paused
+    requires spender != 0
+    does
+      ledger.allowances[caller][spender] = amount
+    emits Approved(caller, spender, amount)
+
+  action transfer_from(cfg: mut TokenConfig, ledger: mut Ledger, sender: Address, recipient: Address, amount: Amount<u128, decimals: 6>)
+    by caller
+    requires not cfg.paused
+    requires amount > 0
+    requires sender != 0
+    requires recipient != 0
+    requires ledger.allowances[sender][caller] >= amount
+    requires ledger.balances[sender] >= amount
+    does
+      ledger.allowances[sender][caller] = ledger.allowances[sender][caller] - amount
+      ledger.balances[sender] = ledger.balances[sender] - amount
+      ledger.balances[recipient] = ledger.balances[recipient] + amount
+    emits Transferred(sender, recipient, amount)
+
+  action pause(cfg: mut TokenConfig)
+    by cfg.admin
+    does
+      cfg.paused = true
+    emits PauseChanged(true)
+
+  action unpause(cfg: mut TokenConfig)
+    by cfg.admin
+    does
+      cfg.paused = false
+    emits PauseChanged(false)
+
+  view balance_of(ledger: Ledger, account: Address) -> Amount<u128, decimals: 6>
+    return ledger.balances[account]
+
+  view allowance_of(ledger: Ledger, owner_addr: Address, spender: Address) -> Amount<u128, decimals: 6>
+    return ledger.allowances[owner_addr][spender]
+
+  view get_supply(cfg: TokenConfig) -> Amount<u128, decimals: 6>
+    return cfg.total_supply

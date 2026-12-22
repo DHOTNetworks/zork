@@ -1,8 +1,12 @@
 [package]
 name = "zork-checker"
+description = "Type checker, Web3 safety rules (E0201-E0209), and MIR lowering for the Zork compiler"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
 
 [dependencies]
 zork-diagnostics.workspace = true

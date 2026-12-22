@@ -1,8 +1,12 @@
 [package]
 name = "zork-lsp"
+description = "Zero-dependency Language Server Protocol (LSP) server for Zork smart contracts"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
 
 [[bin]]
 name = "zork-lsp"

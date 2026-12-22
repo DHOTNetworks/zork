@@ -1,8 +1,12 @@
 [package]
 name = "zork-backend-evm"
+description = "Direct EVM bytecode assembler (Shanghai/Cancun/Osaka), Yul emitter, and Keccak-256 ABI generator for Zork"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
 
 [dependencies]
 zork-ir.workspace = true

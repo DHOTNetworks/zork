@@ -5,9 +5,10 @@
 //! - Autocomplete (`std::` imports, keywords, types, clauses) on `textDocument/completion`
 //! - Hover docs for core Zork concepts on `textDocument/hover`
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 #[allow(unused_imports)]
 use std::io::{self, BufRead, Read, Write};
+use std::path::{Path, PathBuf};
 
 pub fn offset_to_line_col(text: &str, offset: usize) -> (usize, usize) {
     let clamped = offset.min(text.len());
@@ -27,7 +28,96 @@ pub fn offset_to_line_col(text: &str, offset: usize) -> (usize, usize) {
     (line, col)
 }
 
+fn uri_to_path(uri: &str) -> Option<PathBuf> {
+    let raw = uri.strip_prefix("file://")?;
+    let raw = raw.strip_prefix("localhost").unwrap_or(raw);
+    if raw.is_empty() {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(raw.len());
+    let raw_bytes = raw.as_bytes();
+    let mut i = 0;
+    while i < raw_bytes.len() {
+        if raw_bytes[i] == b'%' && i + 2 < raw_bytes.len() {
+            if let Ok(hex) = std::str::from_utf8(&raw_bytes[i + 1..i + 3]) {
+                if let Ok(val) = u8::from_str_radix(hex, 16) {
+                    bytes.push(val);
+                    i += 3;
+                    continue;
+                }
+            }
+        }
+        bytes.push(raw_bytes[i]);
+        i += 1;
+    }
+    let decoded = String::from_utf8(bytes).ok()?;
+    Some(PathBuf::from(decoded))
+}
+
+fn resolve_import_path(imp: &str, base_file: &Path) -> Option<PathBuf> {
+    let rel = imp.replace("::", "/") + ".zork";
+    let base_dir = base_file.parent().unwrap_or(Path::new("."));
+    let local_candidate = base_dir.join(&rel);
+    if local_candidate.is_file() {
+        return Some(local_candidate);
+    }
+    // Walk up existing ancestors from the importing file to locate workspace-root std/*.zork
+    let mut probe = Some(base_dir);
+    while let Some(dir) = probe {
+        if let Ok(canon) = dir.canonicalize() {
+            for ancestor in canon.ancestors() {
+                let candidate = ancestor.join(&rel);
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
+            }
+            break;
+        }
+        probe = dir.parent();
+    }
+    None
+}
+
+fn load_imports_best_effort(
+    imports: &[String],
+    base_file: &Path,
+    visited: &mut HashSet<PathBuf>,
+    imported_contracts: &mut Vec<zork_syntax::ast::Contract>,
+) {
+    for imp in imports {
+        let Some(candidate) = resolve_import_path(imp, base_file) else {
+            continue;
+        };
+        let canonical = candidate.canonicalize().unwrap_or_else(|_| candidate.clone());
+        if !visited.insert(canonical) {
+            continue;
+        }
+        let Ok(imp_src) = std::fs::read_to_string(&candidate) else {
+            continue;
+        };
+        let Ok(mut imp_prog) = zork_syntax::parse_source(&imp_src) else {
+            continue;
+        };
+        load_imports_best_effort(&imp_prog.imports, &candidate, visited, imported_contracts);
+        if !imported_contracts.is_empty() {
+            for c in &mut imp_prog.contracts {
+                zork_checker::merge_imported_contracts(c, imported_contracts);
+            }
+        }
+        for c in imp_prog.contracts {
+            imported_contracts.push(c);
+        }
+    }
+}
+
 pub fn analyze_source(text: &str) -> Vec<(String, String, usize, usize, usize, usize)> {
+    analyze_source_with_uri(text, None)
+}
+
+pub fn analyze_source_with_uri(
+    text: &str,
+    uri: Option<&str>,
+) -> Vec<(String, String, usize, usize, usize, usize)> {
     let mut out = Vec::new();
     match zork_syntax::parse_source(text) {
         Err(d) => {
@@ -35,7 +125,27 @@ pub fn analyze_source(text: &str) -> Vec<(String, String, usize, usize, usize, u
             let (el, ec) = offset_to_line_col(text, d.span.end.max(d.span.start + 1));
             out.push((d.code.to_string(), d.message, sl, sc, el, ec));
         }
-        Ok(prog) => {
+        Ok(mut prog) => {
+            if !prog.imports.is_empty() {
+                if let Some(main_path) = uri.and_then(uri_to_path) {
+                    let mut visited = HashSet::new();
+                    if let Ok(canon) = main_path.canonicalize() {
+                        visited.insert(canon);
+                    }
+                    let mut imported_contracts = Vec::new();
+                    load_imports_best_effort(
+                        &prog.imports,
+                        &main_path,
+                        &mut visited,
+                        &mut imported_contracts,
+                    );
+                    if !imported_contracts.is_empty() {
+                        for contract in &mut prog.contracts {
+                            zork_checker::merge_imported_contracts(contract, &imported_contracts);
+                        }
+                    }
+                }
+            }
             if let Err(diags) = zork_checker::check_program(&prog) {
                 for d in diags {
                     let (sl, sc) = offset_to_line_col(text, d.span.start);
@@ -61,10 +171,28 @@ pub fn completions() -> &'static [(&'static str, &'static str)] {
         ("contract", "Declare a Zork smart contract"),
         ("entity", "Declare shared on-chain state"),
         ("resource", "Declare linear Move-style value"),
+        ("struct", "Declare a composite value struct"),
+        ("enum", "Declare a tagged enumeration type"),
+        ("const", "Declare a compile-time constant"),
+        ("role", "Declare an access-control role alias"),
+        ("error", "Declare a custom revert error"),
+        ("event", "Declare an emitted on-chain event"),
         ("init", "Deploy-time constructor"),
         ("action", "State-changing entrypoint (requires `by`)"),
         ("automated", "Keeper-triggered schedule (`every ... when ...`)"),
         ("invariant", "Z3 SMT-verified contract property"),
+        ("requires", "Precondition check that reverts if false"),
+        ("ensures", "Formal postcondition checked by Z3"),
+        ("emits", "Emit a declared contract event"),
+        ("transfer", "Linearly transfer a resource between accounts/instances"),
+        ("mint", "Create new linear resource supply"),
+        ("burn", "Destroy linear resource supply"),
+        ("create", "Instantiate a new entity or resource record"),
+        ("destroy", "Explicitly consume and destroy a linear resource"),
+        ("call", "Invoke an external contract or module action"),
+        ("old", "Reference pre-action state inside `ensures`"),
+        ("caller", "Authenticated transaction sender address"),
+        ("owner", "Contract deployer/owner address"),
         ("Amount<u128, decimals: 6>", "Domain-safe fixed-decimal token amount"),
         ("List<Address>", "Dynamic list type"),
         ("Array<u128, 4>", "Fixed-length array type"),
@@ -77,10 +205,28 @@ pub fn hover_doc(word: &str) -> Option<&'static str> {
     Some(match word {
         "entity" => "Shared on-chain record passed explicitly as `name: Type` or `name: mut Type`.",
         "resource" => "Linear Move-style value: cannot be double-destroyed (`E0203`) or self-transferred (`E0208`).",
+        "struct" => "Composite data structure with named typed fields.",
+        "enum" => "Discrete enumeration type lowered to integer discriminants.",
+        "const" => "Compile-time constant value substituted into checker, verifier, and backends.",
+        "role" => "Named authorization role used in `by <role>` clauses.",
+        "error" => "Custom typed error declaration for explicit revert diagnostics.",
+        "event" => "On-chain log event emitted by actions via `emits EventName(...)`.",
         "by" => "Mandatory authorization clause (`by caller`, `by anyone`, `by owner`, or `by <expr>`). Checked by `E0201`.",
         "automated" => "Keeper-triggered automation (`automated every <interval> [when <cond>]`). Emits Chainlink `checkUpkeep`/`performUpkeep` on EVM.",
         "init" => "Deploy-time constructor. On EVM, decodes ABI-encoded args via `codecopy` and rejects `address(0)`.",
         "invariant" => "Formal contract property checked with Z3 via `zorkc verify`.",
+        "requires" => "Runtime precondition guard; reverts the transaction if the condition evaluates to false.",
+        "ensures" => "Formal postcondition verified across action paths by `zorkc verify`.",
+        "emits" => "Emits a declared `event` with the provided arguments.",
+        "transfer" => "Moves linear resource value from source to destination while checking balance and bit-width bounds.",
+        "mint" => "Creates new resource amount (disallowed under `by anyone`, `E0209`).",
+        "burn" => "Reduces resource amount safely (disallowed under `by anyone`, `E0209`).",
+        "create" => "Constructs a new entity or resource record instance.",
+        "destroy" => "Explicitly consumes and destroys a linear resource (checked against double-destroy `E0203`).",
+        "call" => "Performs an external call; subject to CEI ordering analysis (`E0202`).",
+        "old" => "Refers to the pre-state value of an expression inside an `ensures` postcondition.",
+        "caller" => "Authenticated signer/sender address for the current transaction.",
+        "owner" => "Contract owner/deployer address stored at initialization.",
         "Amount" => "Decimal-safe numeric type (`Amount<u128, decimals: N>`). Prevents mixing decimals (`E0204`).",
         "view" => "Read-only query function; mutations and external calls are rejected (`E0206`).",
         _ => return None,
@@ -96,10 +242,20 @@ fn json_escape(s: &str) -> String {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                out.push_str(&format!("\\u{:04x}", c as u32));
+            }
             c => out.push(c),
         }
     }
     out
+}
+
+fn parse_hex4(s: &str) -> Option<u16> {
+    if s.len() < 4 || !s.is_ascii() {
+        return None;
+    }
+    u16::from_str_radix(&s[..4], 16).ok()
 }
 
 fn extract_json_string(msg: &str, key: &str) -> Option<String> {
@@ -109,20 +265,59 @@ fn extract_json_string(msg: &str, key: &str) -> Option<String> {
     let rest = rest.strip_prefix(':')?.trim_start();
     let rest = rest.strip_prefix('"')?;
     let mut out = String::new();
-    let mut chars = rest.chars();
-    while let Some(ch) = chars.next() {
+    let mut idx = 0;
+    while idx < rest.len() {
+        let ch = rest[idx..].chars().next()?;
+        idx += ch.len_utf8();
         match ch {
             '"' => return Some(out),
             '\\' => {
-                if let Some(esc) = chars.next() {
-                    match esc {
-                        'n' => out.push('\n'),
-                        'r' => out.push('\r'),
-                        't' => out.push('\t'),
-                        '"' => out.push('"'),
-                        '\\' => out.push('\\'),
-                        other => out.push(other),
+                let esc = rest[idx..].chars().next()?;
+                idx += esc.len_utf8();
+                match esc {
+                    'n' => out.push('\n'),
+                    'r' => out.push('\r'),
+                    't' => out.push('\t'),
+                    'b' => out.push('\x08'),
+                    'f' => out.push('\x0c'),
+                    '/' => out.push('/'),
+                    '"' => out.push('"'),
+                    '\\' => out.push('\\'),
+                    'u' => {
+                        if let Some(code1) = rest.get(idx..idx + 4).and_then(parse_hex4) {
+                            idx += 4;
+                            if (0xD800..=0xDBFF).contains(&code1) {
+                                if rest[idx..].starts_with("\\u") {
+                                    if let Some(code2) =
+                                        rest.get(idx + 2..idx + 6).and_then(parse_hex4)
+                                    {
+                                        if (0xDC00..=0xDFFF).contains(&code2) {
+                                            idx += 6;
+                                            let cp = 0x10000
+                                                + (((code1 as u32 - 0xD800) << 10)
+                                                    | (code2 as u32 - 0xDC00));
+                                            out.push(
+                                                char::from_u32(cp)
+                                                    .unwrap_or(char::REPLACEMENT_CHARACTER),
+                                            );
+                                            continue;
+                                        }
+                                    }
+                                }
+                                out.push(char::REPLACEMENT_CHARACTER);
+                            } else if (0xDC00..=0xDFFF).contains(&code1) {
+                                out.push(char::REPLACEMENT_CHARACTER);
+                            } else {
+                                out.push(
+                                    char::from_u32(code1 as u32)
+                                        .unwrap_or(char::REPLACEMENT_CHARACTER),
+                                );
+                            }
+                        } else {
+                            out.push_str("\\u");
+                        }
                     }
+                    other => out.push(other),
                 }
             }
             c => out.push(c),
@@ -191,7 +386,7 @@ fn word_at(text: &str, line: usize, col: usize) -> Option<String> {
 }
 
 fn build_diagnostics_notification(uri: &str, text: &str) -> String {
-    let diags = analyze_source(text);
+    let diags = analyze_source_with_uri(text, Some(uri));
     let items: Vec<String> = diags
         .into_iter()
         .map(|(code, msg, sl, sc, el, ec)| {
@@ -232,6 +427,12 @@ pub fn handle_message(msg: &str, docs: &mut HashMap<String, String>) -> (Option<
                 (None, false)
             }
         }
+        "textDocument/didClose" => {
+            if let Some(uri) = extract_json_string(msg, "uri") {
+                docs.remove(&uri);
+            }
+            (None, false)
+        }
         "textDocument/completion" => {
             let items: Vec<String> = completions()
                 .iter()
@@ -267,7 +468,17 @@ pub fn handle_message(msg: &str, docs: &mut HashMap<String, String>) -> (Option<
             };
             (Some(resp), false)
         }
-        _ => (None, false),
+        _ => {
+            if id != "null" {
+                let resp = format!(
+                    r#"{{"jsonrpc":"2.0","id":{id},"error":{{"code":-32601,"message":"Method not found: {}"}}}}"#,
+                    json_escape(&method)
+                );
+                (Some(resp), false)
+            } else {
+                (None, false)
+            }
+        }
     }
 }
 
@@ -287,7 +498,8 @@ fn read_msg(stdin: &mut impl BufRead) -> Option<String> {
         if trimmed.is_empty() {
             break;
         }
-        if let Some(rest) = trimmed.strip_prefix("Content-Length:") {
+        let lower = trimmed.to_ascii_lowercase();
+        if let Some(rest) = lower.strip_prefix("content-length:") {
             content_len = rest.trim().parse().unwrap_or(0);
         }
     }
@@ -320,6 +532,7 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Cursor;
 
     #[test]
     fn reports_missing_by_clause_diagnostic() {
@@ -333,6 +546,129 @@ mod tests {
         assert!(completions().iter().any(|(k, _)| *k == "std::token"));
         assert!(hover_doc("resource").is_some());
         assert!(hover_doc("automated").is_some());
+    }
+
+    #[test]
+    fn provides_expanded_completions_and_hover_docs() {
+        let expected = [
+            "role", "const", "struct", "enum", "error", "event", "requires", "ensures", "emits",
+            "transfer", "mint", "burn", "create", "destroy", "call", "old", "caller", "owner",
+        ];
+        let comp_labels: Vec<&str> = completions().iter().map(|(k, _)| *k).collect();
+        for kw in expected {
+            assert!(
+                comp_labels.contains(&kw),
+                "missing completion for '{kw}'"
+            );
+            assert!(
+                hover_doc(kw).is_some(),
+                "missing hover doc for '{kw}'"
+            );
+        }
+    }
+
+    #[test]
+    fn decodes_unicode_escapes_and_surrogate_pairs_in_json_strings() {
+        let msg = r#"{"text":"hello \u0041 \u000a \ud83d\ude00 world"}"#;
+        let decoded = extract_json_string(msg, "text").unwrap();
+        assert_eq!(decoded, "hello A \n 😀 world");
+
+        let invalid = r#"{"text":"bad \uZZZZ ok"}"#;
+        let decoded_invalid = extract_json_string(invalid, "text").unwrap();
+        assert_eq!(decoded_invalid, "bad \\uZZZZ ok");
+    }
+
+    #[test]
+    fn reads_case_insensitive_content_length_headers() {
+        let body = r#"{"jsonrpc":"2.0","id":1,"method":"shutdown"}"#;
+        let wire_lower = format!("content-length: {}\r\n\r\n{}", body.len(), body);
+        let mut cur = Cursor::new(wire_lower.as_bytes());
+        assert_eq!(read_msg(&mut cur).as_deref(), Some(body));
+
+        let wire_upper = format!("CONTENT-LENGTH: {}\r\nX-Extra: foo\r\n\r\n{}", body.len(), body);
+        let mut cur2 = Cursor::new(wire_upper.as_bytes());
+        assert_eq!(read_msg(&mut cur2).as_deref(), Some(body));
+    }
+
+    #[test]
+    fn did_close_removes_document_from_state() {
+        let mut docs = HashMap::new();
+        let open_msg = r#"{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"file:///close_test.zork","text":"contract Ok\n  entity E\n    x: u64\n"}}}"#;
+        let (_, _) = handle_message(open_msg, &mut docs);
+        assert!(docs.contains_key("file:///close_test.zork"));
+
+        let close_msg = r#"{"jsonrpc":"2.0","method":"textDocument/didClose","params":{"textDocument":{"uri":"file:///close_test.zork"}}}"#;
+        let (resp, exit) = handle_message(close_msg, &mut docs);
+        assert!(resp.is_none());
+        assert!(!exit);
+        assert!(!docs.contains_key("file:///close_test.zork"));
+
+        let hover_msg = r#"{"jsonrpc":"2.0","id":5,"method":"textDocument/hover","params":{"textDocument":{"uri":"file:///close_test.zork"},"position":{"line":1,"character":3}}}"#;
+        let (hover, _) = handle_message(hover_msg, &mut docs);
+        assert_eq!(hover.unwrap(), r#"{"jsonrpc":"2.0","id":5,"result":null}"#);
+    }
+
+    #[test]
+    fn returns_method_not_found_for_unknown_request_with_id() {
+        let mut docs = HashMap::new();
+        let (resp, exit) = handle_message(
+            r#"{"jsonrpc":"2.0","id":99,"method":"textDocument/unknownMethod"}"#,
+            &mut docs,
+        );
+        assert!(!exit);
+        let resp = resp.unwrap();
+        assert!(resp.contains(r#""id":99"#));
+        assert!(resp.contains(r#""code":-32601"#));
+
+        let (resp_str, _) = handle_message(
+            r#"{"jsonrpc":"2.0","id":"req-1","method":"custom/ping"}"#,
+            &mut docs,
+        );
+        let resp_str = resp_str.unwrap();
+        assert!(resp_str.contains(r#""id":"req-1""#));
+        assert!(resp_str.contains(r#""code":-32601"#));
+
+        let (notif, _) = handle_message(
+            r#"{"jsonrpc":"2.0","method":"$/cancelRequest"}"#,
+            &mut docs,
+        );
+        assert!(notif.is_none());
+
+        let (null_id, _) = handle_message(
+            r#"{"jsonrpc":"2.0","id":null,"method":"unknown/notif"}"#,
+            &mut docs,
+        );
+        assert!(null_id.is_none());
+    }
+
+    #[test]
+    fn analyze_source_with_uri_resolves_imports_and_falls_back_gracefully() {
+        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let workspace_root = manifest_dir
+            .parent()
+            .and_then(|p| p.parent())
+            .expect("workspace root");
+        let sample_path = workspace_root.join("examples").join("lsp_virtual_check.zork");
+        let uri = format!("file://{}", sample_path.display());
+        let src = "import std::token\n\ncontract TokenUser\n  action ping(bal: mut TokenBalance, amt: Amount<u128, decimals: 6>)\n    by caller\n    does\n      mint amt to bal\n";
+        let diags = analyze_source_with_uri(src, Some(&uri));
+        assert!(diags.is_empty(), "expected no diagnostics, got: {diags:?}");
+
+        // Verify std::token was actually merged: minting decimals:8 into TokenBalance (decimals:6) triggers E0204
+        let mismatch_src = "import std::token\n\ncontract Mismatch\n  action bad(bal: mut TokenBalance, amt: Amount<u128, decimals: 8>)\n    by caller\n    does\n      mint amt to bal\n";
+        let mismatch_diags = analyze_source_with_uri(mismatch_src, Some(&uri));
+        assert!(
+            mismatch_diags.iter().any(|(code, ..)| code == "E0204"),
+            "expected E0204 when std::token is resolved, got: {mismatch_diags:?}"
+        );
+
+        // Non-existent file/import falls back gracefully without crashing
+        let missing_src = "import missing::mod_a\n\ncontract Fallback\n  action ping()\n    by caller\n    does\n      return\n";
+        let diags_missing = analyze_source_with_uri(missing_src, Some("file:///nonexistent/dir/test.zork"));
+        assert!(diags_missing.is_empty(), "expected graceful fallback, got: {diags_missing:?}");
+
+        let diags_none = analyze_source_with_uri(missing_src, None);
+        assert!(diags_none.is_empty());
     }
 
     #[test]

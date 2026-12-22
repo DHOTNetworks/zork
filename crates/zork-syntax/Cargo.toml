@@ -1,8 +1,12 @@
 [package]
 name = "zork-syntax"
+description = "Indentation-aware lexer, AST, and clause parser for the Zork smart contract language"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
 
 [dependencies]
 zork-diagnostics.workspace = true

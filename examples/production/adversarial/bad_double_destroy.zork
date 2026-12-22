@@ -1,0 +1,10 @@
+contract BadDoubleDestroy
+  resource Ticket
+    owner: Address
+    id: u64
+
+  action nuke(t: mut Ticket)
+    by t.owner
+    does
+      destroy t
+      destroy t

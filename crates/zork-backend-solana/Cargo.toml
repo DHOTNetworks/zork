@@ -1,8 +1,12 @@
 [package]
 name = "zork-backend-solana"
+description = "Solana SBPF v3 LLVM IR, no_std Rust SBF crate, and IDL JSON generator for Zork"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
 
 [dependencies]
 zork-ir.workspace = true

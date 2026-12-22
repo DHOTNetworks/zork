@@ -73,6 +73,7 @@ contract Web3Dao
     queued: Bool = false
     canceled: Bool = false
     executed: Bool = false
+    voters: Dict<Address, Bool>
 
   entity CouncilConfig
     threshold: u64 = 2
@@ -83,6 +84,7 @@ contract Web3Dao
     amount: Amount<u128, decimals: 6>
     approvals: u64 = 0
     executed: Bool = false
+    approved_by: Dict<Address, Bool>
 
   entity PayrollStream
     recipient: Address
@@ -153,6 +155,7 @@ contract Web3Dao
   # --- Access Control ---
   action propose_owner(config: mut DaoConfig, next_owner: Address)
     by config.owner
+    requires next_owner != 0
     does
       config.pending_owner = next_owner
     emits OwnerProposed(next_owner)
@@ -161,6 +164,7 @@ contract Web3Dao
     by config.pending_owner
     does
       config.owner = caller
+      config.pending_owner = 0
     emits OwnerAccepted(caller)
 
   action pause(config: mut DaoConfig)
@@ -182,6 +186,7 @@ contract Web3Dao
     by config.governance
     requires not config.paused
     requires not member.active
+    requires account != 0
     requires power > 0
     does
       member.account = account
@@ -196,6 +201,7 @@ contract Web3Dao
     by member.account
     requires not config.paused
     requires member.active
+    requires target != 0
     does
       member.delegate = target
     emits Delegated(caller, target)
@@ -234,13 +240,16 @@ contract Web3Dao
   action set_token_owner(config: DaoConfig, balance: mut TokenBalance, new_owner: Address)
     by config.governance
     requires not config.paused
+    requires new_owner != 0
     does
       balance.owner = new_owner
 
   # --- Governance & Timelock ---
   action create_proposal(config: mut DaoConfig, proposal: mut Proposal, amount: Amount<u128, decimals: 6>)
     by caller
+    requires config.quorum > 0
     requires not config.paused
+    requires proposal.id == 0
     requires amount > 0
     does
       let next_id = config.proposal_count + 1
@@ -250,21 +259,27 @@ contract Web3Dao
       proposal.amount = amount
       proposal.votes_for = 0
       proposal.votes_against = 0
+      proposal.eta = 0
       proposal.queued = false
       proposal.canceled = false
       proposal.executed = false
     emits ProposalCreated(next_id, caller, amount)
 
-  action vote(config: DaoConfig, proposal: mut Proposal, weight: u128)
-    by caller
+  action vote(config: DaoConfig, proposal: mut Proposal, member: MemberRecord)
+    by member.account
+    requires config.quorum > 0
     requires not config.paused
+    requires proposal.id > 0
     requires not proposal.canceled
     requires not proposal.executed
-    requires weight > 0
+    requires member.active
+    requires member.voting_power > 0
+    requires not proposal.voters[member.account]
     does
-      let next_votes = proposal.votes_for + weight
+      proposal.voters[member.account] = true
+      let next_votes = proposal.votes_for + member.voting_power
       proposal.votes_for = next_votes
-    emits VoteCast(proposal.id, caller, weight)
+    emits VoteCast(proposal.id, member.account, member.voting_power)
 
   action queue_proposal(config: DaoConfig, proposal: mut Proposal, eta: u64)
     by config.governance
@@ -272,6 +287,7 @@ contract Web3Dao
     requires not proposal.canceled
     requires not proposal.executed
     requires proposal.votes_for >= config.quorum
+    requires eta >= timestamp + config.timelock_delay
     does
       proposal.queued = true
       proposal.eta = eta
@@ -291,6 +307,7 @@ contract Web3Dao
     requires proposal.queued
     requires not proposal.canceled
     requires not proposal.executed
+    requires timestamp >= proposal.eta
     requires proposal.votes_for >= config.quorum
     requires treasury.amount >= proposal.amount
     does
@@ -299,14 +316,25 @@ contract Web3Dao
     emits ProposalExecuted(proposal.id, proposal.amount)
 
   # --- Multisig Guardian Council ---
-  action council_approve(config: DaoConfig, tx: mut CouncilTx)
-    by caller
+  action set_council_threshold(config: DaoConfig, council: mut CouncilConfig, threshold: u64)
+    by config.governance
+    requires not config.paused
+    requires threshold > 0
+    does
+      council.threshold = threshold
+
+  action council_approve(config: DaoConfig, tx: mut CouncilTx, member: MemberRecord)
+    by member.account
+    requires config.quorum > 0
     requires not config.paused
     requires not tx.executed
+    requires member.active
+    requires not tx.approved_by[member.account]
     does
+      tx.approved_by[member.account] = true
       let next_approvals = tx.approvals + 1
       tx.approvals = next_approvals
-    emits CouncilApproved(tx.id, caller)
+    emits CouncilApproved(tx.id, member.account)
 
   action council_execute(config: DaoConfig, council: CouncilConfig, tx: mut CouncilTx, treasury: mut TokenBalance, dest: mut TokenBalance)
     by config.governance
@@ -321,11 +349,27 @@ contract Web3Dao
     emits CouncilExecuted(tx.id, tx.amount)
 
   # --- Automated Payroll ---
+  action set_payroll_stream(config: DaoConfig, stream: mut PayrollStream, recipient: Address, amount: Amount<u128, decimals: 6>, interval: u64)
+    by config.governance
+    requires not config.paused
+    requires recipient != 0
+    requires amount > 0
+    requires interval > 0
+    does
+      stream.recipient = recipient
+      stream.amount = amount
+      stream.interval = interval
+      stream.last_paid = timestamp
+      stream.active = true
+
   action run_payroll(config: DaoConfig, stream: mut PayrollStream, treasury: mut TokenBalance, dest: mut TokenBalance)
     by anyone
     automated every stream.interval when stream.active
+    requires config.quorum > 0
     requires not config.paused
-    requires stream.active
+    requires stream.interval > 0
+    requires stream.recipient != 0
+    requires dest.owner == stream.recipient
     requires treasury.amount >= stream.amount
     does
       let next_paid = stream.last_paid + stream.interval
@@ -337,16 +381,43 @@ contract Web3Dao
   action set_vesting_total(config: DaoConfig, schedule: mut VestingSchedule, total_amount: Amount<u128, decimals: 6>)
     by config.governance
     requires not config.paused
+    requires total_amount > 0
     requires total_amount >= schedule.released
     does
       schedule.total_amount = total_amount
 
+  action set_vesting_schedule(config: DaoConfig, schedule: mut VestingSchedule, beneficiary: Address, total_amount: Amount<u128, decimals: 6>, interval: u64)
+    by config.governance
+    requires not config.paused
+    requires beneficiary != 0
+    requires total_amount > 0
+    requires total_amount >= schedule.released
+    requires interval > 0
+    does
+      schedule.beneficiary = beneficiary
+      schedule.total_amount = total_amount
+      schedule.interval = interval
+      schedule.last_claimed = timestamp
+      schedule.revoked = false
+
+  action revoke_vesting(config: DaoConfig, schedule: mut VestingSchedule)
+    by config.governance
+    requires not config.paused
+    requires not schedule.revoked
+    does
+      schedule.revoked = true
+
   action release_vesting(config: DaoConfig, schedule: mut VestingSchedule, treasury: mut TokenBalance, dest: mut TokenBalance, amount: Amount<u128, decimals: 6>)
     by anyone
     automated every schedule.interval when schedule.total_amount > schedule.released
+    requires config.quorum > 0
     requires not config.paused
     requires not schedule.revoked
+    requires schedule.interval > 0
+    requires schedule.beneficiary != 0
+    requires dest.owner == schedule.beneficiary
     requires amount > 0
+    requires amount <= schedule.total_amount - schedule.released
     requires treasury.amount >= amount
     does
       let next_rel = schedule.released + amount
@@ -360,6 +431,7 @@ contract Web3Dao
   action set_grant_arbiter(config: DaoConfig, deal: mut GrantDeal, arbiter: Address)
     by config.governance
     requires not config.paused
+    requires arbiter != 0
     does
       deal.arbiter = arbiter
 

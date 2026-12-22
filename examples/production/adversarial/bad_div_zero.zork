@@ -1,0 +1,9 @@
+contract BadDivZero
+  entity Cfg
+    x: u64 = 0
+
+  action boom(cfg: mut Cfg, a: u64)
+    by anyone
+    does
+      if a > 0
+        cfg.x = a / 0

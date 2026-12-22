@@ -1,0 +1,15 @@
+contract BadCeiIf
+  resource TokenBalance
+    owner: Address
+    amount: Amount<u128, decimals: 6>
+
+  entity State
+    done: Bool = false
+
+  action run(s: mut State, src: mut TokenBalance, dst: mut TokenBalance, amt: Amount<u128, decimals: 6>, flag: Bool)
+    by src.owner
+    requires amt > 0
+    does
+      if flag
+        transfer amt from src to dst
+      s.done = true

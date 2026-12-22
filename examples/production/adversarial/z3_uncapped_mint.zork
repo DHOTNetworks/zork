@@ -1,0 +1,21 @@
+contract Z3UncappedMint
+  entity Cfg
+    admin: Address
+    total_supply: u128 = 0
+    max_supply: u128 = 1000
+
+  invariant capped
+    cfg.total_supply <= cfg.max_supply
+
+  init(cfg: mut Cfg, admin: Address, max_supply: u128)
+    requires max_supply > 0
+    does
+      cfg.admin = admin
+      cfg.total_supply = 0
+      cfg.max_supply = max_supply
+
+  action mint(cfg: mut Cfg, amount: u128)
+    by cfg.admin
+    requires amount > 0
+    does
+      cfg.total_supply = cfg.total_supply + amount

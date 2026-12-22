@@ -456,3 +456,494 @@ contract ViewAndAmount
     assert!(!view.is_action);
     assert_eq!(view.ret_ty, MirType::Amount { bits: 256, decimals: 18 });
 }
+
+#[test]
+fn inlines_pure_helper_calls_into_actions_and_views() {
+    let src = r#"
+contract HelperInline
+  version 1
+  entity State
+    total: u128 = 0
+  helper add_one(x: u128) -> u128
+    return x + 1
+  helper compute_fee(amount: u128, bps: u128) -> u128
+    let prod = amount * bps
+    let fee = prod / 10000
+    return fee
+  action charge(st: mut State, amount: u128, bps: u128) -> u128
+    by anyone
+    does
+      let f = compute_fee(amount, bps)
+      let bumped = add_one(f)
+      st.total = bumped
+      return bumped
+  view preview_fee(amount: u128, bps: u128) -> u128
+    return compute_fee(amount, bps)
+"#;
+    let prog = parse_source(src).expect("parse ok");
+    check_program(&prog).expect("check ok");
+    let mir = zork_checker::lower_mir::lower_contract_to_mir(&prog.contracts[0]);
+    let charge = mir.functions.iter().find(|f| f.name == "charge").unwrap();
+    let stmts = &charge.blocks[0].stmts;
+    assert!(
+        stmts.iter().any(|s| matches!(
+            s,
+            zork_ir::mir::MirStmt::CheckedBinOp { op: zork_ir::mir::MirBinOp::Mul, .. }
+        )),
+        "compute_fee's multiplication must be inlined as CheckedBinOp"
+    );
+    assert!(
+        stmts.iter().any(|s| matches!(
+            s,
+            zork_ir::mir::MirStmt::CheckedBinOp { op: zork_ir::mir::MirBinOp::Div, .. }
+        )),
+        "compute_fee's division must be inlined as CheckedBinOp"
+    );
+    assert!(
+        stmts.iter().any(|s| matches!(
+            s,
+            zork_ir::mir::MirStmt::CheckedBinOp { op: zork_ir::mir::MirBinOp::Add, .. }
+        )),
+        "add_one's addition must be inlined as CheckedBinOp"
+    );
+    // Neither action nor view may fall through to placeholder Local("expr")
+    let preview = mir.functions.iter().find(|f| f.name == "preview_fee").unwrap();
+    assert!(
+        !matches!(
+            &preview.blocks[0].terminator,
+            zork_ir::mir::MirTerminator::Return(Some(zork_ir::mir::MirValue::Local(n))) if n == "expr"
+        ),
+        "view return helper call must not lower to placeholder 'expr'"
+    );
+}
+
+#[test]
+fn owner_param_shadows_auth_clause_and_inlines_nested_helper_in_assign() {
+    let src = r#"
+contract ShadowAndNested
+  entity Cfg
+    admin: Address
+    note: u128 = 0
+  helper dbl(x: u128) -> u128
+    return x * 2
+  action set_admin(cfg: mut Cfg, owner: Address)
+    by owner
+    does
+      cfg.admin = owner
+  action set_note(cfg: mut Cfg, x: u128)
+    by owner
+    does
+      cfg.note = dbl(x) + 1
+"#;
+    let program = parse_source(src).expect("parse ok");
+    check_program(&program).expect("check ok");
+    let mir = zork_checker::lower_mir::lower_contract_to_mir(&program.contracts[0]);
+    let set_admin = mir.functions.iter().find(|f| f.name == "set_admin").unwrap();
+    assert_eq!(
+        set_admin.auth_check,
+        Some(zork_ir::mir::MirValue::Local("owner".to_string())),
+        "action with `owner` param and `by owner` must auth against the parameter, not deployer"
+    );
+    let set_note = mir.functions.iter().find(|f| f.name == "set_note").unwrap();
+    assert_eq!(
+        set_note.auth_check,
+        Some(zork_ir::mir::MirValue::Owner),
+        "action without `owner` param and `by owner` must auth against deployer MirValue::Owner"
+    );
+    assert!(
+        set_note.blocks[0].stmts.iter().any(|s| matches!(
+            s,
+            zork_ir::mir::MirStmt::CheckedBinOp { op: zork_ir::mir::MirBinOp::Mul, .. }
+        )),
+        "nested helper call dbl(x) inside `cfg.note = dbl(x) + 1` must be inlined"
+    );
+}
+
+#[test]
+fn inlines_helper_calls_inside_index_dict_literal_and_field_access() {
+    let src = r#"
+contract NestedHelpers
+  entity Ledger
+    scores: Dict<u64, u128>
+    note: u128 = 0
+  helper add_one(x: u64) -> u64
+    return x + 1
+  helper scale(v: u128) -> u128
+    return v * 2
+  helper id_rec(l: Ledger) -> Ledger
+    return l
+  action test_nested(ledger: mut Ledger, k: u64, v: u128)
+    by owner
+    does
+      ledger.scores[add_one(k)] = scale(v)
+      ledger.scores = { add_one(k): scale(v) }
+      ledger.note = id_rec(ledger).note
+  view read_nested(ledger: Ledger, k: u64) -> u128
+    return ledger.scores[add_one(k)]
+"#;
+    let program = parse_source(src).expect("parse ok");
+    check_program(&program).expect("check ok");
+    let mir = zork_checker::lower_mir::lower_contract_to_mir(&program.contracts[0]);
+    let act = mir.functions.iter().find(|f| f.name == "test_nested").unwrap();
+    let add_count = act.blocks[0].stmts.iter().filter(|s| matches!(
+        s,
+        zork_ir::mir::MirStmt::CheckedBinOp { op: zork_ir::mir::MirBinOp::Add, .. }
+    )).count();
+    let mul_count = act.blocks[0].stmts.iter().filter(|s| matches!(
+        s,
+        zork_ir::mir::MirStmt::CheckedBinOp { op: zork_ir::mir::MirBinOp::Mul, .. }
+    )).count();
+    assert!(add_count >= 2, "expected add_one inlined in index target and dict literal, got {add_count}");
+    assert!(mul_count >= 2, "expected scale inlined in assign RHS and dict literal, got {mul_count}");
+    let view = mir.functions.iter().find(|f| f.name == "read_nested").unwrap();
+    assert!(
+        view.blocks[0].stmts.iter().any(|s| matches!(
+            s,
+            zork_ir::mir::MirStmt::CheckedBinOp { op: zork_ir::mir::MirBinOp::Add, .. }
+        )),
+        "expected add_one inlined inside view index expression"
+    );
+}
+
+#[test]
+fn checks_branch_join_cei_and_double_destroy() {
+    // Mutually exclusive then/else branches must NOT falsely trigger E0202 or E0203
+    let valid_src = r#"
+contract BranchJoinOk
+  entity Pool
+    total: u128 = 0
+  resource Vault
+    owner: Address
+    amount: u128
+  action branch_ok(pool: mut Pool, v: mut Vault, flag: Bool)
+    by caller
+    does
+      if flag
+        transfer 10 from v to caller
+      else
+        pool.total = pool.total + 1
+  action destroy_branch_ok(v: mut Vault, flag: Bool)
+    by caller
+    does
+      if flag
+        destroy v
+      else
+        destroy v
+"#;
+    let prog = parse_source(valid_src).unwrap();
+    check_program(&prog).expect("mutually exclusive branches should pass CEI and double-destroy");
+
+    // Mutation AFTER if where one branch interacted MUST trigger E0202
+    let cei_after_if = r#"
+contract CeiAfterIf
+  entity Pool
+    total: u128 = 0
+  resource Vault
+    owner: Address
+    amount: u128
+  action bad(pool: mut Pool, v: mut Vault, flag: Bool)
+    by caller
+    does
+      if flag
+        transfer 10 from v to caller
+      pool.total = 1
+"#;
+    let errs = check_program(&parse_source(cei_after_if).unwrap()).unwrap_err();
+    assert!(errs.iter().any(|e| e.code == "E0202"), "expected E0202 after if, got {errs:?}");
+
+    // Destroy AFTER if where one branch destroyed MUST trigger E0203
+    let destroy_after_if = r#"
+contract DestroyAfterIf
+  resource Ticket
+    owner: Address
+  action bad(t: mut Ticket, flag: Bool)
+    by caller
+    does
+      if flag
+        destroy t
+      destroy t
+"#;
+    let errs = check_program(&parse_source(destroy_after_if).unwrap()).unwrap_err();
+    assert!(errs.iter().any(|e| e.code == "E0203"), "expected E0203 after if, got {errs:?}");
+}
+
+#[test]
+fn scopes_decimals_by_record_and_checks_binary_amount_compat() {
+    // Same field name `amount` on two different records with different decimals must NOT collide
+    let valid_src = r#"
+contract ScopedDecimalsOk
+  entity UsdcPool
+    amount: Amount<u128, decimals: 6> = 0
+  entity EthPool
+    amount: Amount<u128, decimals: 18> = 0
+  action add_both(u: mut UsdcPool, e: mut EthPool, da: Amount<u128, decimals: 6>, db: Amount<u128, decimals: 18>)
+    by anyone
+    does
+      u.amount = u.amount + da
+      e.amount = e.amount + db
+"#;
+    check_program(&parse_source(valid_src).unwrap()).expect("scoped decimals should not collide");
+
+    // Adding or comparing mismatched decimals must produce E0204
+    let mismatch_binop = r#"
+contract MismatchBinop
+  entity UsdcPool
+    amount: Amount<u128, decimals: 6> = 0
+  entity EthPool
+    amount: Amount<u128, decimals: 18> = 0
+  action bad(u: mut UsdcPool, e: EthPool)
+    by anyone
+    requires u.amount == e.amount
+    does
+      u.amount = u.amount + e.amount
+"#;
+    let errs = check_program(&parse_source(mismatch_binop).unwrap()).unwrap_err();
+    assert!(errs.iter().any(|e| e.code == "E0204"), "expected E0204, got {errs:?}");
+}
+
+#[test]
+fn catches_indexed_immut_mutation_impure_view_and_nested_security() {
+    let immut_idx = r#"
+contract ImmutIdx
+  entity State
+    balances: Dict<Address, u128>
+  action bad(s: State, who: Address)
+    by caller
+    does
+      s.balances[who] = 42
+"#;
+    let errs = check_program(&parse_source(immut_idx).unwrap()).unwrap_err();
+    assert!(errs.iter().any(|e| e.code == "E0205"), "expected E0205, got {errs:?}");
+
+    let impure_nested_view = r#"
+contract ImpureNestedView
+  entity State
+    x: u64 = 0
+  view bad(s: mut State, flag: Bool) -> u64
+    if flag
+      s.x = 1
+    return s.x
+"#;
+    let errs = check_program(&parse_source(impure_nested_view).unwrap()).unwrap_err();
+    assert!(errs.iter().any(|e| e.code == "E0206"), "expected E0206, got {errs:?}");
+
+    let div0_in_helper_and_req = r#"
+contract Div0Nested
+  entity State
+    x: u64 = 0
+  helper bad_h(a: u64) -> u64
+    return a / 0
+  action bad(s: mut State, a: u64)
+    by anyone
+    requires a % 0 == 0
+    does
+      if a > 0
+        s.x = bad_h(a)
+"#;
+    let errs = check_program(&parse_source(div0_in_helper_and_req).unwrap()).unwrap_err();
+    let div0_count = errs.iter().filter(|e| e.code == "E0207").count();
+    assert!(div0_count >= 2, "expected multiple E0207 diagnostics, got {errs:?}");
+
+    let self_xfer_if = r#"
+contract SelfXferIf
+  resource Vault
+    owner: Address
+    amount: u128
+  action bad(v: mut Vault, flag: Bool)
+    by anyone
+    does
+      if flag
+        transfer 1 from v to v
+        mint 1 to v
+"#;
+    let errs = check_program(&parse_source(self_xfer_if).unwrap()).unwrap_err();
+    assert!(errs.iter().any(|e| e.code == "E0208"), "expected E0208, got {errs:?}");
+    assert!(errs.iter().any(|e| e.code == "E0209"), "expected E0209, got {errs:?}");
+}
+
+#[test]
+fn validates_duplicates_emits_implements_and_for_loops() {
+    let dup_src = r#"
+contract Dup
+  entity Foo
+    x: u64
+  entity Foo
+    y: u64
+"#;
+    let errs = check_program(&parse_source(dup_src).unwrap()).unwrap_err();
+    assert!(errs.iter().any(|e| e.code == "E0217"), "expected E0217, got {errs:?}");
+
+    let bad_emit = r#"
+contract BadEmit
+  event Ping(x: u64)
+  action a()
+    by anyone
+    does
+      return
+    emits Ping()
+"#;
+    let errs = check_program(&parse_source(bad_emit).unwrap()).unwrap_err();
+    assert!(errs.iter().any(|e| e.code == "E0218"), "expected E0218, got {errs:?}");
+
+    let bad_iface = r#"
+interface IToken
+  action mint(amt: u64)
+  view total() -> u64
+
+contract MissingImpl implements IToken
+  action mint(amt: u64)
+    by anyone
+    does
+      return
+"#;
+    let errs = check_program(&parse_source(bad_iface).unwrap()).unwrap_err();
+    assert!(errs.iter().any(|e| e.code == "E0219"), "expected E0219, got {errs:?}");
+
+    let bad_for = r#"
+contract BadFor
+  entity S
+    items: List<u64>
+  action loop_it(s: S)
+    by anyone
+    does
+      for x in s.items
+        return
+"#;
+    let errs = check_program(&parse_source(bad_for).unwrap()).unwrap_err();
+    assert!(errs.iter().any(|e| e.code == "E0216"), "expected E0216, got {errs:?}");
+}
+
+#[test]
+fn lowers_cfg_types_consts_roles_enums_and_signed_ints_to_mir_and_zir_meta() {
+    use zork_checker::check_program_with_meta;
+    use zork_checker::lower_mir::lower_contract_to_mir;
+    use zork_ir::mir::{MirBinOp, MirStmt, MirTerminator, MirType, MirValue};
+    use zork_ir::ZirInstr;
+
+    let src = r#"
+contract ProdPatterns
+  version 1
+  const FEE_BPS: u64 = 250
+  role Admin = cfg.admin
+  enum State
+    Open
+    Paused
+    Closed
+  struct Inner
+    val: u32 = 0
+  entity Cfg
+    admin: Address
+    status: State = State.Open
+    count: u64 = 0
+    delta: i32 = 0
+    arr: Array<u64, 4>
+    inner: Inner
+  helper add_fee(x: u64) -> u64
+    return x + FEE_BPS
+  action step(cfg: mut Cfg, flag: Bool, neg_in: i32) -> u64
+    by Admin
+    requires cfg.status == State.Open
+    does
+      let bumped = add_fee(cfg.count)
+      cfg.count = cfg.count + 1
+      cfg.delta = -5
+      cfg.delta = cfg.delta + neg_in
+      cfg.inner.val = 7
+      let mut acc = 0
+      for item in cfg.arr
+        acc = acc + item
+      if flag
+        cfg.status = State.Paused
+        return bumped
+      else if cfg.count > 10
+        fail "too high"
+      else
+        return acc
+    ensures cfg.count >= old(cfg.count)
+"#;
+    let prog = parse_source(src).expect("parse ok");
+    let checked = check_program_with_meta(&prog).expect("check ok");
+    let (zir, meta) = &checked[0];
+
+    assert_eq!(meta.consts.len(), 1);
+    assert_eq!(meta.roles.len(), 1);
+    assert_eq!(meta.enums.len(), 1);
+    assert_eq!(meta.helpers.len(), 1);
+    assert!(meta.action_meta[0].ensures.len() == 1);
+    assert!(zir.actions[0].effects.iter().any(|i| matches!(i, ZirInstr::Let { name, .. } if name == "bumped")));
+    assert!(zir.actions[0].effects.iter().any(|i| matches!(i, ZirInstr::If { .. })));
+    assert!(zir.actions[0].effects.iter().any(|i| matches!(i, ZirInstr::Ensure { .. })));
+
+    let mir = lower_contract_to_mir(&prog.contracts[0]);
+    let step = mir.functions.iter().find(|f| f.name == "step").unwrap();
+
+    // Role Admin substituted into auth_check
+    assert_eq!(
+        step.auth_check,
+        Some(MirValue::Field { base: "cfg".into(), field: "admin".into() })
+    );
+
+    // Multi-block CFG (for loop + if / else if / else)
+    assert!(step.blocks.len() >= 6, "expected multi-block CFG, got {} blocks", step.blocks.len());
+    assert!(step.blocks.iter().any(|b| matches!(b.terminator, MirTerminator::Branch { .. })));
+    assert!(step.blocks.iter().any(|b| matches!(b.terminator, MirTerminator::Revert(ref r) if r == "too high")));
+
+    let all_stmts: Vec<&MirStmt> = step.blocks.iter().flat_map(|b| b.stmts.iter()).collect();
+    // Const FEE_BPS substituted in CheckedBinOp with exact Uint(64) type (NOT Uint(128))
+    assert!(all_stmts.iter().any(|s| matches!(
+        s,
+        MirStmt::CheckedBinOp {
+            op: MirBinOp::Add,
+            rhs: MirValue::Int(v),
+            ty: MirType::Uint(64),
+            ..
+        } if v == "250"
+    )), "expected FEE_BPS=250 with Uint(64)");
+
+    // Assign binary RHS `cfg.count = cfg.count + 1` lowered via CheckedBinOp with __tmp_ prefix & Uint(64)
+    assert!(all_stmts.iter().any(|s| matches!(
+        s,
+        MirStmt::CheckedBinOp {
+            dst,
+            op: MirBinOp::Add,
+            lhs: MirValue::Field { base, field },
+            rhs: MirValue::Int(v),
+            ty: MirType::Uint(64),
+        } if dst.starts_with("__tmp_") && base == "cfg" && field == "count" && v == "1"
+    )), "expected __tmp_ CheckedBinOp for cfg.count + 1");
+
+    // Signed Int(32) arithmetic and folded -5 literal
+    assert!(all_stmts.iter().any(|s| matches!(
+        s,
+        MirStmt::Assign {
+            target: MirValue::Field { base, field },
+            value: MirValue::Int(v),
+        } if base == "cfg" && field == "delta" && v == "-5"
+    )), "expected folded -5 literal");
+    assert!(all_stmts.iter().any(|s| matches!(
+        s,
+        MirStmt::CheckedBinOp {
+            op: MirBinOp::Add,
+            ty: MirType::Int(32),
+            ..
+        }
+    )), "expected Int(32) CheckedBinOp for cfg.delta + neg_in");
+
+    // Enum State.Paused lowered to MirValue::Int("1")
+    assert!(all_stmts.iter().any(|s| matches!(
+        s,
+        MirStmt::Assign {
+            target: MirValue::Field { base, field },
+            value: MirValue::Int(v),
+        } if base == "cfg" && field == "status" && v == "1"
+    )), "expected State.Paused -> Int(1)");
+
+    // Nested field access `cfg.inner.val = 7` preserved without collapsing to "expr"
+    assert!(all_stmts.iter().any(|s| matches!(
+        s,
+        MirStmt::Assign {
+            target: MirValue::Field { base, field },
+            value: MirValue::Int(v),
+        } if base == "cfg.inner" && field == "val" && v == "7"
+    )), "expected nested field access cfg.inner.val");
+}

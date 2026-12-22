@@ -1,0 +1,105 @@
+contract ProdEscrow
+  version 1
+
+  resource TokenBalance
+    owner: Address
+    amount: Amount<u128, decimals: 6>
+
+  entity Deal
+    buyer: Address
+    seller: Address
+    arbiter: Address
+    amount: Amount<u128, decimals: 6> = 0
+    released: Amount<u128, decimals: 6> = 0
+    deadline: u64 = 0
+    funded: Bool = false
+    disputed: Bool = false
+    refunded: Bool = false
+
+  event Funded(buyer: indexed Address, amount: Amount<u128, decimals: 6>)
+  event MilestoneReleased(seller: indexed Address, amount: Amount<u128, decimals: 6>)
+  event Disputed(buyer: indexed Address)
+  event Refunded(buyer: indexed Address, amount: Amount<u128, decimals: 6>)
+  event Minted(to: indexed Address, amount: Amount<u128, decimals: 6>)
+
+  invariant released_bounded
+    deal.released <= deal.amount
+
+  invariant amount_non_negative
+    deal.amount >= 0
+
+  init(deal: mut Deal, buyer: Address, seller: Address, arbiter: Address, amount: Amount<u128, decimals: 6>, deadline: u64)
+    requires buyer != 0
+    requires seller != 0
+    requires arbiter != 0
+    requires amount > 0
+    requires deadline > 0
+    does
+      deal.buyer = buyer
+      deal.seller = seller
+      deal.arbiter = arbiter
+      deal.amount = amount
+      deal.released = 0
+      deal.deadline = deadline
+      deal.funded = false
+      deal.disputed = false
+      deal.refunded = false
+
+  action mint_tokens(deal: Deal, vault: mut TokenBalance, recipient: Address, amount: Amount<u128, decimals: 6>)
+    by deal.arbiter
+    requires recipient != 0
+    requires amount > 0
+    does
+      vault.owner = recipient
+      mint amount to vault
+    emits Minted(recipient, amount)
+
+  action fund(deal: mut Deal, buyer_vault: mut TokenBalance, escrow_vault: mut TokenBalance)
+    by deal.buyer
+    requires not deal.funded
+    requires not deal.refunded
+    requires buyer_vault.amount >= deal.amount
+    does
+      deal.funded = true
+      transfer deal.amount from buyer_vault to escrow_vault
+    emits Funded(deal.buyer, deal.amount)
+
+  action release_milestone(deal: mut Deal, escrow_vault: mut TokenBalance, seller_vault: mut TokenBalance, amt: Amount<u128, decimals: 6>)
+    by deal.buyer
+    requires deal.funded
+    requires not deal.disputed
+    requires not deal.refunded
+    requires amt > 0
+    requires deal.released + amt <= deal.amount
+    requires escrow_vault.amount >= amt
+    does
+      deal.released = deal.released + amt
+      transfer amt from escrow_vault to seller_vault
+    ensures deal.released <= deal.amount
+    emits MilestoneReleased(deal.seller, amt)
+
+  action raise_dispute(deal: mut Deal)
+    by deal.buyer
+    requires deal.funded
+    requires not deal.refunded
+    does
+      deal.disputed = true
+    emits Disputed(deal.buyer)
+
+  action resolve_refund(deal: mut Deal, escrow_vault: mut TokenBalance, buyer_vault: mut TokenBalance)
+    by deal.arbiter
+    requires deal.funded
+    requires not deal.refunded
+    requires deal.disputed or timestamp >= deal.deadline
+    does
+      let rem = deal.amount - deal.released
+      deal.refunded = true
+      if rem > 0
+        transfer rem from escrow_vault to buyer_vault
+    emits Refunded(deal.buyer, rem)
+
+  view get_deal_released(deal: Deal) -> Amount<u128, decimals: 6>
+    return deal.released
+
+  view vault_balance(vault: TokenBalance) -> Amount<u128, decimals: 6>
+    return vault.amount

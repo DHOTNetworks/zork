@@ -1,0 +1,10 @@
+contract BadDecimalMismatch
+  entity Wallet
+    usdc: Amount<u128, decimals: 6> = 0
+    eth: Amount<u128, decimals: 18> = 0
+
+  action mix(w: mut Wallet)
+    by anyone
+    does
+      let bad = w.usdc + w.eth
+      w.usdc = bad

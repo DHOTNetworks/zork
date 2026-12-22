@@ -1,0 +1,10 @@
+contract ConformanceLib
+  version 1
+
+  const LIB_BPS_DENOM: u128 = 10000
+
+  entity LibMeta
+    lib_tag: u64 = 7
+
+  helper lib_double(x: u128) -> u128
+    return x * 2

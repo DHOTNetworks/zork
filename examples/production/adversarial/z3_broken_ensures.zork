@@ -1,0 +1,18 @@
+contract Z3BrokenEnsures
+  entity Vault
+    balance: u128 = 0
+
+  invariant non_neg
+    vault.balance >= 0
+
+  init(vault: mut Vault)
+    does
+      vault.balance = 10
+
+  action drain(vault: mut Vault, amt: u128)
+    by anyone
+    requires amt > 0
+    requires vault.balance >= amt
+    does
+      vault.balance = vault.balance - amt
+    ensures vault.balance >= old(vault.balance)

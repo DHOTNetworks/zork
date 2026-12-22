@@ -1,7 +1,11 @@
 [package]
 name = "zork-diagnostics"
+description = "Source spans, error codes, and diagnostic reporting for the Zork smart contract compiler"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
 
 [dependencies]
