@@ -340,6 +340,44 @@ fn emit_yul_stmt(
     }
 }
 
+fn emit_yul_dynamic_return(
+    out: &mut String,
+    indent: &str,
+    val_opt: Option<&MirValue>,
+    env: &YulEnv<'_>,
+    layout: &mut StorageLayout,
+    in_init: bool,
+) {
+    match val_opt {
+        Some(MirValue::Str(s)) => {
+            out.push_str(&format!("{indent}mstore(0, 0x20)\n"));
+            let (len, words) = abi_encode_dynamic_words(s.as_bytes());
+            out.push_str(&format!("{indent}mstore(32, {len})\n"));
+            for (wi, word) in words.iter().enumerate() {
+                let woff = 64 + wi * 32;
+                let mut hex = String::with_capacity(66);
+                hex.push_str("0x");
+                for b in word {
+                    hex.push_str(&format!("{b:02x}"));
+                }
+                out.push_str(&format!("{indent}mstore({woff}, {hex})\n"));
+            }
+            let total_len = 64 + words.len() * 32;
+            out.push_str(&format!("{indent}return(0, {total_len})\n"));
+        }
+        _ => {
+            let ret_expr = val_opt
+                .map(|v| emit_val(v, env, layout, in_init))
+                .unwrap_or_else(|| "0".into());
+            // Write value at 64 before the header at 0/32 because evaluating
+            // `ret_expr` (e.g. mapSlot) may clobber scratch memory 0..64.
+            out.push_str(&format!(
+                "{indent}mstore(64, {ret_expr})\n{indent}mstore(0, 0x20)\n{indent}mstore(32, 32)\n{indent}return(0, 96)\n"
+            ));
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn emit_yul_fn_body(
     out: &mut String,
@@ -382,15 +420,18 @@ fn emit_yul_fn_body(
                 out.push_str(&format!("{indent}exitGuard()\n"));
             }
             if func.ret_ty != MirType::Unit {
-                let ret_expr = func
-                    .blocks
-                    .last()
-                    .and_then(|bb| match &bb.terminator {
-                        MirTerminator::Return(Some(v)) => Some(emit_val(v, env, layout, in_init)),
-                        _ => None,
-                    })
-                    .unwrap_or_else(|| "1".into());
-                out.push_str(&format!("{indent}mstore(0, {ret_expr})\n{indent}return(0, 32)\n"));
+                let ret_val = func.blocks.last().and_then(|bb| match &bb.terminator {
+                    MirTerminator::Return(Some(v)) => Some(v),
+                    _ => None,
+                });
+                if is_dynamic_abi_type(&func.ret_ty) {
+                    emit_yul_dynamic_return(out, indent, ret_val, env, layout, in_init);
+                } else {
+                    let ret_expr = ret_val
+                        .map(|v| emit_val(v, env, layout, in_init))
+                        .unwrap_or_else(|| "1".into());
+                    out.push_str(&format!("{indent}mstore(0, {ret_expr})\n{indent}return(0, 32)\n"));
+                }
             }
         }
         return;
@@ -414,7 +455,8 @@ fn emit_yul_fn_body(
             }
         }
     }
-    let has_ret_val = !in_init && func.ret_ty != MirType::Unit;
+    let has_dyn_ret = !in_init && is_dynamic_abi_type(&func.ret_ty);
+    let has_ret_val = !in_init && func.ret_ty != MirType::Unit && !has_dyn_ret;
     if has_ret_val {
         out.push_str(&format!("{indent}let _ret := 0\n"));
     }
@@ -457,14 +499,28 @@ fn emit_yul_fn_body(
                 out.push_str(&format!("{case_indent}revert(0, 0)\n"));
             }
             MirTerminator::Return(val_opt) => {
-                if has_ret_val {
-                    let ret_expr = val_opt
-                        .as_ref()
-                        .map(|v| emit_val(v, env, layout, in_init))
-                        .unwrap_or_else(|| "1".into());
-                    out.push_str(&format!("{case_indent}_ret := {ret_expr}\n"));
+                if has_dyn_ret {
+                    if func.is_action {
+                        out.push_str(&format!("{case_indent}exitGuard()\n"));
+                    }
+                    emit_yul_dynamic_return(
+                        out,
+                        &case_indent,
+                        val_opt.as_ref(),
+                        env,
+                        layout,
+                        in_init,
+                    );
+                } else {
+                    if has_ret_val {
+                        let ret_expr = val_opt
+                            .as_ref()
+                            .map(|v| emit_val(v, env, layout, in_init))
+                            .unwrap_or_else(|| "1".into());
+                        out.push_str(&format!("{case_indent}_ret := {ret_expr}\n"));
+                    }
+                    out.push_str(&format!("{case_indent}break\n"));
                 }
-                out.push_str(&format!("{case_indent}break\n"));
             }
         }
         out.push_str(&format!("{indent}  }}\n"));

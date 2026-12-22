@@ -1003,3 +1003,185 @@ fn singleton_destroy_automated_and_local_val_never_reference_undeclared_arg() {
     assert!(bc.windows(4).any(|w| w == tick_sel.to_be_bytes()));
     assert!(bc.windows(4).any(|w| w == nuke_sel.to_be_bytes()));
 }
+
+#[test]
+fn dynamic_string_return_abi_encoding_yul_and_native() {
+    let long_str = "A very long Zork token name exceeding thirty-two bytes!";
+    let mir = MirModule {
+        name: "DynRet".into(),
+        version: 1,
+        events: vec![],
+        singleton_records: Default::default(),
+        init: None,
+        functions: vec![
+            MirFunction {
+                name: "name".into(),
+                is_action: false,
+                automated: false,
+                automated_interval: None,
+                auth_check: None,
+                params: vec![],
+                ret_ty: MirType::String,
+                blocks: vec![MirBlock {
+                    id: 0,
+                    stmts: vec![],
+                    terminator: MirTerminator::Return(Some(MirValue::Str("Zork Token".into()))),
+                }],
+            },
+            MirFunction {
+                name: "empty".into(),
+                is_action: false,
+                automated: false,
+                automated_interval: None,
+                auth_check: None,
+                params: vec![],
+                ret_ty: MirType::String,
+                blocks: vec![MirBlock {
+                    id: 0,
+                    stmts: vec![],
+                    terminator: MirTerminator::Return(Some(MirValue::Str("".into()))),
+                }],
+            },
+            MirFunction {
+                name: "longName".into(),
+                is_action: false,
+                automated: false,
+                automated_interval: None,
+                auth_check: None,
+                params: vec![],
+                ret_ty: MirType::String,
+                blocks: vec![MirBlock {
+                    id: 0,
+                    stmts: vec![],
+                    terminator: MirTerminator::Return(Some(MirValue::Str(long_str.into()))),
+                }],
+            },
+            MirFunction {
+                name: "checkedName".into(),
+                is_action: true,
+                automated: false,
+                automated_interval: None,
+                auth_check: Some(MirValue::Bool(true)),
+                params: vec![],
+                ret_ty: MirType::String,
+                blocks: vec![
+                    MirBlock {
+                        id: 0,
+                        stmts: vec![],
+                        terminator: MirTerminator::Branch {
+                            cond: MirValue::Bool(true),
+                            then_bb: 1,
+                            else_bb: 2,
+                        },
+                    },
+                    MirBlock {
+                        id: 1,
+                        stmts: vec![],
+                        terminator: MirTerminator::Return(Some(MirValue::Str("OK".into()))),
+                    },
+                    MirBlock {
+                        id: 2,
+                        stmts: vec![],
+                        terminator: MirTerminator::Revert("bad".into()),
+                    },
+                ],
+            },
+        ],
+    };
+
+    let yul = emit_yul_from_mir(&mir);
+    // Short string: "Zork Token" (10 bytes)
+    assert!(
+        yul.contains("mstore(0, 0x20)\n        mstore(32, 10)\n        mstore(64, 0x5a6f726b20546f6b656e00000000000000000000000000000000000000000000)\n        return(0, 96)"),
+        "short string return must be ABI-encoded:\n{yul}"
+    );
+    // Empty string: 0 bytes, return(0, 64)
+    assert!(
+        yul.contains("mstore(0, 0x20)\n        mstore(32, 0)\n        return(0, 64)"),
+        "empty string return must be ABI-encoded with length 0 and 64 bytes:\n{yul}"
+    );
+    // Multi-word string (>32 bytes): 55 bytes -> 2 words -> return(0, 128)
+    assert_eq!(long_str.len(), 55);
+    assert!(
+        yul.contains("mstore(32, 55)") && yul.contains("mstore(96, ") && yul.contains("return(0, 128)"),
+        "multi-word string return must write 2 words and return 128 bytes:\n{yul}"
+    );
+    // CFG action returning string must call exitGuard() and ABI-encode
+    assert!(
+        yul.contains("exitGuard()\n            mstore(0, 0x20)\n            mstore(32, 2)\n            mstore(64, 0x4f4b000000000000000000000000000000000000000000000000000000000000)\n            return(0, 96)"),
+        "CFG action string return must call exitGuard and ABI-encode:\n{yul}"
+    );
+
+    // Native bytecode embeds "Zork Token" raw bytes and "OK" raw bytes, not keccak hashes
+    let bc = zork_backend_evm::asm::assemble_mir_to_evm(&mir);
+    assert!(
+        bc.windows(10).any(|w| w == b"Zork Token"),
+        "native bytecode must embed raw UTF-8 bytes for string return"
+    );
+    assert!(
+        bc.windows(2).any(|w| w == b"OK"),
+        "native bytecode must embed raw UTF-8 bytes for CFG string return"
+    );
+    assert!(
+        bc.windows(long_str.len().min(32)).any(|w| w == &long_str.as_bytes()[..32]),
+        "native bytecode must embed first word of multi-word string return"
+    );
+}
+
+#[test]
+fn non_literal_dynamic_return_evaluates_before_writing_abi_header() {
+    let mir = MirModule {
+        name: "DynLabel".into(),
+        version: 1,
+        events: vec![],
+        singleton_records: ["Cfg".to_string()].into_iter().collect(),
+        init: None,
+        functions: vec![MirFunction {
+            name: "label".into(),
+            is_action: false,
+            automated: false,
+            automated_interval: None,
+            auth_check: None,
+            params: vec![
+                ("cfg".into(), MirType::Record("Cfg".into()), false),
+                ("key".into(), MirType::Address, false),
+            ],
+            ret_ty: MirType::String,
+            blocks: vec![MirBlock {
+                id: 0,
+                stmts: vec![],
+                terminator: MirTerminator::Return(Some(MirValue::Index {
+                    base: Box::new(MirValue::Field {
+                        base: "cfg".into(),
+                        field: "labels".into(),
+                    }),
+                    index: Box::new(MirValue::Local("key".into())),
+                })),
+            }],
+        }],
+    };
+
+    let yul = emit_yul_from_mir(&mir);
+    let m64 = yul.find("mstore(64, sload(mapSlot(").expect("must emit mapSlot into mstore(64, ...)");
+    let m0 = yul[m64..].find("mstore(0, 0x20)").expect("must write mstore(0, 0x20) after mstore(64, ...)");
+    let m32 = yul[m64..].find("mstore(32, 32)").expect("must write mstore(32, 32) after mstore(64, ...)");
+    assert!(m0 < m32, "expected offset 0 header before offset 32 length");
+
+    // Native bytecode must emit `PUSH1 0x40; MSTORE` (60 40 52) after `KECCAK256` (20)
+    // and before `PUSH1 0x20; PUSH0; MSTORE` (60 20 5f 52).
+    let bc = zork_backend_evm::asm::assemble_mir_to_evm(&mir);
+    let pos_m64 = bc
+        .windows(3)
+        .position(|w| w == [0x60, 0x40, 0x52])
+        .expect("native bytecode must store value at offset 64");
+    let pos_keccak = bc[..pos_m64]
+        .iter()
+        .rposition(|&b| b == 0x20)
+        .expect("map lookup must compute keccak256 before storing at offset 64");
+    assert!(pos_keccak < pos_m64);
+    let pos_m0 = bc[pos_m64..]
+        .windows(4)
+        .position(|w| w == [0x60, 0x20, 0x5f, 0x52])
+        .expect("native bytecode must write 0x20 header at offset 0 after offset 64");
+    assert!(pos_m0 > 0);
+}

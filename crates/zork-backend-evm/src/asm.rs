@@ -1159,17 +1159,59 @@ fn emit_fn_blocks(
                     ops.push(Op::PushLabel("init_done"));
                     ops.push(Op::Jump);
                 } else if func.ret_ty != MirType::Unit {
-                    if let Some(v) = val_opt {
-                        emit_val_ops(v, env, layout, ops);
+                    if is_dynamic_abi_type(&func.ret_ty) {
+                        let total_len = match val_opt {
+                            Some(MirValue::Str(s)) => {
+                                ops.push(push_u64(0x20));
+                                ops.push(Op::Push0);
+                                ops.push(Op::MStore);
+                                let (len, words) = abi_encode_dynamic_words(s.as_bytes());
+                                ops.push(push_u64(len as u64));
+                                ops.push(push_u64(32));
+                                ops.push(Op::MStore);
+                                for (wi, word) in words.iter().enumerate() {
+                                    ops.push(push_bytes_trimmed(word));
+                                    ops.push(push_u64(64 + (wi as u64) * 32));
+                                    ops.push(Op::MStore);
+                                }
+                                64 + (words.len() as u64) * 32
+                            }
+                            _ => {
+                                // Evaluate and store value at 64 before writing header
+                                // at 0/32 because map lookups clobber scratch memory 0..64.
+                                if let Some(v) = val_opt {
+                                    emit_val_ops(v, env, layout, ops);
+                                } else {
+                                    ops.push(Op::Push0);
+                                }
+                                ops.push(push_u64(64));
+                                ops.push(Op::MStore);
+                                ops.push(push_u64(0x20));
+                                ops.push(Op::Push0);
+                                ops.push(Op::MStore);
+                                ops.push(push_u64(32));
+                                ops.push(push_u64(32));
+                                ops.push(Op::MStore);
+                                96
+                            }
+                        };
+                        emit_guard_exit(ops);
+                        ops.push(push_u64(total_len));
+                        ops.push(Op::Push0);
+                        ops.push(Op::Return);
                     } else {
-                        ops.push(Op::Push1(1));
+                        if let Some(v) = val_opt {
+                            emit_val_ops(v, env, layout, ops);
+                        } else {
+                            ops.push(Op::Push1(1));
+                        }
+                        ops.push(Op::Push0);
+                        ops.push(Op::MStore);
+                        emit_guard_exit(ops);
+                        ops.push(Op::Push1(32));
+                        ops.push(Op::Push0);
+                        ops.push(Op::Return);
                     }
-                    ops.push(Op::Push0);
-                    ops.push(Op::MStore);
-                    emit_guard_exit(ops);
-                    ops.push(Op::Push1(32));
-                    ops.push(Op::Push0);
-                    ops.push(Op::Return);
                 } else {
                     emit_guard_exit(ops);
                     ops.push(Op::Stop);
