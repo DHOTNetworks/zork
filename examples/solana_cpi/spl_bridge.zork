@@ -1,0 +1,48 @@
+contract SplBridge
+  version 1
+
+  entity BridgeState
+    seed ["bridge"]
+    minted: u64
+    transferred: u64
+    burned: u64
+
+  init(s: mut BridgeState)
+    does
+      s.minted = 0
+      s.transferred = 0
+      s.burned = 0
+
+  action create_mint_acct(s: mut BridgeState, lamports: u64)
+    by owner
+    does
+      call system_create_account(lamports, 82, 3)
+
+  action init_spl_mint(s: mut BridgeState, decimals: u64)
+    by owner
+    does
+      call spl_initialize_mint(decimals)
+
+  action mint_spl(s: mut BridgeState, amount: u64)
+    by owner
+    requires amount > 0
+    does
+      s.minted = s.minted + amount
+      call spl_mint_to(amount)
+
+  action transfer_spl(s: mut BridgeState, amount: u64)
+    by owner
+    requires amount > 0
+    does
+      s.transferred = s.transferred + amount
+      call spl_transfer(amount)
+
+  action burn_spl(s: mut BridgeState, amount: u64)
+    by owner
+    requires amount > 0
+    does
+      s.burned = s.burned + amount
+      call spl_burn(amount)
+
+  view total_minted(s: BridgeState) -> u64
+    return s.minted

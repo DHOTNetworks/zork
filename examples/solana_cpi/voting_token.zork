@@ -1,0 +1,31 @@
+contract VotingToken
+  version 1
+
+  entity TokenState
+    total_supply: u64
+    balances: Dict<Address, u64>
+
+  init(s: mut TokenState)
+    does
+      s.total_supply = 0
+
+  action mint_to(s: mut TokenState, recipient: Address, amount: u64)
+    by anyone
+    requires amount > 0
+    does
+      s.balances[recipient] = s.balances[recipient] + amount
+      s.total_supply = s.total_supply + amount
+
+  action transfer_votes(s: mut TokenState, sender: Address, recipient: Address, amount: u64)
+    by anyone
+    requires amount > 0
+    requires s.balances[sender] >= amount
+    does
+      s.balances[sender] = s.balances[sender] - amount
+      s.balances[recipient] = s.balances[recipient] + amount
+
+  view balance_of(s: TokenState, who: Address) -> u64
+    return s.balances[who]
+
+  view supply(s: TokenState) -> u64
+    return s.total_supply

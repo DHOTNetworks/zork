@@ -8,6 +8,7 @@ fn emits_strict_yul_from_mir() {
         version: 1,
         events: vec![],
         singleton_records: Default::default(),
+        record_seeds: Default::default(),
         init: None,
         functions: vec![MirFunction {
             name: "withdraw".into(),
@@ -81,6 +82,7 @@ fn assembles_direct_evm_bytecode_with_push0_no_solc() {
         version: 2,
         events: vec![],
         singleton_records: Default::default(),
+        record_seeds: Default::default(),
         init: None,
         functions: vec![MirFunction {
             name: "ping".into(),
@@ -135,6 +137,7 @@ fn emits_keccak_keyed_record_and_nested_dict_slots() {
         version: 1,
         events: vec![],
         singleton_records: Default::default(),
+        record_seeds: Default::default(),
         init: Some(MirFunction {
             name: "init".into(),
             is_action: false,
@@ -208,6 +211,7 @@ fn hashes_string_dict_keys_distinctly_and_encodes_large_ints_and_hex() {
         version: 1,
         events: vec![],
         singleton_records: Default::default(),
+        record_seeds: Default::default(),
         init: Some(MirFunction {
             name: "init".into(),
             is_action: false,
@@ -274,6 +278,7 @@ fn emits_full_abi_entries_keccak_event_topic_and_staticcall_safe_view() {
         version: 1,
         events: vec![],
         singleton_records: Default::default(),
+        record_seeds: Default::default(),
         init: None,
         functions: vec![
             MirFunction {
@@ -327,6 +332,7 @@ fn emits_full_abi_entries_keccak_event_topic_and_staticcall_safe_view() {
         version: 1,
         events: vec![],
         singleton_records: Default::default(),
+        record_seeds: Default::default(),
         init: Some(MirFunction {
             name: "init".into(),
             is_action: false,
@@ -371,6 +377,7 @@ fn view_with_local_let_and_binop_is_staticcall_safe_in_yul_and_native() {
         version: 1,
         events: vec![],
         singleton_records: Default::default(),
+        record_seeds: Default::default(),
         init: None,
         functions: vec![MirFunction {
             name: "sum_plus_one".into(),
@@ -477,6 +484,7 @@ fn canonical_event_topic_and_abi_match_declared_signature() {
             },
         ],
         singleton_records: Default::default(),
+        record_seeds: Default::default(),
         init: None,
         functions: vec![MirFunction {
             name: "send".into(),
@@ -573,6 +581,7 @@ fn emits_indexed_topics_and_abi_encoded_data_in_yul_and_native() {
             indexed: vec![true, true, false],
         }],
         singleton_records: Default::default(),
+        record_seeds: Default::default(),
         init: None,
         functions: vec![MirFunction {
             name: "send".into(),
@@ -632,6 +641,7 @@ fn dynamic_string_bytes_event_abi_head_tail_encoding() {
             indexed: vec![true, false, false, false],
         }],
         singleton_records: Default::default(),
+        record_seeds: Default::default(),
         init: None,
         functions: vec![MirFunction {
             name: "log_memo".into(),
@@ -697,6 +707,7 @@ fn owner_auth_uses_reserved_slot_1_and_scopes_resource_ops_in_yul() {
         version: 1,
         events: vec![],
         singleton_records: Default::default(),
+        record_seeds: Default::default(),
         init: Some(MirFunction {
             name: "init".into(),
             is_action: false,
@@ -802,6 +813,7 @@ fn singleton_entities_omit_bytes32_params_and_use_direct_storage_slots() {
         version: 1,
         events: vec![],
         singleton_records: singletons,
+        record_seeds: Default::default(),
         init: Some(MirFunction {
             name: "init".into(),
             is_action: false,
@@ -931,6 +943,7 @@ fn singleton_destroy_automated_and_local_val_never_reference_undeclared_arg() {
             indexed: vec![false],
         }],
         singleton_records: singletons,
+        record_seeds: Default::default(),
         init: None,
         functions: vec![
             MirFunction {
@@ -1012,6 +1025,7 @@ fn dynamic_string_return_abi_encoding_yul_and_native() {
         version: 1,
         events: vec![],
         singleton_records: Default::default(),
+        record_seeds: Default::default(),
         init: None,
         functions: vec![
             MirFunction {
@@ -1135,6 +1149,7 @@ fn non_literal_dynamic_return_evaluates_before_writing_abi_header() {
         version: 1,
         events: vec![],
         singleton_records: ["Cfg".to_string()].into_iter().collect(),
+        record_seeds: Default::default(),
         init: None,
         functions: vec![MirFunction {
             name: "label".into(),

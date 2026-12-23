@@ -8,6 +8,7 @@ fn emits_solana_sbf_llvm_ir_and_idl_from_mir() {
         version: 1,
         events: vec![],
         singleton_records: Default::default(),
+        record_seeds: Default::default(),
         init: None,
         functions: vec![MirFunction {
             name: "execute_proposal".into(),
@@ -49,6 +50,7 @@ fn emits_map_type_in_solana_idl() {
         version: 1,
         events: vec![],
         singleton_records: Default::default(),
+        record_seeds: Default::default(),
         init: None,
         functions: vec![MirFunction {
             name: "set_balance".into(),
@@ -83,6 +85,7 @@ fn emits_sbf_rust_crate_with_init_defaults_dict_and_per_id_keys() {
         version: 1,
         events: vec![],
         singleton_records: Default::default(),
+        record_seeds: Default::default(),
         init: Some(MirFunction {
             name: "init".into(),
             is_action: false,
@@ -175,6 +178,7 @@ fn enforces_owner_and_field_auth_checks_after_binding_params() {
         version: 1,
         events: vec![],
         singleton_records: Default::default(),
+        record_seeds: Default::default(),
         init: None,
         functions: vec![
             MirFunction {
@@ -227,6 +231,7 @@ fn resource_mint_burn_transfer_share_record_amount_key() {
         version: 1,
         events: vec![],
         singleton_records: Default::default(),
+        record_seeds: Default::default(),
         init: None,
         functions: vec![
             MirFunction {
@@ -320,6 +325,7 @@ fn preserves_u128_values_and_lowers_llvm_ir_bodies() {
         version: 1,
         events: vec![],
         singleton_records: Default::default(),
+        record_seeds: Default::default(),
         init: Some(MirFunction {
             name: "init".into(),
             is_action: false,
@@ -388,6 +394,7 @@ fn llvm_ir_combines_record_id_and_dict_index_keys() {
         version: 1,
         events: vec![],
         singleton_records: Default::default(),
+        record_seeds: Default::default(),
         init: None,
         functions: vec![MirFunction {
             name: "move_and_log".into(),
@@ -477,6 +484,7 @@ fn llvm_ir_lowers_view_return_data_and_multiblock_cfg() {
         version: 1,
         events: vec![],
         singleton_records: Default::default(),
+        record_seeds: Default::default(),
         init: None,
         functions: vec![
             MirFunction {
@@ -581,6 +589,7 @@ fn build_full_parity_mir() -> MirModule {
         version: 1,
         events: vec![],
         singleton_records: Default::default(),
+        record_seeds: Default::default(),
         init: Some(MirFunction {
             name: "init".into(),
             is_action: false,
@@ -945,7 +954,14 @@ fn llvm_ir_has_nounwind_self_contained_helpers_and_links_sbf_so() {
                 assert!(
                     matches!(
                         sym,
-                        "abort" | "sol_log_" | "sol_set_return_data" | "sol_get_clock_sysvar"
+                        "abort"
+                            | "sol_log_"
+                            | "sol_set_return_data"
+                            | "sol_get_clock_sysvar"
+                            | "sol_invoke_signed_c"
+                            | "sol_create_program_address"
+                            | "sol_try_find_program_address"
+                            | "sol_sha256"
                     ),
                     "unexpected undefined symbol in SBF .so: {sym}\nfull nm:\n{syms}"
                 );
@@ -1369,6 +1385,7 @@ fn rust_and_llvm_enforce_min_accounts_parity() {
         version: 1,
         events: vec![],
         singleton_records: Default::default(),
+        record_seeds: Default::default(),
         init: Some(MirFunction {
             name: "init".into(),
             is_action: true,
@@ -1414,6 +1431,156 @@ fn rust_and_llvm_enforce_min_accounts_parity() {
     assert!(ll.contains("icmp sge i64 %num_accounts, 3"));
     assert!(ll.contains("err_accts_0:\n  ret i64 1"));
     assert!(rs.contains("if num_accounts < 3 { return 1; }"));
-    assert!(rs.contains("zork_action_0(state_data, state_len, ix_data, ix_len, caller, has_signer, &signers, num_signers, num_accounts)"));
-    assert!(rs.contains("zork_init(state_data, state_len, ix_data, ix_len, caller, has_signer, &signers, num_signers, num_accounts)"));
+    assert!(rs.contains("zork_action_0(state_data, state_len, ix_data, ix_len, caller, has_signer, &signers, num_signers, num_accounts, program_id, acct_infos.as_ptr())"));
+    assert!(rs.contains("zork_init(state_data, state_len, ix_data, ix_len, caller, has_signer, &signers, num_signers, num_accounts, program_id, acct_infos.as_ptr())"));
+}
+
+#[test]
+fn cpi_pda_pubkey_and_spl_helpers_emit_cleanly_in_rust_llvm_and_idl() {
+    let mut record_seeds = std::collections::BTreeMap::new();
+    record_seeds.insert(
+        "DaoState".to_string(),
+        vec![MirValue::Str("dao_state".to_string())],
+    );
+
+    let mir = MirModule {
+        name: "CpiDao".to_string(),
+        version: 1,
+        events: vec![],
+        singleton_records: Default::default(),
+        record_seeds,
+        init: Some(MirFunction {
+            name: "init".to_string(),
+            is_action: false,
+            automated: false,
+            automated_interval: None,
+            auth_check: None,
+            params: vec![("state".to_string(), MirType::Record("DaoState".to_string()), true)],
+            ret_ty: MirType::Unit,
+            blocks: vec![MirBlock {
+                id: 0,
+                stmts: vec![],
+                terminator: MirTerminator::Return(None),
+            }],
+        }),
+        functions: vec![
+            MirFunction {
+                name: "mint_votes".to_string(),
+                is_action: true,
+                automated: false,
+                automated_interval: None,
+                auth_check: Some(MirValue::Owner),
+                params: vec![
+                    ("state".to_string(), MirType::Record("DaoState".to_string()), true),
+                    ("to".to_string(), MirType::Address, false),
+                    ("amount".to_string(), MirType::Uint(64), false),
+                ],
+                ret_ty: MirType::Unit,
+                blocks: vec![MirBlock {
+                    id: 0,
+                    stmts: vec![MirStmt::ExternalCall {
+                        target: "voting_token_mint".to_string(),
+                        args: vec![
+                            MirValue::Int("0".to_string()),
+                            MirValue::Local("to".to_string()),
+                            MirValue::Local("amount".to_string()),
+                        ],
+                    }],
+                    terminator: MirTerminator::Return(None),
+                }],
+            },
+            MirFunction {
+                name: "spl_ops".to_string(),
+                is_action: true,
+                automated: false,
+                automated_interval: None,
+                auth_check: Some(MirValue::Owner),
+                params: vec![
+                    ("state".to_string(), MirType::Record("DaoState".to_string()), true),
+                    ("amount".to_string(), MirType::Uint(64), false),
+                ],
+                ret_ty: MirType::Unit,
+                blocks: vec![MirBlock {
+                    id: 0,
+                    stmts: vec![
+                        MirStmt::ExternalCall {
+                            target: "system_create_account".to_string(),
+                            args: vec![MirValue::Int("1000000".to_string()), MirValue::Int("82".to_string())],
+                        },
+                        MirStmt::ExternalCall {
+                            target: "spl_initialize_mint".to_string(),
+                            args: vec![MirValue::Int("6".to_string())],
+                        },
+                        MirStmt::ExternalCall {
+                            target: "spl_mint_to".to_string(),
+                            args: vec![MirValue::Local("amount".to_string())],
+                        },
+                        MirStmt::ExternalCall {
+                            target: "spl_transfer".to_string(),
+                            args: vec![MirValue::Local("amount".to_string())],
+                        },
+                        MirStmt::ExternalCall {
+                            target: "spl_burn".to_string(),
+                            args: vec![MirValue::Local("amount".to_string())],
+                        },
+                    ],
+                    terminator: MirTerminator::Return(None),
+                }],
+            },
+        ],
+    };
+
+    // 1. Rust SBF crate checks
+    let rs = zork_backend_solana::emit_sbf_rust_crate(&mir);
+    assert!(!rs.contains("// external CPI call:"), "Rust CPI stub must be gone");
+    assert!(rs.contains("SYSCALL_SOL_INVOKE_SIGNED_C: u64 = 0xa22b_9c85"));
+    assert!(rs.contains("SYSCALL_SOL_CREATE_PROGRAM_ADDRESS: u64 = 0x9377_323c"));
+    assert!(rs.contains("SYSCALL_SOL_TRY_FIND_PROGRAM_ADDRESS: u64 = 0x4850_4a38"));
+    assert!(rs.contains("SYSCALL_SOL_SHA256: u64 = 0x11f4_9d86"));
+    assert!(rs.contains("fn kv_get_pubkey("));
+    assert!(rs.contains("fn kv_set_pubkey("));
+    assert!(rs.contains("fn pubkey_eq("));
+    assert!(rs.contains("sol_try_find_program_address_raw("));
+    assert!(rs.contains("return 19;"));
+    assert!(rs.contains("cpi_invoke_zork("));
+    assert!(rs.contains("sol_system_create_account("));
+    assert!(rs.contains("sol_spl_initialize_mint("));
+    assert!(rs.contains("sol_spl_mint_to("));
+    assert!(rs.contains("sol_spl_transfer("));
+    assert!(rs.contains("sol_spl_burn("));
+    assert!(rs.contains("if num_accounts < 3 {\n        return 1;\n    }"));
+    assert!(rs.contains("if prog_info.executable == 0 {\n        return 8;\n    }"));
+    assert!(rs.contains("fn sol_invoke_signed_if_pda("));
+    assert!(rs.contains("let _group = [SolSignerSeedsC {"));
+
+    // 2. LLVM IR (symbol mode) checks
+    let ll = emit_llvm_ir_from_mir(&mir);
+    assert!(!ll.contains("; sol_invoke_signed CPI"), "LLVM CPI stub must be gone");
+    assert!(ll.contains("@zork_kv_get_pubkey("));
+    assert!(ll.contains("@zork_kv_set_pubkey("));
+    assert!(ll.contains("@zork_pubkey_eq("));
+    assert!(ll.contains("@zork_verify_pda("));
+    assert!(ll.contains("@sol_try_find_program_address("));
+    assert!(ll.contains("@zork_cpi_invoke_zork("));
+    assert!(ll.contains("no_callee:\n  ret i64 1"));
+    assert!(ll.contains("not_exec:\n  ret i64 8"));
+    assert!(ll.contains("@zork_spl_invoke_if_pda("));
+    assert!(ll.contains("@sol_invoke_signed_c("));
+    assert!(ll.contains("@zork_system_create_account("));
+    assert!(ll.contains("@zork_spl_initialize_mint("));
+    assert!(ll.contains("@zork_spl_mint_to("));
+    assert!(ll.contains("@zork_spl_transfer("));
+    assert!(ll.contains("@zork_spl_burn("));
+
+    // 3. LLVM IR (SBPF v3 direct syscall hash mode) checks
+    let ll_v3 = zork_backend_solana::emit_llvm_ir_sbf_v3_from_mir(&mir);
+    assert!(ll_v3.contains(&format!("inttoptr (i64 {} to ptr)", 0xa22b_9c85u64)));
+    assert!(ll_v3.contains(&format!("inttoptr (i64 {} to ptr)", 0x4850_4a38u64)));
+    assert!(!ll_v3.contains("declare i64 @sol_invoke_signed_c"));
+    assert!(!ll_v3.contains("declare i64 @sol_try_find_program_address"));
+
+    // 4. IDL JSON checks
+    let idl = emit_idl_json_from_mir(&mir);
+    assert!(idl.contains(r#""pda":{"seeds":[{"kind":"const","value":"dao_state"}]}"#));
+    assert!(idl.contains(r#""cpi":true"#));
 }

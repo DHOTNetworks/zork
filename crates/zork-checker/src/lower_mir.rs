@@ -90,6 +90,7 @@ pub fn lower_contract_to_mir(contract: &Contract) -> MirModule {
     let mut entity_map: HashMap<String, &EntityDecl> = HashMap::new();
     let mut entity_order: Vec<&EntityDecl> = Vec::new();
     let mut singleton_records: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut record_seeds: std::collections::BTreeMap<String, Vec<MirValue>> = std::collections::BTreeMap::new();
     let mut res_balance_fields: HashMap<String, String> = HashMap::new();
     let mut used_entity_types: HashSet<String> = HashSet::new();
     let mut helpers: HashMap<String, &HelperDecl> = HashMap::new();
@@ -158,6 +159,10 @@ pub fn lower_contract_to_mir(contract: &Contract) -> MirModule {
                 }
                 if e.is_singleton {
                     singleton_records.insert(e.name.clone());
+                }
+                if !e.seeds.is_empty() {
+                    let lowered_seeds: Vec<MirValue> = e.seeds.iter().map(lower_seed_expr).collect();
+                    record_seeds.insert(e.name.clone(), lowered_seeds);
                 }
                 entity_map.insert(e.name.clone(), e);
                 entity_order.push(e);
@@ -514,8 +519,34 @@ pub fn lower_contract_to_mir(contract: &Contract) -> MirModule {
         version: contract.version.unwrap_or(1),
         events,
         singleton_records,
+        record_seeds,
         init: init_fn,
         functions,
+    }
+}
+
+fn lower_seed_expr(expr: &Expr) -> MirValue {
+    match expr {
+        Expr::Str(s, _) => MirValue::Str(s.clone()),
+        Expr::Int(n, _) => MirValue::Int(n.clone()),
+        Expr::Hex(h, _) => MirValue::Int(h.clone()),
+        Expr::Bool(b, _) => MirValue::Bool(*b),
+        Expr::Caller(_) => MirValue::Caller,
+        Expr::Owner(_) => MirValue::Owner,
+        Expr::Ident(name, _) => MirValue::Local(name.clone()),
+        Expr::FieldAccess { base, field, .. } => {
+            let base_name = match base.as_ref() {
+                Expr::Ident(n, _) => n.clone(),
+                Expr::Caller(_) => "caller".to_string(),
+                Expr::Owner(_) => "owner".to_string(),
+                other => crate::fmt_expr(other),
+            };
+            MirValue::Field {
+                base: base_name,
+                field: field.clone(),
+            }
+        }
+        other => MirValue::Str(crate::fmt_expr(other)),
     }
 }
 

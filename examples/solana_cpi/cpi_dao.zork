@@ -1,0 +1,33 @@
+contract CpiDao
+  version 1
+
+  entity DaoState
+    seed ["dao_state"]
+    total_distributed: u64
+    proposal_count: u64
+
+  init(d: mut DaoState)
+    does
+      d.total_distributed = 0
+      d.proposal_count = 0
+
+  action distribute_votes(d: mut DaoState, recipient: Address, amount: u64)
+    by owner
+    requires amount > 0
+    does
+      d.total_distributed = d.total_distributed + amount
+      call voting_token_mint(0, 0, recipient, amount)
+
+  action transfer_via_cpi(d: mut DaoState, sender: Address, recipient: Address, amount: u64)
+    by owner
+    requires amount > 0
+    does
+      call voting_token_transfer(1, 0, sender, recipient, amount)
+
+  action check_token_owner(d: mut DaoState)
+    by owner
+    does
+      call require_owner(2, 1)
+
+  view distributed(d: DaoState) -> u64
+    return d.total_distributed

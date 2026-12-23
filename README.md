@@ -10,7 +10,7 @@
 
 <p align="center">
   <img src="https://img.shields.io/crates/v/zorkc?style=flat-square&color=00D4AA&label=crates.io" alt="crates.io" />
-  <img src="https://img.shields.io/badge/tests-117%2F117%20passing-22C55E?style=flat-square" alt="Tests" />
+  <img src="https://img.shields.io/badge/tests-124%2F124%20passing-22C55E?style=flat-square" alt="Tests" />
   <img src="https://img.shields.io/badge/warnings-0%20%7C%20clippy%20clean-22C55E?style=flat-square" alt="Warnings" />
   <img src="https://img.shields.io/badge/Z3%20SMT-7%2F7%20VERIFIED-6366F1?style=flat-square" alt="Z3" />
   <img src="https://img.shields.io/badge/EVM-Shanghai%20%7C%20Cancun%20%7C%20Osaka-F59E0B?style=flat-square" alt="EVM" />
@@ -28,6 +28,7 @@ cargo install zork-lsp     # Optional Language Server
   <a href="https://github.com/DHOTNetworks/zork-starter-token/generate"><strong>Use Token Template</strong></a> &bull;
   <a href="https://github.com/DHOTNetworks/zork-starter-dao/generate"><strong>Use DAO Template</strong></a> &bull;
   <a href="SYNTAX.md">Language Spec</a> &bull;
+  <a href="CHEATSHEET.md">Cheat Sheet (Solidity &amp; Anchor)</a> &bull;
   <a href="examples/README.md">Examples &amp; Parity Matrix</a> &bull;
   <a href="skills/zork-contracts/SKILL.md">AI Agent Skill</a>
 </p>
@@ -36,8 +37,10 @@ cargo install zork-lsp     # Optional Language Server
 
 Zork reads like a real contract — no inheritance mazes, no `#[derive(Accounts)]` boilerplate, and no silent missing auth checks — while enforcing **Move-like linear resource safety**, **compile-time Checks-Effects-Interactions (CEI)**, **checked arithmetic with decimal units**, **mandatory authorization**, and **Z3 SMT invariant proofs**.
 
-## Highlights (v0.3.4)
+## Highlights (v0.4.1)
 
+- **Native Solana CPI, PDAs & SPL Token (`v0.4.1`)**: Real `sol_invoke_signed_c` cross-program calls (`CpiDao → VotingToken`), `seed ["..."]` PDA validation (`Custom(19)`), lossless 32-byte `Pubkey` storage, and built-in System Program & PDA-signed SPL Token CPI helpers — live-verified on **Agave `4.4.2`** in **both** `.ll` SBPF v3 and `.rs` SBF (`21/21` each, 0 undefined symbols). See [examples/solana_cpi/README.md](examples/solana_cpi/README.md).
+- **Solidity-Style EVM Singletons & MetaMask-Ready ERC-20 (`v0.4`)**: Explicit `singleton entity` omits `bytes32` record IDs from EVM ABIs/selectors/calldata and binds fields directly to fixed storage slots (Solana stays untouched); dynamic ABI `String`/`Bytes` return encoding powers [erc20_standard.zork](examples/token_suite/modules/erc20_standard.zork) (`name`, `symbol`, `decimals`, `totalSupply`, `balanceOf`, `transfer`, `approve`, `transferFrom`).
 - **Zero-`solc` Direct EVM Bytecode Assembler**: Emits deployable `.bin` directly in pure Rust across **Shanghai** (`PUSH0`), **Cancun** (EIP-1153 `TLOAD`/`TSTORE`/`MCOPY`), and **Osaka** (EIP-7939 `CLZ`), alongside auditable strict **Yul** and Ethereum **Keccak-256 ABI JSON**.
 - **Dual Solana SBPF v3 Backends**: Both standalone **LLVM IR → SBPF v3 `.so`** (`zorkc build --target solana --emit-sbf`, **0 undefined symbols**, direct murmur3_32 syscalls) and **zero-dependency `no_std` Rust SBF crate** (`cargo-build-sbf`) run live on **Agave `4.4.2`** with 128-bit KV storage, multi-signer verification, `sol_get_clock_sysvar`, and `sol_set_return_data`.
 - **Full `Dict<K, V>`, `List<T>`, `Array<T, N>` & Indexed Events**: Lexer → parser → scoped type checker → MIR → EVM keccak-keyed mappings & Solana 128-bit `hash_combine_128` keys, plus `LOG1`–`LOG4` events with canonical `keccak256("Event(type1,...)")` topics and dynamic ABI head/tail `String`/`Bytes` encoding.
@@ -59,6 +62,8 @@ Every production and conformance contract below passes **Z3 formal verification*
 | [`prod_multisig`](examples/production/prod_multisig.zork) | **PASS × 4** | **16/16** | **16/16** | `VERIFIED (2)` |
 | [`prod_amm`](examples/production/prod_amm.zork) | **PASS × 4** | **18/18** | **18/18** | `VERIFIED (3)` |
 | [`dao` (`Web3Dao`)](examples/dao_suite/dao.zork) | **53/53 × 4 + 9/9 sub-modules** | Deployed (0 undef) | **18/18** (prior run) | `VERIFIED (3)` |
+| [`token_suite` (11 contracts)](examples/token_suite/) | **684/684** | **104/104 + 10 modules** | **104/104** | `VERIFIED (11/11)` |
+| [`solana_cpi` (`CpiDao`, `SplBridge`)](examples/solana_cpi/) | *(Solana-native)* | **21/21** | **21/21** | — |
 
 ---
 

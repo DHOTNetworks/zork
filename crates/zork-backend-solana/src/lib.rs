@@ -7,6 +7,43 @@ use zork_ir::ZirModule;
 const INIT_KEY: u128 = 0x5a4f_524b_494e_4954_5a4f_524b_494e_4955; // "ZORKINITZORKINIT" | 1
 const OWNER_KEY: u128 = 0x5a4f_524b_4f57_4e53_5a4f_524b_4f57_4e53; // "ZORKOWNSZORKOWNS" | 1
 const CALLER_KEY_SEED: u128 = 0x4341_4c4c_4552_0001_4341_4c4c_4552_0001;
+#[allow(dead_code)]
+const PUBKEY_HI_TAG: u128 = 0x5055_4232_5055_4232_5055_4232_5055_4233; // "PUB2PUB2PUB2PUB2" | 1
+
+fn literal_seed_bytes(seeds: &[MirValue]) -> Option<Vec<Vec<u8>>> {
+    if seeds.is_empty() {
+        return None;
+    }
+    let mut out = Vec::with_capacity(seeds.len());
+    for s in seeds {
+        match s {
+            MirValue::Str(lit) => out.push(lit.as_bytes().to_vec()),
+            MirValue::Int(num) => out.push(parse_u128_lit(num).to_le_bytes().to_vec()),
+            _ => return None,
+        }
+    }
+    Some(out)
+}
+
+fn first_literal_pda_seeds(mir: &MirModule) -> Option<(String, Vec<Vec<u8>>)> {
+    for (rec_name, seeds) in &mir.record_seeds {
+        if let Some(bytes) = literal_seed_bytes(seeds) {
+            return Some((rec_name.clone(), bytes));
+        }
+    }
+    None
+}
+
+fn format_byte_slice_rs(bytes: &[u8]) -> String {
+    let items: Vec<String> = bytes.iter().map(|b| format!("{b}u8")).collect();
+    format!("&[{}]", items.join(", "))
+}
+
+fn func_has_external_call(func: &MirFunction) -> bool {
+    func.blocks
+        .iter()
+        .any(|bb| bb.stmts.iter().any(|s| matches!(s, MirStmt::ExternalCall { .. })))
+}
 
 /// Deterministic 128-bit dual-hash key (matches the runtime helper emitted in SBF Rust code).
 /// Combines FNV-1a (low 64 bits) with an orthogonal SplitMix/golden-ratio mix (high 64 bits).
@@ -650,8 +687,81 @@ fn emit_rust_stmt(
         MirStmt::Emit { event_name, .. } => {
             out.push_str(&format!("                sol_log_bytes(b\"{event_name}\");\n"));
         }
-        MirStmt::ExternalCall { target, .. } => {
-            out.push_str(&format!("                // external CPI call: {target}\n"));
+        MirStmt::ExternalCall { target, args } => {
+            let lower_args: Vec<String> = args
+                .iter()
+                .map(|a| emit_rust_value(a, record_types, locals, ty_info))
+                .collect();
+            let t = target.as_str();
+            if t == "external_hook" {
+                out.push_str("                sol_log_bytes(b\"external_hook\");\n");
+            } else if t == "system_create_account" || t == "SystemProgram::create_account" {
+                let lamports = lower_args.first().map(String::as_str).unwrap_or("0u128");
+                let space = lower_args.get(1).map(String::as_str).unwrap_or("0u128");
+                if let Some(owner_idx) = lower_args.get(2) {
+                    out.push_str(&format!(
+                        "                {{ let _oi = ({owner_idx}) as usize; if _oi >= num_accounts {{ return 1; }} let _cpi_rc = sol_system_create_account(acct_infos, num_accounts, ({lamports}) as u64, ({space}) as u64, (*acct_infos.add(_oi)).key); if _cpi_rc != 0 {{ return _cpi_rc; }} }}\n"
+                    ));
+                } else {
+                    out.push_str(&format!(
+                        "                {{ let _cpi_rc = sol_system_create_account(acct_infos, num_accounts, ({lamports}) as u64, ({space}) as u64, program_id); if _cpi_rc != 0 {{ return _cpi_rc; }} }}\n"
+                    ));
+                }
+            } else if t == "spl_initialize_mint" || t == "SplToken::initialize_mint" {
+                let decimals = lower_args.first().map(String::as_str).unwrap_or("0u128");
+                out.push_str(&format!(
+                    "                {{ let _mint_auth = if num_accounts >= 4 {{ (*acct_infos.add(3)).key as *const u8 }} else {{ program_id }}; let _cpi_rc = sol_spl_initialize_mint(acct_infos, num_accounts, ({decimals}) as u8, _mint_auth); if _cpi_rc != 0 {{ return _cpi_rc; }} }}\n"
+                ));
+            } else if t == "spl_mint_to" || t == "SplToken::mint_to" {
+                let amount = lower_args.first().map(String::as_str).unwrap_or("0u128");
+                out.push_str(&format!(
+                    "                {{ let _cpi_rc = sol_spl_mint_to(acct_infos, num_accounts, ({amount}) as u64, program_id); if _cpi_rc != 0 {{ return _cpi_rc; }} }}\n"
+                ));
+            } else if t == "spl_transfer" || t == "SplToken::transfer" {
+                let amount = lower_args.first().map(String::as_str).unwrap_or("0u128");
+                out.push_str(&format!(
+                    "                {{ let _cpi_rc = sol_spl_transfer(acct_infos, num_accounts, ({amount}) as u64, program_id); if _cpi_rc != 0 {{ return _cpi_rc; }} }}\n"
+                ));
+            } else if t == "spl_burn" || t == "SplToken::burn" {
+                let amount = lower_args.first().map(String::as_str).unwrap_or("0u128");
+                out.push_str(&format!(
+                    "                {{ let _cpi_rc = sol_spl_burn(acct_infos, num_accounts, ({amount}) as u64, program_id); if _cpi_rc != 0 {{ return _cpi_rc; }} }}\n"
+                ));
+            } else if t == "require_owner" || t == "check_owner" {
+                let acct_idx = lower_args.first().map(String::as_str).unwrap_or("2u128");
+                let prog_idx = lower_args.get(1).map(String::as_str).unwrap_or("1u128");
+                out.push_str(&format!(
+                    "                {{ let _ai = ({acct_idx}) as usize; let _pi = ({prog_idx}) as usize; if _ai >= num_accounts || _pi >= num_accounts {{ return 1; }} if !pubkey_eq((*acct_infos.add(_ai)).owner, (*acct_infos.add(_pi)).key) {{ return 8; }} }}\n"
+                ));
+            } else {
+                // Real cross-program invocation via sol_invoke_signed_c:
+                // args[0] = target instruction discriminant (u8), args[1..] = 16-byte LE u128 args
+                let n_extra = lower_args.len().saturating_sub(1).min(15);
+                let ix_len = 1 + n_extra * 16;
+                out.push_str(&format!(
+                    "                // CPI: {target} via sol_invoke_signed_c\n\
+                     \x20               {{\n\
+                     \x20                   let mut _cpi_ix = [0u8; {ix_len}];\n"
+                ));
+                if let Some(disc_expr) = lower_args.first() {
+                    out.push_str(&format!(
+                        "                    _cpi_ix[0] = ({disc_expr}) as u8;\n"
+                    ));
+                }
+                for (i, arg_expr) in lower_args.iter().skip(1).take(15).enumerate() {
+                    let off = 1 + i * 16;
+                    out.push_str(&format!(
+                        "                    let _ab{i} = ({arg_expr}).to_le_bytes();\n\
+                         \x20                   let mut _ai{i} = 0usize;\n\
+                         \x20                   while _ai{i} < 16 {{ _cpi_ix[{off} + _ai{i}] = _ab{i}[_ai{i}]; _ai{i} += 1; }}\n"
+                    ));
+                }
+                out.push_str(&format!(
+                    "                    let _cpi_rc = cpi_invoke_zork(acct_infos, num_accounts, program_id, _cpi_ix.as_ptr(), {ix_len});\n\
+                     \x20                   if _cpi_rc != 0 {{ return _cpi_rc; }}\n\
+                     \x20               }}\n"
+                ));
+            }
         }
     }
 }
@@ -663,6 +773,7 @@ fn emit_rust_function(
     is_init: bool,
     requires_init: bool,
     mod_info: &ModuleTypeInfo,
+    pda_seeds: Option<&[Vec<u8>]>,
 ) {
     let record_types = build_record_param_map(func);
     let locals = collect_local_vars(func);
@@ -680,8 +791,40 @@ fn emit_rust_function(
          \x20   signers: &[u128; MAX_ACCOUNTS],\n\
          \x20   num_signers: usize,\n\
          \x20   num_accounts: usize,\n\
+         \x20   program_id: *const u8,\n\
+         \x20   acct_infos: *const SolAccountInfoC,\n\
          ) -> u64 {{\n"
     ));
+
+    // Runtime PDA seed validation from MirModule.record_seeds
+    if let Some(seeds) = pda_seeds {
+        if !seeds.is_empty() {
+            out.push_str("    // PDA seed validation via sol_try_find_program_address\n");
+            out.push_str("    {\n");
+            for (i, s) in seeds.iter().enumerate() {
+                out.push_str(&format!(
+                    "        let _seed_b{i}: &[u8] = {};\n",
+                    format_byte_slice_rs(s)
+                ));
+            }
+            let seed_entries: Vec<String> = (0..seeds.len())
+                .map(|i| format!("SolSignerSeedC {{ addr: _seed_b{i}.as_ptr(), len: _seed_b{i}.len() as u64 }}"))
+                .collect();
+            out.push_str(&format!(
+                "        if num_accounts == 0 {{ return 1; }}\n\
+                 \x20       let _pda_seeds: [SolSignerSeedC; {}] = [{}];\n\
+                 \x20       let mut _derived_pda = [0u8; 32];\n\
+                 \x20       let mut _pda_bump = 0u8;\n\
+                 \x20       let _pda_rc = sol_try_find_program_address_raw(_pda_seeds.as_ptr(), {}u64, program_id, _derived_pda.as_mut_ptr(), &mut _pda_bump);\n\
+                 \x20       if _pda_rc != 0 {{ return 19; }}\n\
+                 \x20       if !pubkey_eq((*acct_infos).key, _derived_pda.as_ptr()) {{ return 19; }}\n\
+                 \x20   }}\n",
+                seeds.len(),
+                seed_entries.join(", "),
+                seeds.len()
+            ));
+        }
+    }
 
     // Strict instruction length bounds check (no silent zero-padding on truncated ix_data)
     let min_ix_len = 1 + func.params.len() * 16;
@@ -862,6 +1005,12 @@ const SYSCALL_SOL_LOG: u64 = 0x2075_59bd;
 const SYSCALL_SOL_SET_RETURN_DATA: u64 = 0xa226_d3eb;
 const SYSCALL_SOL_GET_CLOCK_SYSVAR: u64 = 0xd56b_5fe9;
 const SYSCALL_ABORT: u64 = 0xb6fc_1a11;
+const SYSCALL_SOL_INVOKE_SIGNED_C: u64 = 0xa22b_9c85;
+#[allow(dead_code)]
+const SYSCALL_SOL_CREATE_PROGRAM_ADDRESS: u64 = 0x9377_323c;
+const SYSCALL_SOL_TRY_FIND_PROGRAM_ADDRESS: u64 = 0x4850_4a38;
+#[allow(dead_code)]
+const SYSCALL_SOL_SHA256: u64 = 0x11f4_9d86;
 
 struct LlvmLowerCtx {
     tmp_counter: usize,
@@ -870,7 +1019,9 @@ struct LlvmLowerCtx {
     field_types: BTreeMap<(String, String), MirType>,
     local_slots: BTreeMap<String, String>,
     event_globals: BTreeMap<String, (String, usize)>,
+    pda_seed_globals: Vec<(String, usize)>,
     ret_slot: Option<String>,
+    cpi_ix_slot: Option<String>,
     is_init: bool,
     sbf_v3_syscalls: bool,
 }
@@ -886,7 +1037,9 @@ impl LlvmLowerCtx {
             field_types: mod_info.field_types.clone(),
             local_slots: BTreeMap::new(),
             event_globals: BTreeMap::new(),
+            pda_seed_globals: Vec::new(),
             ret_slot: None,
+            cpi_ix_slot: None,
             is_init,
             sbf_v3_syscalls,
         }
@@ -1481,8 +1634,144 @@ impl LlvmLowerCtx {
                 out.push_str(&format!("  {rc} = call i64 @zork_kv_set(ptr %data, i64 %data_len, i128 {ck}, i128 {next})\n"));
                 self.check_rc(out, &rc);
             }
-            MirStmt::ExternalCall { target, .. } => {
-                out.push_str(&format!("  ; sol_invoke_signed CPI {target}\n"));
+            MirStmt::ExternalCall { target, args } => {
+                let lowered_args: Vec<String> = args.iter().map(|a| self.lower_val(out, a)).collect();
+                let t = target.as_str();
+                if t == "external_hook" {
+                    out.push_str("  ; abstract hook: external_hook\n");
+                } else if t == "system_create_account" || t == "SystemProgram::create_account" {
+                    let lamports = lowered_args.first().map(String::as_str).unwrap_or("0");
+                    let space = lowered_args.get(1).map(String::as_str).unwrap_or("0");
+                    let lam64 = self.fresh("sys_lam");
+                    let sp64 = self.fresh("sys_sp");
+                    let rc = self.fresh("cpi_rc");
+                    out.push_str(&format!("  {lam64} = trunc i128 {lamports} to i64\n"));
+                    out.push_str(&format!("  {sp64} = trunc i128 {space} to i64\n"));
+                    if let Some(owner_idx_v) = lowered_args.get(2) {
+                        let oi64 = self.fresh("sys_oi");
+                        let oi_ok = self.fresh("sys_oi_ok");
+                        let n = self.tmp_counter;
+                        self.tmp_counter += 1;
+                        let lb_ok = format!("sys_oi_go_{n}");
+                        let lb_bad = format!("sys_oi_bad_{n}");
+                        let lb_cont = format!("sys_oi_done_{n}");
+                        let off = self.fresh("sys_ooff");
+                        let ainfo = self.fresh("sys_oinfo");
+                        let okey = self.fresh("sys_okey");
+                        out.push_str(&format!("  {oi64} = trunc i128 {owner_idx_v} to i64\n"));
+                        out.push_str(&format!("  {oi_ok} = icmp ult i64 {oi64}, %num_accounts\n"));
+                        out.push_str(&format!("  br i1 {oi_ok}, label %{lb_ok}, label %{lb_bad}\n"));
+                        out.push_str(&format!("{lb_bad}:\n  ret i64 1\n"));
+                        out.push_str(&format!("{lb_ok}:\n"));
+                        out.push_str(&format!("  {off} = mul i64 {oi64}, 56\n"));
+                        out.push_str(&format!("  {ainfo} = getelementptr i8, ptr %acct_infos, i64 {off}\n"));
+                        out.push_str(&format!("  {okey} = load ptr, ptr {ainfo}, align 8\n"));
+                        out.push_str(&format!(
+                            "  {rc} = call i64 @zork_system_create_account(ptr %acct_infos, i64 %num_accounts, i64 {lam64}, i64 {sp64}, ptr {okey})\n"
+                        ));
+                        self.check_rc(out, &rc);
+                        out.push_str(&format!("  br label %{lb_cont}\n{lb_cont}:\n"));
+                    } else {
+                        out.push_str(&format!(
+                            "  {rc} = call i64 @zork_system_create_account(ptr %acct_infos, i64 %num_accounts, i64 {lam64}, i64 {sp64}, ptr %program_id)\n"
+                        ));
+                        self.check_rc(out, &rc);
+                    }
+                } else if t == "spl_initialize_mint" || t == "SplToken::initialize_mint" {
+                    let dec = lowered_args.first().map(String::as_str).unwrap_or("0");
+                    let dec8 = self.fresh("spl_dec");
+                    let has4 = self.fresh("spl_has4");
+                    let n = self.tmp_counter;
+                    self.tmp_counter += 1;
+                    let lb_a3 = format!("spl_ma_a3_{n}");
+                    let lb_def = format!("spl_ma_def_{n}");
+                    let lb_go = format!("spl_ma_go_{n}");
+                    let a3p = self.fresh("spl_a3p");
+                    let a3k = self.fresh("spl_a3k");
+                    let ma = self.fresh("spl_ma");
+                    let rc = self.fresh("cpi_rc");
+                    out.push_str(&format!("  {dec8} = trunc i128 {dec} to i8\n"));
+                    out.push_str(&format!("  {has4} = icmp sge i64 %num_accounts, 4\n"));
+                    out.push_str(&format!("  br i1 {has4}, label %{lb_a3}, label %{lb_def}\n"));
+                    out.push_str(&format!("{lb_a3}:\n"));
+                    out.push_str(&format!("  {a3p} = getelementptr i8, ptr %acct_infos, i64 168\n"));
+                    out.push_str(&format!("  {a3k} = load ptr, ptr {a3p}, align 8\n"));
+                    out.push_str(&format!("  br label %{lb_go}\n"));
+                    out.push_str(&format!("{lb_def}:\n  br label %{lb_go}\n"));
+                    out.push_str(&format!("{lb_go}:\n"));
+                    out.push_str(&format!("  {ma} = phi ptr [ {a3k}, %{lb_a3} ], [ %program_id, %{lb_def} ]\n"));
+                    out.push_str(&format!(
+                        "  {rc} = call i64 @zork_spl_initialize_mint(ptr %acct_infos, i64 %num_accounts, i8 {dec8}, ptr {ma})\n"
+                    ));
+                    self.check_rc(out, &rc);
+                } else if t == "spl_mint_to" || t == "SplToken::mint_to" {
+                    let amt = lowered_args.first().map(String::as_str).unwrap_or("0");
+                    let amt64 = self.fresh("spl_amt");
+                    let rc = self.fresh("cpi_rc");
+                    out.push_str(&format!("  {amt64} = trunc i128 {amt} to i64\n"));
+                    out.push_str(&format!(
+                        "  {rc} = call i64 @zork_spl_mint_to(ptr %acct_infos, i64 %num_accounts, i64 {amt64}, ptr %program_id)\n"
+                    ));
+                    self.check_rc(out, &rc);
+                } else if t == "spl_transfer" || t == "SplToken::transfer" {
+                    let amt = lowered_args.first().map(String::as_str).unwrap_or("0");
+                    let amt64 = self.fresh("spl_amt");
+                    let rc = self.fresh("cpi_rc");
+                    out.push_str(&format!("  {amt64} = trunc i128 {amt} to i64\n"));
+                    out.push_str(&format!(
+                        "  {rc} = call i64 @zork_spl_transfer(ptr %acct_infos, i64 %num_accounts, i64 {amt64}, ptr %program_id)\n"
+                    ));
+                    self.check_rc(out, &rc);
+                } else if t == "spl_burn" || t == "SplToken::burn" {
+                    let amt = lowered_args.first().map(String::as_str).unwrap_or("0");
+                    let amt64 = self.fresh("spl_amt");
+                    let rc = self.fresh("cpi_rc");
+                    out.push_str(&format!("  {amt64} = trunc i128 {amt} to i64\n"));
+                    out.push_str(&format!(
+                        "  {rc} = call i64 @zork_spl_burn(ptr %acct_infos, i64 %num_accounts, i64 {amt64}, ptr %program_id)\n"
+                    ));
+                    self.check_rc(out, &rc);
+                } else if t == "require_owner" || t == "check_owner" {
+                    let ai_v = lowered_args.first().map(String::as_str).unwrap_or("2");
+                    let pi_v = lowered_args.get(1).map(String::as_str).unwrap_or("1");
+                    let ai64 = self.fresh("own_ai");
+                    let pi64 = self.fresh("own_pi");
+                    let rc = self.fresh("own_rc");
+                    out.push_str(&format!("  {ai64} = trunc i128 {ai_v} to i64\n"));
+                    out.push_str(&format!("  {pi64} = trunc i128 {pi_v} to i64\n"));
+                    out.push_str(&format!(
+                        "  {rc} = call i64 @zork_require_owner(ptr %acct_infos, i64 %num_accounts, i64 {ai64}, i64 {pi64})\n"
+                    ));
+                    self.check_rc(out, &rc);
+                } else {
+                    // Real cross-program invocation via sol_invoke_signed_c:
+                    // args[0] = target discriminant (u8), args[1..] = 16-byte LE u128 args
+                    let n_extra = lowered_args.len().saturating_sub(1).min(15);
+                    let ix_len = 1 + n_extra * 16;
+                    let ix_buf = self
+                        .cpi_ix_slot
+                        .clone()
+                        .expect("cpi_ix_slot pre-allocated in entry block");
+                    out.push_str(&format!("  ; CPI: {target} via sol_invoke_signed_c\n"));
+                    if let Some(disc_val) = lowered_args.first() {
+                        let disc8 = self.fresh("cpi_disc");
+                        out.push_str(&format!("  {disc8} = trunc i128 {disc_val} to i8\n"));
+                        out.push_str(&format!("  store i8 {disc8}, ptr {ix_buf}, align 1\n"));
+                    } else {
+                        out.push_str(&format!("  store i8 0, ptr {ix_buf}, align 1\n"));
+                    }
+                    for (i, arg_val) in lowered_args.iter().skip(1).take(15).enumerate() {
+                        let off = 1 + i * 16;
+                        let aptr = self.fresh("cpi_aptr");
+                        out.push_str(&format!("  {aptr} = getelementptr i8, ptr {ix_buf}, i64 {off}\n"));
+                        out.push_str(&format!("  store i128 {arg_val}, ptr {aptr}, align 1\n"));
+                    }
+                    let rc = self.fresh("cpi_rc");
+                    out.push_str(&format!(
+                        "  {rc} = call i64 @zork_cpi_invoke_zork(ptr %acct_infos, i64 %num_accounts, ptr %program_id, ptr {ix_buf}, i64 {ix_len})\n"
+                    ));
+                    self.check_rc(out, &rc);
+                }
             }
         }
     }
@@ -1496,6 +1785,11 @@ impl LlvmLowerCtx {
             let slot = self.fresh("ret_slot");
             out.push_str(&format!("  {slot} = alloca i128, align 1\n"));
             self.ret_slot = Some(slot);
+        }
+        if func_has_external_call(func) {
+            let slot = self.fresh("cpi_ix_buf");
+            out.push_str(&format!("  {slot} = alloca [256 x i8], align 1\n"));
+            self.cpi_ix_slot = Some(slot);
         }
         let locals = collect_local_vars(func);
         for name in locals {
@@ -1667,12 +1961,17 @@ pub fn emit_llvm_ir_with_options(mir: &MirModule, sbf_v3_syscalls: bool) -> Stri
         out.push_str("declare void @sol_set_return_data(ptr, i64) nounwind\n");
         out.push_str("declare i64 @sol_get_clock_sysvar(ptr) nounwind\n");
         out.push_str("declare i64 @sol_invoke_signed_c(ptr, ptr, i64, ptr, i64) nounwind\n");
+        out.push_str("declare i64 @sol_create_program_address(ptr, i64, ptr, ptr) nounwind\n");
+        out.push_str("declare i64 @sol_try_find_program_address(ptr, i64, ptr, ptr, ptr) nounwind\n");
+        out.push_str("declare i64 @sol_sha256(ptr, i64, ptr) nounwind\n");
         out.push_str("declare void @abort() noreturn nounwind\n");
     }
     out.push_str("declare { i128, i1 } @llvm.uadd.with.overflow.i128(i128, i128) nounwind\n");
     out.push_str("declare { i128, i1 } @llvm.usub.with.overflow.i128(i128, i128) nounwind\n");
     out.push_str("declare { i128, i1 } @llvm.sadd.with.overflow.i128(i128, i128) nounwind\n");
     out.push_str("declare { i128, i1 } @llvm.ssub.with.overflow.i128(i128, i128) nounwind\n\n");
+    out.push_str("@.zork_spl_token_id = private unnamed_addr constant [32 x i8] c\"\\06\\DD\\F6\\E1\\D7\\65\\A1\\93\\D9\\CB\\E1\\46\\CE\\EB\\79\\AC\\1C\\B4\\85\\ED\\5F\\5B\\37\\91\\3A\\8C\\F5\\85\\7E\\FF\\00\\A9\", align 1\n");
+    out.push_str("@.zork_system_id = private unnamed_addr constant [32 x i8] zeroinitializer, align 1\n\n");
 
     // Self-contained Zork runtime helpers (zero compiler-rt libcalls)
     let runtime_helpers = r#"define internal i128 @zork_hash_combine(i128 %seed, i128 %val) nounwind {
@@ -2172,6 +2471,362 @@ full:
   ret i64 4
 }
 
+define internal i1 @zork_pubkey_eq(ptr %a, ptr %b) nounwind {
+entry:
+  br label %loop
+
+loop:
+  %i = phi i64 [ 0, %entry ], [ %i_next, %next ]
+  %more = icmp ult i64 %i, 32
+  br i1 %more, label %cmp, label %eq
+
+cmp:
+  %ap = getelementptr i8, ptr %a, i64 %i
+  %bp = getelementptr i8, ptr %b, i64 %i
+  %ab = load i8, ptr %ap, align 1
+  %bb = load i8, ptr %bp, align 1
+  %hit = icmp eq i8 %ab, %bb
+  br i1 %hit, label %next, label %neq
+
+next:
+  %i_next = add i64 %i, 1
+  br label %loop
+
+eq:
+  ret i1 1
+
+neq:
+  ret i1 0
+}
+
+define internal void @zork_kv_get_pubkey(ptr %data, i64 %data_len, i128 %key, ptr %out32) nounwind {
+entry:
+  %lo = call i128 @zork_kv_get(ptr %data, i64 %data_len, i128 %key)
+  %hi_key = call i128 @zork_hash_combine(i128 %key, i128 106834162506784402847958178137448727091)
+  %hi = call i128 @zork_kv_get(ptr %data, i64 %data_len, i128 %hi_key)
+  store i128 %lo, ptr %out32, align 1
+  %p_hi = getelementptr i8, ptr %out32, i64 16
+  store i128 %hi, ptr %p_hi, align 1
+  ret void
+}
+
+define internal i64 @zork_kv_set_pubkey(ptr %data, i64 %data_len, i128 %key, ptr %pk32) nounwind {
+entry:
+  %lo = load i128, ptr %pk32, align 1
+  %rc1 = call i64 @zork_kv_set(ptr %data, i64 %data_len, i128 %key, i128 %lo)
+  %ok1 = icmp eq i64 %rc1, 0
+  br i1 %ok1, label %set_hi, label %fail1
+
+fail1:
+  ret i64 %rc1
+
+set_hi:
+  %p_hi = getelementptr i8, ptr %pk32, i64 16
+  %hi = load i128, ptr %p_hi, align 1
+  %hi_key = call i128 @zork_hash_combine(i128 %key, i128 106834162506784402847958178137448727091)
+  %rc2 = call i64 @zork_kv_set(ptr %data, i64 %data_len, i128 %hi_key, i128 %hi)
+  ret i64 %rc2
+}
+
+define internal i64 @zork_require_owner(ptr %acct_infos, i64 %num_accounts, i64 %acct_idx, i64 %prog_idx) nounwind {
+entry:
+  %a_ok = icmp ult i64 %acct_idx, %num_accounts
+  %p_ok = icmp ult i64 %prog_idx, %num_accounts
+  %ok = and i1 %a_ok, %p_ok
+  br i1 %ok, label %check, label %bad_acct
+
+bad_acct:
+  ret i64 1
+
+check:
+  %a_off = mul i64 %acct_idx, 56
+  %a_ptr = getelementptr i8, ptr %acct_infos, i64 %a_off
+  %a_own_p = getelementptr i8, ptr %a_ptr, i64 32
+  %a_own = load ptr, ptr %a_own_p, align 8
+  %p_off = mul i64 %prog_idx, 56
+  %p_ptr = getelementptr i8, ptr %acct_infos, i64 %p_off
+  %p_key = load ptr, ptr %p_ptr, align 8
+  %eq = call i1 @zork_pubkey_eq(ptr %a_own, ptr %p_key)
+  br i1 %eq, label %pass, label %bad_owner
+
+bad_owner:
+  ret i64 8
+
+pass:
+  ret i64 0
+}
+
+define internal i64 @zork_cpi_invoke_zork(ptr %acct_infos, i64 %num_accounts, ptr %caller_prog_id, ptr %ix_buf, i64 %ix_len) nounwind {
+entry:
+  %metas = alloca [32 x i8], align 8
+  %ix = alloca [40 x i8], align 8
+  %enough = icmp sge i64 %num_accounts, 3
+  br i1 %enough, label %check_exec, label %no_callee
+
+no_callee:
+  ret i64 1
+
+check_exec:
+  %pinfo_ex = getelementptr i8, ptr %acct_infos, i64 106
+  %p_exec = load i8, ptr %pinfo_ex, align 1
+  %is_exec = icmp ne i8 %p_exec, 0
+  br i1 %is_exec, label %verify_own, label %not_exec
+
+not_exec:
+  ret i64 8
+
+verify_own:
+  %own_rc = call i64 @zork_require_owner(ptr %acct_infos, i64 %num_accounts, i64 2, i64 1)
+  %own_ok = icmp eq i64 %own_rc, 0
+  br i1 %own_ok, label %build_cpi, label %ret_own_err
+
+ret_own_err:
+  ret i64 %own_rc
+
+build_cpi:
+  %prog_info = getelementptr i8, ptr %acct_infos, i64 56
+  %prog_key = load ptr, ptr %prog_info, align 8
+  %state_info = getelementptr i8, ptr %acct_infos, i64 112
+  %state_key = load ptr, ptr %state_info, align 8
+  ; meta[0] = target state (writable=1, signer=0)
+  store ptr %state_key, ptr %metas, align 8
+  %m0_w = getelementptr i8, ptr %metas, i64 8
+  store i8 1, ptr %m0_w, align 1
+  %m0_s = getelementptr i8, ptr %metas, i64 9
+  store i8 0, ptr %m0_s, align 1
+  %has_a3 = icmp sge i64 %num_accounts, 4
+  br i1 %has_a3, label %add_a3, label %one_meta
+
+add_a3:
+  %a3_info = getelementptr i8, ptr %acct_infos, i64 168
+  %a3_key = load ptr, ptr %a3_info, align 8
+  %a3_sig_p = getelementptr i8, ptr %a3_info, i64 48
+  %a3_sig = load i8, ptr %a3_sig_p, align 1
+  %a3_wrt_p = getelementptr i8, ptr %a3_info, i64 49
+  %a3_wrt = load i8, ptr %a3_wrt_p, align 1
+  %m1 = getelementptr i8, ptr %metas, i64 16
+  store ptr %a3_key, ptr %m1, align 8
+  %m1_w = getelementptr i8, ptr %m1, i64 8
+  store i8 %a3_wrt, ptr %m1_w, align 1
+  %m1_s = getelementptr i8, ptr %m1, i64 9
+  store i8 %a3_sig, ptr %m1_s, align 1
+  br label %do_invoke
+
+one_meta:
+  br label %do_invoke
+
+do_invoke:
+  %n_metas = phi i64 [ 2, %add_a3 ], [ 1, %one_meta ]
+  store ptr %prog_key, ptr %ix, align 8
+  %ix_accts = getelementptr i8, ptr %ix, i64 8
+  store ptr %metas, ptr %ix_accts, align 8
+  %ix_alen = getelementptr i8, ptr %ix, i64 16
+  store i64 %n_metas, ptr %ix_alen, align 8
+  %ix_data_p = getelementptr i8, ptr %ix, i64 24
+  store ptr %ix_buf, ptr %ix_data_p, align 8
+  %ix_dlen_p = getelementptr i8, ptr %ix, i64 32
+  store i64 %ix_len, ptr %ix_dlen_p, align 8
+  %cpi_rc = call i64 @sol_invoke_signed_c(ptr %ix, ptr %acct_infos, i64 %num_accounts, ptr null, i64 0)
+  ret i64 %cpi_rc
+}
+
+define internal i64 @zork_system_create_account(ptr %acct_infos, i64 %num_accounts, i64 %lamports, i64 %space, ptr %owner_prog_id) nounwind {
+entry:
+  %metas = alloca [32 x i8], align 8
+  %data = alloca [52 x i8], align 1
+  %ix = alloca [40 x i8], align 8
+  %enough = icmp sge i64 %num_accounts, 3
+  br i1 %enough, label %build, label %err_accts
+
+err_accts:
+  ret i64 1
+
+build:
+  %payer_info = getelementptr i8, ptr %acct_infos, i64 56
+  %payer_key = load ptr, ptr %payer_info, align 8
+  %new_info = getelementptr i8, ptr %acct_infos, i64 112
+  %new_key = load ptr, ptr %new_info, align 8
+  store ptr %payer_key, ptr %metas, align 8
+  %m0w = getelementptr i8, ptr %metas, i64 8
+  store i8 1, ptr %m0w, align 1
+  %m0s = getelementptr i8, ptr %metas, i64 9
+  store i8 1, ptr %m0s, align 1
+  %m1 = getelementptr i8, ptr %metas, i64 16
+  store ptr %new_key, ptr %m1, align 8
+  %m1w = getelementptr i8, ptr %m1, i64 8
+  store i8 1, ptr %m1w, align 1
+  %m1s = getelementptr i8, ptr %m1, i64 9
+  store i8 1, ptr %m1s, align 1
+  store i32 0, ptr %data, align 1
+  %p_lam = getelementptr i8, ptr %data, i64 4
+  store i64 %lamports, ptr %p_lam, align 1
+  %p_sp = getelementptr i8, ptr %data, i64 12
+  store i64 %space, ptr %p_sp, align 1
+  br label %copy_own
+
+copy_own:
+  %oi = phi i64 [ 0, %build ], [ %oi_next, %copy_own ]
+  %sp_o = getelementptr i8, ptr %owner_prog_id, i64 %oi
+  %sb_o = load i8, ptr %sp_o, align 1
+  %do_off = add i64 %oi, 20
+  %dp_o = getelementptr i8, ptr %data, i64 %do_off
+  store i8 %sb_o, ptr %dp_o, align 1
+  %oi_next = add i64 %oi, 1
+  %omore = icmp ult i64 %oi_next, 32
+  br i1 %omore, label %copy_own, label %invoke
+
+invoke:
+  store ptr @.zork_system_id, ptr %ix, align 8
+  %ix_accts = getelementptr i8, ptr %ix, i64 8
+  store ptr %metas, ptr %ix_accts, align 8
+  %ix_alen = getelementptr i8, ptr %ix, i64 16
+  store i64 2, ptr %ix_alen, align 8
+  %ix_data_p = getelementptr i8, ptr %ix, i64 24
+  store ptr %data, ptr %ix_data_p, align 8
+  %ix_dlen_p = getelementptr i8, ptr %ix, i64 32
+  store i64 52, ptr %ix_dlen_p, align 8
+  %rc = call i64 @sol_invoke_signed_c(ptr %ix, ptr %acct_infos, i64 %num_accounts, ptr null, i64 0)
+  ret i64 %rc
+}
+
+define internal i64 @zork_spl_initialize_mint(ptr %acct_infos, i64 %num_accounts, i8 %decimals, ptr %mint_auth) nounwind {
+entry:
+  %metas = alloca [32 x i8], align 8
+  %data = alloca [67 x i8], align 1
+  %ix = alloca [40 x i8], align 8
+  %enough = icmp sge i64 %num_accounts, 3
+  br i1 %enough, label %build, label %err_accts
+
+err_accts:
+  ret i64 1
+
+build:
+  %mint_info = getelementptr i8, ptr %acct_infos, i64 56
+  %mint_key = load ptr, ptr %mint_info, align 8
+  %rent_info = getelementptr i8, ptr %acct_infos, i64 112
+  %rent_key = load ptr, ptr %rent_info, align 8
+  store ptr %mint_key, ptr %metas, align 8
+  %m0w = getelementptr i8, ptr %metas, i64 8
+  store i8 1, ptr %m0w, align 1
+  %m0s = getelementptr i8, ptr %metas, i64 9
+  store i8 0, ptr %m0s, align 1
+  %m1 = getelementptr i8, ptr %metas, i64 16
+  store ptr %rent_key, ptr %m1, align 8
+  %m1w = getelementptr i8, ptr %m1, i64 8
+  store i8 0, ptr %m1w, align 1
+  %m1s = getelementptr i8, ptr %m1, i64 9
+  store i8 0, ptr %m1s, align 1
+  store i8 0, ptr %data, align 1
+  %p_dec = getelementptr i8, ptr %data, i64 1
+  store i8 %decimals, ptr %p_dec, align 1
+  br label %copy_auth
+
+copy_auth:
+  %ai = phi i64 [ 0, %build ], [ %ai_next, %copy_auth ]
+  %sp_a = getelementptr i8, ptr %mint_auth, i64 %ai
+  %sb_a = load i8, ptr %sp_a, align 1
+  %da_off = add i64 %ai, 2
+  %dp_a = getelementptr i8, ptr %data, i64 %da_off
+  store i8 %sb_a, ptr %dp_a, align 1
+  %ai_next = add i64 %ai, 1
+  %amore = icmp ult i64 %ai_next, 32
+  br i1 %amore, label %copy_auth, label %zero_freeze
+
+zero_freeze:
+  %p_opt = getelementptr i8, ptr %data, i64 34
+  store i8 0, ptr %p_opt, align 1
+  store ptr @.zork_spl_token_id, ptr %ix, align 8
+  %ix_accts = getelementptr i8, ptr %ix, i64 8
+  store ptr %metas, ptr %ix_accts, align 8
+  %ix_alen = getelementptr i8, ptr %ix, i64 16
+  store i64 2, ptr %ix_alen, align 8
+  %ix_data_p = getelementptr i8, ptr %ix, i64 24
+  store ptr %data, ptr %ix_data_p, align 8
+  %ix_dlen_p = getelementptr i8, ptr %ix, i64 32
+  store i64 67, ptr %ix_dlen_p, align 8
+  %rc = call i64 @sol_invoke_signed_c(ptr %ix, ptr %acct_infos, i64 %num_accounts, ptr null, i64 0)
+  ret i64 %rc
+}
+
+define internal i64 @zork_spl_op_9(ptr %acct_infos, i64 %num_accounts, i8 %op, i64 %amount, ptr %program_id) nounwind {
+entry:
+  %metas = alloca [48 x i8], align 8
+  %data = alloca [9 x i8], align 1
+  %ix = alloca [40 x i8], align 8
+  %enough = icmp sge i64 %num_accounts, 4
+  br i1 %enough, label %build, label %err_accts
+
+err_accts:
+  ret i64 1
+
+build:
+  %a1_info = getelementptr i8, ptr %acct_infos, i64 56
+  %a1_key = load ptr, ptr %a1_info, align 8
+  %a2_info = getelementptr i8, ptr %acct_infos, i64 112
+  %a2_key = load ptr, ptr %a2_info, align 8
+  %a3_info = getelementptr i8, ptr %acct_infos, i64 168
+  %a3_key = load ptr, ptr %a3_info, align 8
+  %a3_sig_p = getelementptr i8, ptr %a3_info, i64 48
+  %a3_sig = load i8, ptr %a3_sig_p, align 1
+  store ptr %a1_key, ptr %metas, align 8
+  %m0w = getelementptr i8, ptr %metas, i64 8
+  store i8 1, ptr %m0w, align 1
+  %m0s = getelementptr i8, ptr %metas, i64 9
+  store i8 0, ptr %m0s, align 1
+  %m1 = getelementptr i8, ptr %metas, i64 16
+  store ptr %a2_key, ptr %m1, align 8
+  %m1w = getelementptr i8, ptr %m1, i64 8
+  store i8 1, ptr %m1w, align 1
+  %m1s = getelementptr i8, ptr %m1, i64 9
+  store i8 0, ptr %m1s, align 1
+  %m2 = getelementptr i8, ptr %metas, i64 32
+  store ptr %a3_key, ptr %m2, align 8
+  %m2w = getelementptr i8, ptr %m2, i64 8
+  store i8 0, ptr %m2w, align 1
+  %m2s = getelementptr i8, ptr %m2, i64 9
+  store i8 1, ptr %m2s, align 1
+  store i8 %op, ptr %data, align 1
+  %p_amt = getelementptr i8, ptr %data, i64 1
+  store i64 %amount, ptr %p_amt, align 1
+  store ptr @.zork_spl_token_id, ptr %ix, align 8
+  %ix_accts = getelementptr i8, ptr %ix, i64 8
+  store ptr %metas, ptr %ix_accts, align 8
+  %ix_alen = getelementptr i8, ptr %ix, i64 16
+  store i64 3, ptr %ix_alen, align 8
+  %ix_data_p = getelementptr i8, ptr %ix, i64 24
+  store ptr %data, ptr %ix_data_p, align 8
+  %ix_dlen_p = getelementptr i8, ptr %ix, i64 32
+  store i64 9, ptr %ix_dlen_p, align 8
+  %a3_is_sig = icmp ne i8 %a3_sig, 0
+  br i1 %a3_is_sig, label %invoke_plain, label %invoke_pda
+
+invoke_plain:
+  %rc_p = call i64 @sol_invoke_signed_c(ptr %ix, ptr %acct_infos, i64 %num_accounts, ptr null, i64 0)
+  ret i64 %rc_p
+
+invoke_pda:
+  %rc_s = call i64 @zork_spl_invoke_if_pda(ptr %ix, ptr %acct_infos, i64 %num_accounts, ptr %a3_key, ptr %program_id)
+  ret i64 %rc_s
+}
+
+define internal i64 @zork_spl_mint_to(ptr %acct_infos, i64 %num_accounts, i64 %amount, ptr %program_id) nounwind {
+entry:
+  %rc = call i64 @zork_spl_op_9(ptr %acct_infos, i64 %num_accounts, i8 7, i64 %amount, ptr %program_id)
+  ret i64 %rc
+}
+
+define internal i64 @zork_spl_transfer(ptr %acct_infos, i64 %num_accounts, i64 %amount, ptr %program_id) nounwind {
+entry:
+  %rc = call i64 @zork_spl_op_9(ptr %acct_infos, i64 %num_accounts, i8 3, i64 %amount, ptr %program_id)
+  ret i64 %rc
+}
+
+define internal i64 @zork_spl_burn(ptr %acct_infos, i64 %num_accounts, i64 %amount, ptr %program_id) nounwind {
+entry:
+  %rc = call i64 @zork_spl_op_9(ptr %acct_infos, i64 %num_accounts, i8 8, i64 %amount, ptr %program_id)
+  ret i64 %rc
+}
+
 "#;
     if sbf_v3_syscalls {
         let v3_helpers = runtime_helpers
@@ -2182,6 +2837,10 @@ full:
             .replace(
                 "call void @abort()",
                 &format!("call void inttoptr (i64 {SYSCALL_ABORT} to ptr)()"),
+            )
+            .replace(
+                "call i64 @sol_invoke_signed_c(",
+                &format!("call i64 inttoptr (i64 {SYSCALL_SOL_INVOKE_SIGNED_C} to ptr)("),
             );
         out.push_str(&v3_helpers);
     } else {
@@ -2217,17 +2876,145 @@ full:
         out.push('\n');
     }
 
+    // Emit global constants for literal PDA seeds and @zork_verify_pda helper
+    let pda_seeds_opt = first_literal_pda_seeds(mir);
+    let mut pda_seed_globals: Vec<(String, usize)> = Vec::new();
+    if let Some((_, ref seeds)) = pda_seeds_opt {
+        for (i, sb) in seeds.iter().enumerate() {
+            let sym = format!("@.pda_seed_{i}");
+            let esc: String = sb.iter().map(|b| format!("\\{b:02X}")).collect();
+            out.push_str(&format!(
+                "{sym} = private unnamed_addr constant [{} x i8] c\"{esc}\", align 1\n",
+                sb.len()
+            ));
+            pda_seed_globals.push((sym, sb.len()));
+        }
+        out.push_str("define internal i64 @zork_verify_pda(ptr %acct0_key, ptr %program_id) nounwind {\nentry:\n");
+        let n_seeds = pda_seed_globals.len();
+        out.push_str(&format!("  %seeds = alloca [{} x i8], align 8\n", n_seeds * 16));
+        for (i, (sym, len)) in pda_seed_globals.iter().enumerate() {
+            let off_a = i * 16;
+            let off_l = i * 16 + 8;
+            out.push_str(&format!("  %sa_{i} = getelementptr i8, ptr %seeds, i64 {off_a}\n"));
+            out.push_str(&format!("  store ptr {sym}, ptr %sa_{i}, align 8\n"));
+            out.push_str(&format!("  %sl_{i} = getelementptr i8, ptr %seeds, i64 {off_l}\n"));
+            out.push_str(&format!("  store i64 {len}, ptr %sl_{i}, align 8\n"));
+        }
+        out.push_str("  %derived = alloca [32 x i8], align 1\n");
+        out.push_str("  %bump = alloca i8, align 1\n");
+        if sbf_v3_syscalls {
+            out.push_str(&format!(
+                "  %rc = call i64 inttoptr (i64 {SYSCALL_SOL_TRY_FIND_PROGRAM_ADDRESS} to ptr)(ptr %seeds, i64 {n_seeds}, ptr %program_id, ptr %derived, ptr %bump)\n"
+            ));
+        } else {
+            out.push_str(&format!(
+                "  %rc = call i64 @sol_try_find_program_address(ptr %seeds, i64 {n_seeds}, ptr %program_id, ptr %derived, ptr %bump)\n"
+            ));
+        }
+        out.push_str("  %rc_ok = icmp eq i64 %rc, 0\n");
+        out.push_str("  br i1 %rc_ok, label %cmp_pda, label %bad_pda\n");
+        out.push_str("cmp_pda:\n");
+        out.push_str("  %eq = call i1 @zork_pubkey_eq(ptr %acct0_key, ptr %derived)\n");
+        out.push_str("  br i1 %eq, label %ok_pda, label %bad_pda\n");
+        out.push_str("ok_pda:\n  ret i64 0\n");
+        out.push_str("bad_pda:\n  ret i64 19\n");
+        out.push_str("}\n\n");
+
+        // PDA-signed SPL CPI helper (when signer_key matches the contract's derived PDA)
+        let n_sign = n_seeds + 1;
+        out.push_str("define internal i64 @zork_spl_invoke_if_pda(ptr %ix, ptr %acct_infos, i64 %num_accounts, ptr %signer_key, ptr %program_id) nounwind {\nentry:\n");
+        out.push_str(&format!("  %fseeds = alloca [{} x i8], align 8\n", n_seeds * 16));
+        out.push_str(&format!("  %sseeds = alloca [{} x i8], align 8\n", n_sign * 16));
+        out.push_str("  %group = alloca [16 x i8], align 8\n");
+        out.push_str("  %derived = alloca [32 x i8], align 1\n");
+        out.push_str("  %bump = alloca i8, align 1\n");
+        for (i, (sym, len)) in pda_seed_globals.iter().enumerate() {
+            let off_a = i * 16;
+            let off_l = i * 16 + 8;
+            out.push_str(&format!("  %fa_{i} = getelementptr i8, ptr %fseeds, i64 {off_a}\n"));
+            out.push_str(&format!("  store ptr {sym}, ptr %fa_{i}, align 8\n"));
+            out.push_str(&format!("  %fl_{i} = getelementptr i8, ptr %fseeds, i64 {off_l}\n"));
+            out.push_str(&format!("  store i64 {len}, ptr %fl_{i}, align 8\n"));
+            out.push_str(&format!("  %sa_{i} = getelementptr i8, ptr %sseeds, i64 {off_a}\n"));
+            out.push_str(&format!("  store ptr {sym}, ptr %sa_{i}, align 8\n"));
+            out.push_str(&format!("  %sl_{i} = getelementptr i8, ptr %sseeds, i64 {off_l}\n"));
+            out.push_str(&format!("  store i64 {len}, ptr %sl_{i}, align 8\n"));
+        }
+        let bump_off_a = n_seeds * 16;
+        let bump_off_l = n_seeds * 16 + 8;
+        out.push_str(&format!("  %ba = getelementptr i8, ptr %sseeds, i64 {bump_off_a}\n"));
+        out.push_str("  store ptr %bump, ptr %ba, align 8\n");
+        out.push_str(&format!("  %bl = getelementptr i8, ptr %sseeds, i64 {bump_off_l}\n"));
+        out.push_str("  store i64 1, ptr %bl, align 8\n");
+        if sbf_v3_syscalls {
+            out.push_str(&format!(
+                "  %frc = call i64 inttoptr (i64 {SYSCALL_SOL_TRY_FIND_PROGRAM_ADDRESS} to ptr)(ptr %fseeds, i64 {n_seeds}, ptr %program_id, ptr %derived, ptr %bump)\n"
+            ));
+        } else {
+            out.push_str(&format!(
+                "  %frc = call i64 @sol_try_find_program_address(ptr %fseeds, i64 {n_seeds}, ptr %program_id, ptr %derived, ptr %bump)\n"
+            ));
+        }
+        out.push_str("  %fok = icmp eq i64 %frc, 0\n");
+        out.push_str("  br i1 %fok, label %chk_key, label %plain\n");
+        out.push_str("chk_key:\n");
+        out.push_str("  %eq = call i1 @zork_pubkey_eq(ptr %signer_key, ptr %derived)\n");
+        out.push_str("  br i1 %eq, label %signed, label %plain\n");
+        out.push_str("signed:\n");
+        out.push_str("  store ptr %sseeds, ptr %group, align 8\n");
+        out.push_str("  %gl = getelementptr i8, ptr %group, i64 8\n");
+        out.push_str(&format!("  store i64 {n_sign}, ptr %gl, align 8\n"));
+        if sbf_v3_syscalls {
+            out.push_str(&format!(
+                "  %rcs = call i64 inttoptr (i64 {SYSCALL_SOL_INVOKE_SIGNED_C} to ptr)(ptr %ix, ptr %acct_infos, i64 %num_accounts, ptr %group, i64 1)\n"
+            ));
+        } else {
+            out.push_str("  %rcs = call i64 @sol_invoke_signed_c(ptr %ix, ptr %acct_infos, i64 %num_accounts, ptr %group, i64 1)\n");
+        }
+        out.push_str("  ret i64 %rcs\n");
+        out.push_str("plain:\n");
+        if sbf_v3_syscalls {
+            out.push_str(&format!(
+                "  %rcp = call i64 inttoptr (i64 {SYSCALL_SOL_INVOKE_SIGNED_C} to ptr)(ptr %ix, ptr %acct_infos, i64 %num_accounts, ptr null, i64 0)\n"
+            ));
+        } else {
+            out.push_str("  %rcp = call i64 @sol_invoke_signed_c(ptr %ix, ptr %acct_infos, i64 %num_accounts, ptr null, i64 0)\n");
+        }
+        out.push_str("  ret i64 %rcp\n");
+        out.push_str("}\n\n");
+    } else {
+        out.push_str("define internal i64 @zork_spl_invoke_if_pda(ptr %ix, ptr %acct_infos, i64 %num_accounts, ptr %signer_key, ptr %program_id) nounwind {\nentry:\n");
+        if sbf_v3_syscalls {
+            out.push_str(&format!(
+                "  %rc = call i64 inttoptr (i64 {SYSCALL_SOL_INVOKE_SIGNED_C} to ptr)(ptr %ix, ptr %acct_infos, i64 %num_accounts, ptr null, i64 0)\n"
+            ));
+        } else {
+            out.push_str("  %rc = call i64 @sol_invoke_signed_c(ptr %ix, ptr %acct_infos, i64 %num_accounts, ptr null, i64 0)\n");
+        }
+        out.push_str("  ret i64 %rc\n}\n\n");
+    }
+
     let has_init = mir.init.is_some();
     if let Some(init) = &mir.init {
         let disc = mir.functions.len();
         let sym = format!("zork_{}_init", mir.name.to_lowercase());
         out.push_str(&format!("; init (entity field defaults, discriminant={disc})\n"));
         out.push_str(&format!(
-            "define i64 @{sym}(ptr %accounts, i64 %num_accounts, ptr %data, i64 %data_len, ptr %ix_data, i64 %ix_len, i128 %caller, i1 %has_signer, ptr %signers, i64 %num_signers) nounwind {{\nentry:\n"
+            "define i64 @{sym}(ptr %accounts, i64 %num_accounts, ptr %data, i64 %data_len, ptr %ix_data, i64 %ix_len, i128 %caller, i1 %has_signer, ptr %signers, i64 %num_signers, ptr %program_id, ptr %acct_infos) nounwind {{\nentry:\n"
         ));
         let mut ctx = LlvmLowerCtx::new(init, &mod_info, true, sbf_v3_syscalls);
         ctx.event_globals = event_globals.clone();
+        ctx.pda_seed_globals = pda_seed_globals.clone();
         ctx.prepare_slots(&mut out, init);
+        if !pda_seed_globals.is_empty() {
+            out.push_str("  %pda_has0 = icmp sge i64 %num_accounts, 1\n");
+            out.push_str("  br i1 %pda_has0, label %pda_chk, label %pda_no_acct\n");
+            out.push_str("pda_no_acct:\n  ret i64 1\n");
+            out.push_str("pda_chk:\n");
+            out.push_str("  %a0_key_pda = load ptr, ptr %acct_infos, align 8\n");
+            out.push_str("  %pda_rc = call i64 @zork_verify_pda(ptr %a0_key_pda, ptr %program_id)\n");
+            ctx.check_rc(&mut out, "%pda_rc");
+        }
         ctx.decode_params(&mut out, init, "init");
 
         // Require signer, check not already initialized, set OWNER_KEY = caller
@@ -2281,13 +3068,23 @@ full:
         let sym = format!("zork_{}_{}", mir.name.to_lowercase(), func.name);
         out.push_str(&format!("; action {} (discriminant={})\n", func.name, idx));
         out.push_str(&format!(
-            "define i64 @{sym}(ptr %accounts, i64 %num_accounts, ptr %data, i64 %data_len, ptr %ix_data, i64 %ix_len, i128 %caller, i1 %has_signer, ptr %signers, i64 %num_signers) nounwind {{\n"
+            "define i64 @{sym}(ptr %accounts, i64 %num_accounts, ptr %data, i64 %data_len, ptr %ix_data, i64 %ix_len, i128 %caller, i1 %has_signer, ptr %signers, i64 %num_signers, ptr %program_id, ptr %acct_infos) nounwind {{\n"
         ));
         out.push_str("entry:\n");
 
         let mut ctx = LlvmLowerCtx::new(func, &mod_info, false, sbf_v3_syscalls);
         ctx.event_globals = event_globals.clone();
+        ctx.pda_seed_globals = pda_seed_globals.clone();
         ctx.prepare_slots(&mut out, func);
+        if !pda_seed_globals.is_empty() {
+            out.push_str("  %pda_has0 = icmp sge i64 %num_accounts, 1\n");
+            out.push_str("  br i1 %pda_has0, label %pda_chk, label %pda_no_acct\n");
+            out.push_str("pda_no_acct:\n  ret i64 1\n");
+            out.push_str("pda_chk:\n");
+            out.push_str("  %a0_key_pda = load ptr, ptr %acct_infos, align 8\n");
+            out.push_str("  %pda_rc = call i64 @zork_verify_pda(ptr %a0_key_pda, ptr %program_id)\n");
+            ctx.check_rc(&mut out, "%pda_rc");
+        }
         ctx.decode_params(&mut out, func, &idx.to_string());
 
         // Verify minimum account count
@@ -2443,6 +3240,7 @@ full:
     out.push_str("define i64 @entrypoint(ptr %input) nounwind {\n");
     out.push_str("entry:\n");
     out.push_str("  %signers = alloca [8 x i128], align 8\n");
+    out.push_str("  %acct_infos = alloca [448 x i8], align 8\n");
     out.push_str("  %caller_slot = alloca i128, align 8\n");
     out.push_str("  %has_signer_slot = alloca i1, align 1\n");
     out.push_str("  %num_signers_slot = alloca i64, align 8\n");
@@ -2477,6 +3275,28 @@ full:
     out.push_str("  %is_new = icmp eq i8 %dup, -1\n");
     out.push_str("  br i1 %is_new, label %walk_new, label %walk_dup\n");
     out.push_str("walk_dup:\n");
+    out.push_str("  %dup_in_range = icmp ult i64 %i, 8\n");
+    out.push_str("  br i1 %dup_in_range, label %copy_dup, label %walk_dup_end\n");
+    out.push_str("copy_dup:\n");
+    out.push_str("  %dup_idx = zext i8 %dup to i64\n");
+    out.push_str("  %dup_src_ok = icmp ult i64 %dup_idx, 8\n");
+    out.push_str("  br i1 %dup_src_ok, label %do_copy_dup, label %walk_dup_end\n");
+    out.push_str("do_copy_dup:\n");
+    out.push_str("  %dsrc_off = mul i64 %dup_idx, 56\n");
+    out.push_str("  %ddst_off = mul i64 %i, 56\n");
+    out.push_str("  %dsrc_p = getelementptr i8, ptr %acct_infos, i64 %dsrc_off\n");
+    out.push_str("  %ddst_p = getelementptr i8, ptr %acct_infos, i64 %ddst_off\n");
+    out.push_str("  br label %dup_copy_loop\n");
+    out.push_str("dup_copy_loop:\n");
+    out.push_str("  %dci = phi i64 [ 0, %do_copy_dup ], [ %dci_next, %dup_copy_loop ]\n");
+    out.push_str("  %dsb_p = getelementptr i8, ptr %dsrc_p, i64 %dci\n");
+    out.push_str("  %ddb_p = getelementptr i8, ptr %ddst_p, i64 %dci\n");
+    out.push_str("  %dcv = load i64, ptr %dsb_p, align 8\n");
+    out.push_str("  store i64 %dcv, ptr %ddb_p, align 8\n");
+    out.push_str("  %dci_next = add i64 %dci, 8\n");
+    out.push_str("  %dcmore = icmp ult i64 %dci_next, 56\n");
+    out.push_str("  br i1 %dcmore, label %dup_copy_loop, label %walk_dup_end\n");
+    out.push_str("walk_dup_end:\n");
     out.push_str("  %off_dup = add i64 %off, 8\n");
     out.push_str("  br label %walk_step_end\n");
     out.push_str("walk_new:\n");
@@ -2486,13 +3306,40 @@ full:
     out.push_str("  %writable_ptr = getelementptr i8, ptr %acct_ptr, i64 2\n");
     out.push_str("  %writable_byte = load i8, ptr %writable_ptr, align 1\n");
     out.push_str("  %is_writable = icmp ne i8 %writable_byte, 0\n");
+    out.push_str("  %exec_ptr = getelementptr i8, ptr %acct_ptr, i64 3\n");
+    out.push_str("  %exec_byte = load i8, ptr %exec_ptr, align 1\n");
     out.push_str("  %key_ptr = getelementptr i8, ptr %acct_ptr, i64 8\n");
     out.push_str("  %owner_ptr = getelementptr i8, ptr %acct_ptr, i64 40\n");
+    out.push_str("  %lamp_ptr = getelementptr i8, ptr %acct_ptr, i64 72\n");
     out.push_str("  %dlen_off = add i64 %off, 80\n");
     out.push_str("  %dlen_ptr = getelementptr i8, ptr %input, i64 %dlen_off\n");
     out.push_str("  %dlen = load i64, ptr %dlen_ptr, align 1\n");
     out.push_str("  %after_hdr = add i64 %dlen_off, 8\n");
     out.push_str("  %data_ptr = getelementptr i8, ptr %input, i64 %after_hdr\n");
+    out.push_str("  %ai_in_range = icmp ult i64 %i, 8\n");
+    out.push_str("  br i1 %ai_in_range, label %save_acct_info, label %check_acct0\n");
+    out.push_str("save_acct_info:\n");
+    out.push_str("  %ai_off = mul i64 %i, 56\n");
+    out.push_str("  %ai_p = getelementptr i8, ptr %acct_infos, i64 %ai_off\n");
+    out.push_str("  store ptr %key_ptr, ptr %ai_p, align 8\n");
+    out.push_str("  %ai_lamp_p = getelementptr i8, ptr %ai_p, i64 8\n");
+    out.push_str("  store ptr %lamp_ptr, ptr %ai_lamp_p, align 8\n");
+    out.push_str("  %ai_dlen_p = getelementptr i8, ptr %ai_p, i64 16\n");
+    out.push_str("  store i64 %dlen, ptr %ai_dlen_p, align 8\n");
+    out.push_str("  %ai_data_p = getelementptr i8, ptr %ai_p, i64 24\n");
+    out.push_str("  store ptr %data_ptr, ptr %ai_data_p, align 8\n");
+    out.push_str("  %ai_own_p = getelementptr i8, ptr %ai_p, i64 32\n");
+    out.push_str("  store ptr %owner_ptr, ptr %ai_own_p, align 8\n");
+    out.push_str("  %ai_rent_p = getelementptr i8, ptr %ai_p, i64 40\n");
+    out.push_str("  store i64 0, ptr %ai_rent_p, align 8\n");
+    out.push_str("  %ai_sig_p = getelementptr i8, ptr %ai_p, i64 48\n");
+    out.push_str("  store i8 %signer_byte, ptr %ai_sig_p, align 1\n");
+    out.push_str("  %ai_wrt_p = getelementptr i8, ptr %ai_p, i64 49\n");
+    out.push_str("  store i8 %writable_byte, ptr %ai_wrt_p, align 1\n");
+    out.push_str("  %ai_exe_p = getelementptr i8, ptr %ai_p, i64 50\n");
+    out.push_str("  store i8 %exec_byte, ptr %ai_exe_p, align 1\n");
+    out.push_str("  br label %check_acct0\n");
+    out.push_str("check_acct0:\n");
     out.push_str("  %is_acct0 = icmp eq i64 %i, 0\n");
     out.push_str("  br i1 %is_acct0, label %save_acct0, label %check_signer\n");
     out.push_str("save_acct0:\n");
@@ -2528,7 +3375,7 @@ full:
     out.push_str("  %off_new = add i64 %aligned, 8\n");
     out.push_str("  br label %walk_step_end\n");
     out.push_str("walk_step_end:\n");
-    out.push_str("  %off_next = phi i64 [ %off_dup, %walk_dup ], [ %off_new, %advance_new ]\n");
+    out.push_str("  %off_next = phi i64 [ %off_dup, %walk_dup_end ], [ %off_new, %advance_new ]\n");
     out.push_str("  %i_next = add i64 %i, 1\n");
     out.push_str("  br label %walk_cond\n");
     out.push_str("read_ix:\n");
@@ -2591,12 +3438,12 @@ full:
         let sym = format!("zork_{}_{}", mir.name.to_lowercase(), func.name);
         if func.is_action {
             out.push_str(&format!(
-                "dispatch_{}:\n  br i1 %state_writable_val, label %do_dispatch_{}, label %not_writable\ndo_dispatch_{}:\n  %rc_{} = call i64 @{sym}(ptr %input, i64 %num_accounts, ptr %acct0_data, i64 %acct0_dlen, ptr %ixdata_ptr, i64 %ixlen, i128 %caller_val, i1 %has_signer_val, ptr %signers, i64 %num_signers_val)\n  ret i64 %rc_{}\n",
+                "dispatch_{}:\n  br i1 %state_writable_val, label %do_dispatch_{}, label %not_writable\ndo_dispatch_{}:\n  %rc_{} = call i64 @{sym}(ptr %input, i64 %num_accounts, ptr %acct0_data, i64 %acct0_dlen, ptr %ixdata_ptr, i64 %ixlen, i128 %caller_val, i1 %has_signer_val, ptr %signers, i64 %num_signers_val, ptr %program_id, ptr %acct_infos)\n  ret i64 %rc_{}\n",
                 func.name, func.name, func.name, func.name, func.name
             ));
         } else {
             out.push_str(&format!(
-                "dispatch_{}:\n  %rc_{} = call i64 @{sym}(ptr %input, i64 %num_accounts, ptr %acct0_data, i64 %acct0_dlen, ptr %ixdata_ptr, i64 %ixlen, i128 %caller_val, i1 %has_signer_val, ptr %signers, i64 %num_signers_val)\n  ret i64 %rc_{}\n",
+                "dispatch_{}:\n  %rc_{} = call i64 @{sym}(ptr %input, i64 %num_accounts, ptr %acct0_data, i64 %acct0_dlen, ptr %ixdata_ptr, i64 %ixlen, i128 %caller_val, i1 %has_signer_val, ptr %signers, i64 %num_signers_val, ptr %program_id, ptr %acct_infos)\n  ret i64 %rc_{}\n",
                 func.name, func.name, func.name
             ));
         }
@@ -2604,7 +3451,7 @@ full:
     if mir.init.is_some() {
         let sym = format!("zork_{}_init", mir.name.to_lowercase());
         out.push_str(&format!(
-            "dispatch_init:\n  br i1 %state_writable_val, label %do_dispatch_init, label %not_writable\ndo_dispatch_init:\n  %rc_init = call i64 @{sym}(ptr %input, i64 %num_accounts, ptr %acct0_data, i64 %acct0_dlen, ptr %ixdata_ptr, i64 %ixlen, i128 %caller_val, i1 %has_signer_val, ptr %signers, i64 %num_signers_val)\n  ret i64 %rc_init\n"
+            "dispatch_init:\n  br i1 %state_writable_val, label %do_dispatch_init, label %not_writable\ndo_dispatch_init:\n  %rc_init = call i64 @{sym}(ptr %input, i64 %num_accounts, ptr %acct0_data, i64 %acct0_dlen, ptr %ixdata_ptr, i64 %ixlen, i128 %caller_val, i1 %has_signer_val, ptr %signers, i64 %num_signers_val, ptr %program_id, ptr %acct_infos)\n  ret i64 %rc_init\n"
         ));
     }
     out.push_str("not_writable:\n  ret i64 7\n");
@@ -2639,6 +3486,61 @@ const MAX_ACCOUNTS: usize = 8;
 const KV_SLOT_BYTES: usize = 32; // (key: u128, val: u128)
 const INIT_KEY: u128 = 0x5a4f_524b_494e_4954_5a4f_524b_494e_4955; // "ZORKINITZORKINIT" | 1
 const OWNER_KEY: u128 = 0x5a4f_524b_4f57_4e53_5a4f_524b_4f57_4e53; // "ZORKOWNSZORKOWNS" | 1
+#[allow(dead_code)]
+const PUBKEY_HI_TAG: u128 = 0x5055_4232_5055_4232_5055_4232_5055_4233; // "PUB2PUB2PUB2PUB2" | 1
+const SYSTEM_PROGRAM_ID: [u8; 32] = [0u8; 32];
+const SPL_TOKEN_PROGRAM_ID: [u8; 32] = [
+    6, 221, 246, 225, 215, 101, 161, 147, 217, 203, 225, 70, 206, 235, 121, 172,
+    28, 180, 133, 237, 95, 91, 55, 145, 58, 140, 245, 133, 126, 255, 0, 169,
+];
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct SolAccountMetaC {
+    pubkey: *mut u8,
+    is_writable: u8,
+    is_signer: u8,
+    _pad: [u8; 6],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct SolAccountInfoC {
+    key: *mut u8,
+    lamports: *mut u64,
+    data_len: u64,
+    data: *mut u8,
+    owner: *mut u8,
+    rent_epoch: u64,
+    is_signer: u8,
+    is_writable: u8,
+    executable: u8,
+    _pad: [u8; 5],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct SolInstructionC {
+    program_id: *mut u8,
+    accounts: *mut SolAccountMetaC,
+    account_len: u64,
+    data: *mut u8,
+    data_len: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct SolSignerSeedC {
+    addr: *const u8,
+    len: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct SolSignerSeedsC {
+    addr: *const SolSignerSeedC,
+    len: u64,
+}
 
 #[cfg(target_os = "solana")]
 #[panic_handler]
@@ -2647,13 +3549,339 @@ fn panic(_info: &core::panic::PanicInfo) -> ! {
 }
 
 #[cfg(target_os = "solana")]
+#[allow(dead_code)]
 const SYSCALL_SOL_LOG: u64 = 0x2075_59bd;
 #[cfg(target_os = "solana")]
+#[allow(dead_code)]
 const SYSCALL_SOL_SET_RETURN_DATA: u64 = 0xa226_d3eb;
 #[cfg(target_os = "solana")]
+#[allow(dead_code)]
 const SYSCALL_SOL_GET_CLOCK_SYSVAR: u64 = 0xd56b_5fe9;
 #[cfg(target_os = "solana")]
+#[allow(dead_code)]
 const SYSCALL_ABORT: u64 = 0xb6fc_1a11;
+#[cfg(target_os = "solana")]
+#[allow(dead_code)]
+const SYSCALL_SOL_INVOKE_SIGNED_C: u64 = 0xa22b_9c85;
+#[cfg(target_os = "solana")]
+#[allow(dead_code)]
+const SYSCALL_SOL_CREATE_PROGRAM_ADDRESS: u64 = 0x9377_323c;
+#[cfg(target_os = "solana")]
+#[allow(dead_code)]
+const SYSCALL_SOL_TRY_FIND_PROGRAM_ADDRESS: u64 = 0x4850_4a38;
+#[cfg(target_os = "solana")]
+#[allow(dead_code)]
+const SYSCALL_SOL_SHA256: u64 = 0x11f4_9d86;
+
+#[allow(dead_code)]
+#[inline(always)]
+unsafe fn pubkey_eq(a: *const u8, b: *const u8) -> bool {
+    let mut i = 0usize;
+    while i < 32 {
+        if *a.add(i) != *b.add(i) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+#[allow(dead_code)]
+#[inline(always)]
+unsafe fn kv_get_pubkey(data: *mut u8, data_len: usize, key: u128) -> [u8; 32] {
+    let lo = kv_get(data, data_len, key).to_le_bytes();
+    let hi = kv_get(data, data_len, hash_combine_128(key, PUBKEY_HI_TAG)).to_le_bytes();
+    let mut out = [0u8; 32];
+    let mut i = 0usize;
+    while i < 16 {
+        out[i] = lo[i];
+        out[16 + i] = hi[i];
+        i += 1;
+    }
+    out
+}
+
+#[allow(dead_code)]
+#[inline(always)]
+unsafe fn kv_set_pubkey(data: *mut u8, data_len: usize, key: u128, pk: &[u8; 32]) -> u64 {
+    let mut lo_b = [0u8; 16];
+    let mut hi_b = [0u8; 16];
+    let mut i = 0usize;
+    while i < 16 {
+        lo_b[i] = pk[i];
+        hi_b[i] = pk[16 + i];
+        i += 1;
+    }
+    let rc1 = kv_set(data, data_len, key, u128::from_le_bytes(lo_b));
+    if rc1 != 0 { return rc1; }
+    kv_set(data, data_len, hash_combine_128(key, PUBKEY_HI_TAG), u128::from_le_bytes(hi_b))
+}
+
+#[allow(dead_code)]
+#[inline(always)]
+unsafe fn sol_create_program_address_raw(
+    seeds: *const SolSignerSeedC,
+    seeds_len: u64,
+    program_id: *const u8,
+    out_pda: *mut u8,
+) -> u64 {
+    #[cfg(target_os = "solana")]
+    {
+        let f: extern "C" fn(*const SolSignerSeedC, u64, *const u8, *mut u8) -> u64 =
+            core::mem::transmute(SYSCALL_SOL_CREATE_PROGRAM_ADDRESS);
+        f(seeds, seeds_len, program_id, out_pda)
+    }
+    #[cfg(not(target_os = "solana"))]
+    {
+        let _ = (seeds, seeds_len, program_id, out_pda);
+        1
+    }
+}
+
+#[allow(dead_code)]
+#[inline(always)]
+unsafe fn sol_try_find_program_address_raw(
+    seeds: *const SolSignerSeedC,
+    seeds_len: u64,
+    program_id: *const u8,
+    out_pda: *mut u8,
+    out_bump: *mut u8,
+) -> u64 {
+    #[cfg(target_os = "solana")]
+    {
+        let f: extern "C" fn(*const SolSignerSeedC, u64, *const u8, *mut u8, *mut u8) -> u64 =
+            core::mem::transmute(SYSCALL_SOL_TRY_FIND_PROGRAM_ADDRESS);
+        f(seeds, seeds_len, program_id, out_pda, out_bump)
+    }
+    #[cfg(not(target_os = "solana"))]
+    {
+        let _ = (seeds, seeds_len, program_id, out_pda, out_bump);
+        1
+    }
+}
+
+#[allow(dead_code)]
+#[inline(always)]
+unsafe fn sol_invoke_signed_c_raw(
+    ix: *const SolInstructionC,
+    account_infos: *const SolAccountInfoC,
+    num_infos: u64,
+    signer_seeds: *const SolSignerSeedsC,
+    num_signer_seeds: u64,
+) -> u64 {
+    #[cfg(target_os = "solana")]
+    {
+        let f: extern "C" fn(*const SolInstructionC, *const SolAccountInfoC, u64, *const SolSignerSeedsC, u64) -> u64 =
+            core::mem::transmute(SYSCALL_SOL_INVOKE_SIGNED_C);
+        f(ix, account_infos, num_infos, signer_seeds, num_signer_seeds)
+    }
+    #[cfg(not(target_os = "solana"))]
+    {
+        let _ = (ix, account_infos, num_infos, signer_seeds, num_signer_seeds);
+        1
+    }
+}
+
+#[allow(dead_code)]
+#[inline(always)]
+unsafe fn cpi_invoke_zork(
+    acct_infos: *const SolAccountInfoC,
+    num_accounts: usize,
+    _caller_program_id: *const u8,
+    ix_data: *const u8,
+    ix_len: usize,
+) -> u64 {
+    if num_accounts < 3 {
+        return 1;
+    }
+    let prog_info = *acct_infos.add(1);
+    let state_info = *acct_infos.add(2);
+    // Reject non-executable callee program account
+    if prog_info.executable == 0 {
+        return 8;
+    }
+    // Reject spoofed/wrong-owner callee state account
+    if !pubkey_eq(state_info.owner, prog_info.key) {
+        return 8;
+    }
+    let mut metas = [
+        SolAccountMetaC { pubkey: state_info.key, is_writable: 1, is_signer: 0, _pad: [0; 6] },
+        SolAccountMetaC { pubkey: state_info.key, is_writable: 0, is_signer: 0, _pad: [0; 6] },
+    ];
+    let mut n_metas: u64 = 1;
+    if num_accounts >= 4 {
+        let a3 = *acct_infos.add(3);
+        metas[1] = SolAccountMetaC {
+            pubkey: a3.key,
+            is_writable: a3.is_writable,
+            is_signer: a3.is_signer,
+            _pad: [0; 6],
+        };
+        n_metas = 2;
+    }
+    let ix = SolInstructionC {
+        program_id: prog_info.key,
+        accounts: metas.as_mut_ptr(),
+        account_len: n_metas,
+        data: ix_data as *mut u8,
+        data_len: ix_len as u64,
+    };
+    sol_invoke_signed_c_raw(&ix, acct_infos, num_accounts as u64, core::ptr::null(), 0)
+}
+
+#[allow(dead_code)]
+#[inline(always)]
+unsafe fn sol_system_create_account(
+    acct_infos: *const SolAccountInfoC,
+    num_accounts: usize,
+    lamports: u64,
+    space: u64,
+    owner_program_id: *const u8,
+) -> u64 {
+    if num_accounts < 3 {
+        return 1;
+    }
+    let payer = *acct_infos.add(1);
+    let new_acct = *acct_infos.add(2);
+    let mut metas = [
+        SolAccountMetaC { pubkey: payer.key, is_writable: 1, is_signer: 1, _pad: [0; 6] },
+        SolAccountMetaC { pubkey: new_acct.key, is_writable: 1, is_signer: 1, _pad: [0; 6] },
+    ];
+    let mut data = [0u8; 52];
+    let lb = lamports.to_le_bytes();
+    let sb = space.to_le_bytes();
+    let mut i = 0usize;
+    while i < 8 {
+        data[4 + i] = lb[i];
+        data[12 + i] = sb[i];
+        i += 1;
+    }
+    let mut oi = 0usize;
+    while oi < 32 {
+        data[20 + oi] = *owner_program_id.add(oi);
+        oi += 1;
+    }
+    let mut sys_id = SYSTEM_PROGRAM_ID;
+    let ix = SolInstructionC {
+        program_id: sys_id.as_mut_ptr(),
+        accounts: metas.as_mut_ptr(),
+        account_len: 2,
+        data: data.as_mut_ptr(),
+        data_len: 52,
+    };
+    sol_invoke_signed_c_raw(&ix, acct_infos, num_accounts as u64, core::ptr::null(), 0)
+}
+
+#[allow(dead_code)]
+#[inline(always)]
+unsafe fn sol_spl_initialize_mint(
+    acct_infos: *const SolAccountInfoC,
+    num_accounts: usize,
+    decimals: u8,
+    mint_auth: *const u8,
+) -> u64 {
+    if num_accounts < 3 {
+        return 1;
+    }
+    let mint = *acct_infos.add(1);
+    let rent = *acct_infos.add(2);
+    let mut metas = [
+        SolAccountMetaC { pubkey: mint.key, is_writable: 1, is_signer: 0, _pad: [0; 6] },
+        SolAccountMetaC { pubkey: rent.key, is_writable: 0, is_signer: 0, _pad: [0; 6] },
+    ];
+    let mut data = [0u8; 67];
+    data[0] = 0; // InitializeMint
+    data[1] = decimals;
+    let mut i = 0usize;
+    while i < 32 {
+        data[2 + i] = *mint_auth.add(i);
+        i += 1;
+    }
+    let mut spl_id = SPL_TOKEN_PROGRAM_ID;
+    let ix = SolInstructionC {
+        program_id: spl_id.as_mut_ptr(),
+        accounts: metas.as_mut_ptr(),
+        account_len: 2,
+        data: data.as_mut_ptr(),
+        data_len: 67,
+    };
+    sol_invoke_signed_c_raw(&ix, acct_infos, num_accounts as u64, core::ptr::null(), 0)
+}
+
+#[allow(dead_code)]
+#[inline(always)]
+unsafe fn sol_spl_op_9(
+    acct_infos: *const SolAccountInfoC,
+    num_accounts: usize,
+    op: u8,
+    amount: u64,
+    program_id: *const u8,
+) -> u64 {
+    if num_accounts < 4 {
+        return 1;
+    }
+    let a1 = *acct_infos.add(1);
+    let a2 = *acct_infos.add(2);
+    let a3 = *acct_infos.add(3);
+    let mut metas = [
+        SolAccountMetaC { pubkey: a1.key, is_writable: 1, is_signer: 0, _pad: [0; 6] },
+        SolAccountMetaC { pubkey: a2.key, is_writable: 1, is_signer: 0, _pad: [0; 6] },
+        SolAccountMetaC { pubkey: a3.key, is_writable: 0, is_signer: 1, _pad: [0; 6] },
+    ];
+    let mut data = [0u8; 9];
+    data[0] = op;
+    let ab = amount.to_le_bytes();
+    let mut i = 0usize;
+    while i < 8 {
+        data[1 + i] = ab[i];
+        i += 1;
+    }
+    let mut spl_id = SPL_TOKEN_PROGRAM_ID;
+    let ix = SolInstructionC {
+        program_id: spl_id.as_mut_ptr(),
+        accounts: metas.as_mut_ptr(),
+        account_len: 3,
+        data: data.as_mut_ptr(),
+        data_len: 9,
+    };
+    if a3.is_signer == 0 {
+        return sol_invoke_signed_if_pda(&ix, acct_infos, num_accounts, a3.key, program_id);
+    }
+    sol_invoke_signed_c_raw(&ix, acct_infos, num_accounts as u64, core::ptr::null(), 0)
+}
+
+#[allow(dead_code)]
+#[inline(always)]
+unsafe fn sol_spl_mint_to(
+    acct_infos: *const SolAccountInfoC,
+    num_accounts: usize,
+    amount: u64,
+    program_id: *const u8,
+) -> u64 {
+    sol_spl_op_9(acct_infos, num_accounts, 7, amount, program_id)
+}
+
+#[allow(dead_code)]
+#[inline(always)]
+unsafe fn sol_spl_transfer(
+    acct_infos: *const SolAccountInfoC,
+    num_accounts: usize,
+    amount: u64,
+    program_id: *const u8,
+) -> u64 {
+    sol_spl_op_9(acct_infos, num_accounts, 3, amount, program_id)
+}
+
+#[allow(dead_code)]
+#[inline(always)]
+unsafe fn sol_spl_burn(
+    acct_infos: *const SolAccountInfoC,
+    num_accounts: usize,
+    amount: u64,
+    program_id: *const u8,
+) -> u64 {
+    sol_spl_op_9(acct_infos, num_accounts, 8, amount, program_id)
+}
 
 #[allow(dead_code)]
 #[inline(always)]
@@ -2837,13 +4065,73 @@ unsafe fn kv_set(data: *mut u8, data_len: usize, key: u128, val: u128) -> u64 {
 
     let mod_info = ModuleTypeInfo::from_mir(mir);
     let has_init = mir.init.is_some();
+    let pda_seeds_opt = first_literal_pda_seeds(mir);
+    let pda_seeds_ref = pda_seeds_opt.as_ref().map(|(_, s)| s.as_slice());
+
+    if let Some(seeds) = pda_seeds_ref {
+        out.push_str(
+            "#[allow(dead_code)]\n\
+             #[inline(always)]\n\
+             unsafe fn sol_invoke_signed_if_pda(\n\
+             \x20   ix: *const SolInstructionC,\n\
+             \x20   acct_infos: *const SolAccountInfoC,\n\
+             \x20   num_accounts: usize,\n\
+             \x20   signer_key: *const u8,\n\
+             \x20   program_id: *const u8,\n\
+             ) -> u64 {\n",
+        );
+        for (i, s) in seeds.iter().enumerate() {
+            out.push_str(&format!(
+                "    let _sb{i}: &[u8] = {};\n",
+                format_byte_slice_rs(s)
+            ));
+        }
+        let find_entries: Vec<String> = (0..seeds.len())
+            .map(|i| format!("SolSignerSeedC {{ addr: _sb{i}.as_ptr(), len: _sb{i}.len() as u64 }}"))
+            .collect();
+        let mut sign_entries = find_entries.clone();
+        sign_entries.push("SolSignerSeedC { addr: _bump_buf.as_ptr(), len: 1u64 }".to_string());
+        out.push_str(&format!(
+            "    let _find_seeds: [SolSignerSeedC; {}] = [{}];\n\
+             \x20   let mut _derived = [0u8; 32];\n\
+             \x20   let mut _bump_buf = [0u8; 1];\n\
+             \x20   let _frc = sol_try_find_program_address_raw(_find_seeds.as_ptr(), {}u64, program_id, _derived.as_mut_ptr(), _bump_buf.as_mut_ptr());\n\
+             \x20   if _frc == 0 && pubkey_eq(signer_key, _derived.as_ptr()) {{\n\
+             \x20       let _sign_seeds: [SolSignerSeedC; {}] = [{}];\n\
+             \x20       let _group = [SolSignerSeedsC {{ addr: _sign_seeds.as_ptr(), len: {}u64 }}];\n\
+             \x20       return sol_invoke_signed_c_raw(ix, acct_infos, num_accounts as u64, _group.as_ptr(), 1u64);\n\
+             \x20   }}\n\
+             \x20   sol_invoke_signed_c_raw(ix, acct_infos, num_accounts as u64, core::ptr::null(), 0)\n\
+             }}\n\n",
+            seeds.len(),
+            find_entries.join(", "),
+            seeds.len(),
+            seeds.len() + 1,
+            sign_entries.join(", "),
+            seeds.len() + 1,
+        ));
+    } else {
+        out.push_str(
+            "#[allow(dead_code)]\n\
+             #[inline(always)]\n\
+             unsafe fn sol_invoke_signed_if_pda(\n\
+             \x20   ix: *const SolInstructionC,\n\
+             \x20   acct_infos: *const SolAccountInfoC,\n\
+             \x20   num_accounts: usize,\n\
+             \x20   _signer_key: *const u8,\n\
+             \x20   _program_id: *const u8,\n\
+             ) -> u64 {\n\
+             \x20   sol_invoke_signed_c_raw(ix, acct_infos, num_accounts as u64, core::ptr::null(), 0)\n\
+             }\n\n",
+        );
+    }
     if let Some(init) = &mir.init {
-        emit_rust_function(&mut out, "zork_init", init, true, false, &mod_info);
+        emit_rust_function(&mut out, "zork_init", init, true, false, &mod_info, pda_seeds_ref);
     }
 
     for (idx, func) in mir.functions.iter().enumerate() {
         let fn_sym = format!("zork_action_{idx}");
-        emit_rust_function(&mut out, &fn_sym, func, false, has_init, &mod_info);
+        emit_rust_function(&mut out, &fn_sym, func, false, has_init, &mod_info, pda_seeds_ref);
     }
 
     out.push_str(
@@ -2863,6 +4151,18 @@ pub unsafe extern "C" fn entrypoint(input: *mut u8) -> u64 {
     let mut has_signer: bool = false;
     let mut signers: [u128; MAX_ACCOUNTS] = [0u128; MAX_ACCOUNTS];
     let mut num_signers: usize = 0;
+    let mut acct_infos: [SolAccountInfoC; MAX_ACCOUNTS] = [SolAccountInfoC {
+        key: core::ptr::null_mut(),
+        lamports: core::ptr::null_mut(),
+        data_len: 0,
+        data: core::ptr::null_mut(),
+        owner: core::ptr::null_mut(),
+        rent_epoch: 0,
+        is_signer: 0,
+        is_writable: 0,
+        executable: 0,
+        _pad: [0; 5],
+    }; MAX_ACCOUNTS];
 
     let mut i: usize = 0;
     while i < num_accounts {
@@ -2870,13 +4170,29 @@ pub unsafe extern "C" fn entrypoint(input: *mut u8) -> u64 {
         if dup_info == NON_DUP_MARKER {
             let is_signer = *input.add(off + 1) != 0;
             let is_writable = *input.add(off + 2) != 0;
+            let executable = *input.add(off + 3);
             let key_ptr = input.add(off + 8);
             let owner_ptr = input.add(off + 8 + 32);
+            let lamports_ptr = input.add(off + 8 + 32 + 32) as *mut u64;
             // skip executable(1) + original_data_len(4) + key(32) + owner(32) + lamports(8)
             off += 8 + 32 + 32 + 8;
             let data_len = read_u64(input.add(off)) as usize;
             off += 8;
             let data_ptr = input.add(off);
+            if i < MAX_ACCOUNTS {
+                acct_infos[i] = SolAccountInfoC {
+                    key: key_ptr,
+                    lamports: lamports_ptr,
+                    data_len: data_len as u64,
+                    data: data_ptr,
+                    owner: owner_ptr,
+                    rent_epoch: 0,
+                    is_signer: if is_signer { 1 } else { 0 },
+                    is_writable: if is_writable { 1 } else { 0 },
+                    executable,
+                    _pad: [0; 5],
+                };
+            }
             if i == 0 && i < MAX_ACCOUNTS {
                 state_data = data_ptr;
                 state_len = data_len;
@@ -2903,6 +4219,10 @@ pub unsafe extern "C" fn entrypoint(input: *mut u8) -> u64 {
             // Skip rent_epoch (8 bytes)
             off += 8;
         } else {
+            let dup_idx = dup_info as usize;
+            if i < MAX_ACCOUNTS && dup_idx < MAX_ACCOUNTS {
+                acct_infos[i] = acct_infos[dup_idx];
+            }
             off += 8;
         }
         i += 1;
@@ -2915,12 +4235,8 @@ pub unsafe extern "C" fn entrypoint(input: *mut u8) -> u64 {
     let ix_data = input.add(off);
     let program_id = ix_data.add(ix_len);
     // Verify state account is owned by this program
-    let mut oi: usize = 0;
-    while oi < 32 {
-        if *state_owner.add(oi) != *program_id.add(oi) {
-            return 8;
-        }
-        oi += 1;
+    if !pubkey_eq(state_owner, program_id) {
+        return 8;
     }
     let disc = *ix_data;
 
@@ -2932,7 +4248,7 @@ pub unsafe extern "C" fn entrypoint(input: *mut u8) -> u64 {
     if mir.init.is_some() {
         let init_disc = mir.functions.len();
         out.push_str(&format!(
-            "        {init_disc} => {{ if !state_writable {{ return 7; }} zork_init(state_data, state_len, ix_data, ix_len, caller, has_signer, &signers, num_signers, num_accounts) }}\n"
+            "        {init_disc} => {{ if !state_writable {{ return 7; }} zork_init(state_data, state_len, ix_data, ix_len, caller, has_signer, &signers, num_signers, num_accounts, program_id, acct_infos.as_ptr()) }}\n"
         ));
     }
 
@@ -2940,11 +4256,11 @@ pub unsafe extern "C" fn entrypoint(input: *mut u8) -> u64 {
         let fn_sym = format!("zork_action_{idx}");
         if func.is_action {
             out.push_str(&format!(
-                "        {idx} => {{ if !state_writable {{ return 7; }} {fn_sym}(state_data, state_len, ix_data, ix_len, caller, has_signer, &signers, num_signers, num_accounts) }}\n"
+                "        {idx} => {{ if !state_writable {{ return 7; }} {fn_sym}(state_data, state_len, ix_data, ix_len, caller, has_signer, &signers, num_signers, num_accounts, program_id, acct_infos.as_ptr()) }}\n"
             ));
         } else {
             out.push_str(&format!(
-                "        {idx} => {fn_sym}(state_data, state_len, ix_data, ix_len, caller, has_signer, &signers, num_signers, num_accounts),\n"
+                "        {idx} => {fn_sym}(state_data, state_len, ix_data, ix_len, caller, has_signer, &signers, num_signers, num_accounts, program_id, acct_infos.as_ptr()),\n"
             ));
         }
     }
@@ -2971,6 +4287,44 @@ fn solana_type_name(ty: &MirType) -> String {
     }
 }
 
+fn format_idl_seed_json(seed: &MirValue) -> String {
+    match seed {
+        MirValue::Str(s) => {
+            let esc = s.replace('\\', "\\\\").replace('"', "\\\"");
+            format!(r#"{{"kind":"const","value":"{esc}"}}"#)
+        }
+        MirValue::Int(n) => format!(r#"{{"kind":"const","value":"{n}"}}"#),
+        MirValue::Local(n) => format!(r#"{{"kind":"arg","path":"{n}"}}"#),
+        MirValue::Field { base, field } => format!(r#"{{"kind":"account","path":"{base}.{field}"}}"#),
+        _ => r#"{"kind":"dynamic"}"#.to_string(),
+    }
+}
+
+fn format_idl_account(
+    name: &str,
+    ty: &MirType,
+    is_mut: bool,
+    record_seeds: &BTreeMap<String, Vec<MirValue>>,
+) -> String {
+    let pda_part = if let MirType::Record(rec_name) = ty {
+        if let Some(seeds) = record_seeds.get(rec_name) {
+            let s_json: Vec<String> = seeds.iter().map(format_idl_seed_json).collect();
+            format!(r#","pda":{{"seeds":[{}]}}"#, s_json.join(","))
+        } else {
+            String::new()
+        }
+    } else {
+        String::new()
+    };
+    format!(
+        r#"{{"name":"{}","type":"{}","isMut":{},"isSigner":false{}}}"#,
+        name,
+        solana_type_name(ty),
+        is_mut,
+        pda_part
+    )
+}
+
 pub fn emit_idl_json_from_mir(mir: &MirModule) -> String {
     let mut instrs = Vec::new();
     for (idx, func) in mir.functions.iter().enumerate() {
@@ -2978,12 +4332,7 @@ pub fn emit_idl_json_from_mir(mir: &MirModule) -> String {
         let mut args = Vec::new();
         for (name, ty, is_mut) in &func.params {
             if matches!(ty, MirType::Record(_)) {
-                accounts.push(format!(
-                    r#"{{"name":"{}","type":"{}","isMut":{},"isSigner":false}}"#,
-                    name,
-                    solana_type_name(ty),
-                    is_mut
-                ));
+                accounts.push(format_idl_account(name, ty, *is_mut, &mir.record_seeds));
             } else {
                 args.push(format!(
                     r#"{{"name":"{}","type":"{}"}}"#,
@@ -2992,11 +4341,13 @@ pub fn emit_idl_json_from_mir(mir: &MirModule) -> String {
                 ));
             }
         }
+        let has_cpi = func_has_external_call(func);
         instrs.push(format!(
-            r#"  {{"name":"{}","discriminant":{},"automated":{},"accounts":[{}],"args":[{}]}}"#,
+            r#"  {{"name":"{}","discriminant":{},"automated":{},"cpi":{},"accounts":[{}],"args":[{}]}}"#,
             func.name,
             idx,
             func.automated,
+            has_cpi,
             accounts.join(","),
             args.join(",")
         ));
@@ -3006,12 +4357,7 @@ pub fn emit_idl_json_from_mir(mir: &MirModule) -> String {
         let mut args = Vec::new();
         for (name, ty, is_mut) in &init.params {
             if matches!(ty, MirType::Record(_)) {
-                accounts.push(format!(
-                    r#"{{"name":"{}","type":"{}","isMut":{},"isSigner":false}}"#,
-                    name,
-                    solana_type_name(ty),
-                    is_mut
-                ));
+                accounts.push(format_idl_account(name, ty, *is_mut, &mir.record_seeds));
             } else {
                 args.push(format!(
                     r#"{{"name":"{}","type":"{}"}}"#,
@@ -3020,9 +4366,11 @@ pub fn emit_idl_json_from_mir(mir: &MirModule) -> String {
                 ));
             }
         }
+        let has_cpi = func_has_external_call(init);
         instrs.push(format!(
-            r#"  {{"name":"init","discriminant":{},"automated":false,"accounts":[{}],"args":[{}]}}"#,
+            r#"  {{"name":"init","discriminant":{},"automated":false,"cpi":{},"accounts":[{}],"args":[{}]}}"#,
             mir.functions.len(),
+            has_cpi,
             accounts.join(","),
             args.join(",")
         ));
