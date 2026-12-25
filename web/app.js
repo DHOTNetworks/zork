@@ -1,4 +1,97 @@
 const EXAMPLES = {
+  "erc20_standard.zork": `contract Erc20Standard
+  version 1
+
+  singleton entity TokenConfig
+    owner: Address
+    total_supply: u256 = 0
+
+  singleton entity TokenLedger
+    balances: Dict<Address, u256>
+    allowances: Dict<Address, Dict<Address, u256>>
+
+  event Transfer(from: indexed Address, to: indexed Address, value: u256)
+  event Approval(owner: indexed Address, spender: indexed Address, value: u256)
+
+  invariant supply_non_negative
+    cfg.total_supply >= 0
+
+  init(cfg: mut TokenConfig, owner_addr: Address)
+    requires owner_addr != 0
+    does
+      cfg.owner = owner_addr
+      cfg.total_supply = 0
+
+  view name() -> String
+    return "Zork Token"
+
+  view symbol() -> String
+    return "ZORK"
+
+  view decimals() -> u8
+    return 18
+
+  view totalSupply(cfg: TokenConfig) -> u256
+    return cfg.total_supply
+
+  view balanceOf(ledger: TokenLedger, account: Address) -> u256
+    return ledger.balances[account]
+
+  view allowance(ledger: TokenLedger, owner_addr: Address, spender: Address) -> u256
+    return ledger.allowances[owner_addr][spender]
+
+  action transfer(ledger: mut TokenLedger, recipient: Address, amount: u256) -> Bool
+    by caller
+    requires recipient != 0
+    requires ledger.balances[caller] >= amount
+    does
+      ledger.balances[caller] = ledger.balances[caller] - amount
+      ledger.balances[recipient] = ledger.balances[recipient] + amount
+      return true
+    emits Transfer(caller, recipient, amount)
+
+  action approve(ledger: mut TokenLedger, spender: Address, amount: u256) -> Bool
+    by caller
+    requires spender != 0
+    does
+      ledger.allowances[caller][spender] = amount
+      return true
+    emits Approval(caller, spender, amount)
+
+  action transferFrom(ledger: mut TokenLedger, sender: Address, recipient: Address, amount: u256) -> Bool
+    by caller
+    requires sender != 0
+    requires recipient != 0
+    requires ledger.allowances[sender][caller] >= amount
+    requires ledger.balances[sender] >= amount
+    does
+      ledger.allowances[sender][caller] = ledger.allowances[sender][caller] - amount
+      ledger.balances[sender] = ledger.balances[sender] - amount
+      ledger.balances[recipient] = ledger.balances[recipient] + amount
+      return true
+    emits Transfer(sender, recipient, amount)
+
+  action mint(cfg: mut TokenConfig, ledger: mut TokenLedger, recipient: Address, amount: u256) -> Bool
+    by cfg.owner
+    requires amount > 0
+    requires recipient != 0
+    does
+      cfg.total_supply = cfg.total_supply + amount
+      ledger.balances[recipient] = ledger.balances[recipient] + amount
+      return true
+    ensures cfg.total_supply >= old(cfg.total_supply)
+    emits Transfer(0, recipient, amount)
+
+  action burn(cfg: mut TokenConfig, ledger: mut TokenLedger, amount: u256) -> Bool
+    by cfg.owner
+    requires amount > 0
+    requires ledger.balances[caller] >= amount
+    does
+      cfg.total_supply = cfg.total_supply - amount
+      ledger.balances[caller] = ledger.balances[caller] - amount
+      return true
+    emits Transfer(caller, 0, amount)
+`,
   "init_vault.zork": `contract InitVault
   version 2
 
@@ -154,9 +247,9 @@ const editor = $("code-editor");
 const lineNumbers = $("line-numbers");
 const highlightLayer = $("highlight-layer");
 
-const KW_RE = /^(contract|version|upgradeable|import|interface|implements|const|role|struct|enum|entity|resource|seed|event|error|invariant|init|action|view|helper|let|mut|if|else|match|for|in|return|fail|transfer|mint|burn|create|destroy|from|to|call|and|or|not|old)$/;
+const KW_RE = /^(contract|version|upgradeable|import|interface|implements|const|role|struct|enum|singleton|entity|resource|seed|event|indexed|error|invariant|init|action|view|helper|let|mut|if|else|match|for|in|return|fail|transfer|mint|burn|create|destroy|from|to|call|and|or|not|old)$/;
 const CL_RE = /^(by|anyone|caller|owner|automated|every|when|requires|ensures|does|emits)$/;
-const TY_RE = /^(Bool|Address|String|Bytes|Hash|Timestamp|Bps|Duration|Amount|Option|Result|List|Array|Map|u8|u16|u32|u64|u128|u256|i8|i16|i32|i64|i128|i256)$/;
+const TY_RE = /^(Bool|Address|String|Bytes|Hash|Timestamp|Bps|Duration|Amount|Option|Result|List|Array|Map|Dict|u8|u16|u32|u64|u128|u256|i8|i16|i32|i64|i128|i256)$/;
 const BOOL_RE = /^(true|false)$/;
 
 function escHtml(s) {
@@ -555,7 +648,7 @@ renderFiles();
     const mod = await import("./pkg/zork_wasm.js");
     await mod.default();
     wasmCompile = mod.compile_zork;
-    $("compiler-badge").textContent = "zork-wasm v0.3 ready";
+    $("compiler-badge").textContent = "zork-wasm v0.4.1 ready";
     $("compiler-badge").className = "badge badge-ok";
     log("Loaded native zork-wasm compiler (zero solc, client-side).", "ok");
     compileCurrent();

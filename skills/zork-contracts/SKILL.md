@@ -3,12 +3,14 @@ name: zork-contracts
 description: Write, check, Z3-verify, compile, deploy, and audit smart contracts in the Zork language for both EVM (Yul/solc bytecode) and Solana (SBF/LLVM IR). Use whenever the user asks to create, edit, test, or review a .zork contract.
 ---
 
-# Zork Smart Contract Language — Complete Agent Reference (v0.3)
+# Zork Smart Contract Language — Complete Agent Reference (v0.4.1)
 
 Zork is a flat, 2-space-indented, declarative, safety-first smart contract language that replaces Solidity (EVM) and Anchor/Rust (Solana). Every contract compiles through a single typed Control-Flow MIR (`MirModule`) to:
 
-- **EVM**: Pure-Rust Shanghai/Cancun bytecode assembler (`.bin`, zero `solc` dependency, optional EIP-1153 `TLOAD`/`TSTORE` guard) + strict auditable Yul (`.yul`) + Ethereum Keccak-256 `.abi.json`.
-- **Solana**: `sbf-solana-solana` LLVM IR (`.ll`) + `.idl.json` (plus `emit_sbf_rust_crate` API for Agave SBPF v3 `no_std` scaffolding).
+- **EVM**: Pure-Rust Shanghai/Cancun/Osaka bytecode assembler (`.bin`, zero `solc` dependency, optional EIP-1153 `TLOAD`/`TSTORE` guard) + strict auditable Yul (`.yul`) + Ethereum Keccak-256 `.abi.json` (with MetaMask-ready `singleton entity`, `indexed` event topics, and dynamic `String`/`Bytes` returns).
+- **Solana**: `sbf-solana-solana` LLVM IR (`.ll`) + `.idl.json` + native SBPF v3 `no_std` Rust crate (`.rs`) and `--emit-sbf` `.so` binary with `seed [...]` PDA support and `sol_invoke_signed_c` CPI helpers.
+
+> Quick syntax lookup: see [`CHEATSHEET.md`](../../CHEATSHEET.md).
 
 ## Compiler Pipeline Architecture
 
@@ -16,11 +18,11 @@ Zork is a flat, 2-space-indented, declarative, safety-first smart contract langu
 .zork source
   -> zork-diagnostics    (Span, Severity, Diagnostic shared types)
   -> zork-syntax         (indentation-aware lexer, AST, clause parser)
-  -> zork-checker        (safety rules E0201-E0209 + AST -> ZirModule / MirModule)
+  -> zork-checker        (safety rules E0201-E0209 + opt-in E0210 + AST -> ZirModule / MirModule)
   -> zork-ir             (ZirModule + Control-Flow MirModule)
   -> zork-verify         (QF_LIA SMT-LIB2 encoder + Z3 solver)
   -> zork-backend-evm    (MIR -> strict Yul, pure-Rust Keccak-256 ABI, native .bin asm)
-  -> zork-backend-solana (MIR -> sbf-solana-solana LLVM IR + .idl.json)
+  -> zork-backend-solana (MIR -> sbf-solana-solana LLVM IR + .idl.json + .rs / .so SBPF v3)
   -> zork-fmt            (trailing-whitespace & newline normalizer)
   -> zork-lsp            (stdio JSON-RPC 2.0 diagnostics, completions, hover)
   -> zorkc               (CLI: check, verify, build, fmt)
@@ -40,7 +42,7 @@ Zork is a flat, 2-space-indented, declarative, safety-first smart contract langu
    - Fixed-point decimals: `1.5`, `0.001`
    - Hex literals: `0x...` / `0X...`
    - Note: unary `-` is **not** parsed; write non-negative expressions.
-7. **Keywords**: `contract`, `version`, `upgradeable`, `import`, `interface`, `implements`, `const`, `role`, `struct`, `enum`, `entity`, `resource`, `seed`, `event`, `error`, `invariant`, `init`, `action`, `view`, `helper`, `by`, `anyone`, `caller`, `owner`, `requires`, `automated`, `every`, `when`, `ensures`, `does`, `emits`, `else`, `fail`, `let`, `mut`, `if`, `match`, `for`, `in`, `return`, `transfer`, `mint`, `burn`, `create`, `destroy`, `from`, `to`, `call`, `and`, `or`, `not`, `true`, `false`, `old`.
+7. **Keywords**: `contract`, `version`, `upgradeable`, `import`, `interface`, `implements`, `const`, `role`, `struct`, `enum`, `singleton`, `entity`, `resource`, `seed`, `event`, `indexed`, `error`, `invariant`, `init`, `action`, `view`, `helper`, `by`, `anyone`, `caller`, `owner`, `requires`, `automated`, `every`, `when`, `ensures`, `does`, `emits`, `else`, `fail`, `let`, `mut`, `if`, `match`, `for`, `in`, `return`, `transfer`, `mint`, `burn`, `create`, `destroy`, `from`, `to`, `call`, `and`, `or`, `not`, `true`, `false`, `old`.
 8. **Contextual identifiers**: `caller`, `owner`, `from`, `to`, `mint`, `transfer`, `burn`, and `by` may also be used as field/parameter/variable/event-param names (`expect_ident`).
 
 ---
@@ -72,8 +74,9 @@ contract MyContract implements Fungible
 | `enum` | `enum Status`<br>`  Open`<br>`  Closed(u64)` | Variant enum (optional parenthesized payload tokens). |
 | `struct` | `struct Pair`<br>`  a: u128 = 0` | Plain composite data record. |
 | `entity` | `entity Pool`<br>`  seed ["pool", authority]`<br>`  authority: Address`<br>`  paused: Bool = false` | Shared on-chain state record with optional Solana-style PDA `seed [...]` and default field values. |
+| `singleton entity` | `singleton entity TokenLedger`<br>`  balances: Dict<Address, u256>` | Single-instance contract-wide state record (Solidity-style global storage; duplicate params rejected by `E0220`). |
 | `resource` | `resource TokenBalance`<br>`  owner: Address`<br>`  amount: Amount<u128, decimals: 6>` | Linear Move-style value holding tokens/assets. Cannot be double-destroyed (`E0203`) or self-transferred (`E0208`). |
-| `event` | `event Transferred(from: Address, to: Address, amount: Amount<u128, decimals: 6>)` | On-chain event declaration. |
+| `event` | `event Transfer(from: indexed Address, to: indexed Address, value: u256)` | On-chain event declaration (up to 3 `indexed` topic parameters, `E0309`). |
 | `error` | `error InsufficientFunds("not enough")`<br>`error BadAmount(amt: u128)` | Custom error with either a string message or typed parameters. |
 | `invariant` | `invariant supply_non_negative`<br>`  pool.total >= 0` | Contract property indented under `invariant <name>`. |
 | `init` | `init(config: mut Config, admin: Address)`<br>`  requires quorum > 0`<br>`  does`<br>`    config.admin = admin` | Deploy-time constructor. No `by` clause required. On EVM, `Address` params automatically revert if `0x0`. |
@@ -103,14 +106,14 @@ automated every sub.interval when sub.active
 |---|---|---|
 | `Bool` | `bool` | Literals: `true`, `false` |
 | `Address` | `address` | In `init`, EVM rejects `address(0)` automatically |
-| `String` | `string` | Double-quoted string literal |
-| `Bytes` | `bytes` | Raw byte slice |
+| `String` | `string` | Double-quoted string literal (supports dynamic ABI-encoded `String` returns on EVM) |
+| `Bytes` | `bytes` | Raw byte slice (supports dynamic ABI-encoded `Bytes` returns on EVM) |
 | `u8`, `u16`, `u32`, `u64`, `u128`, `u256` | `uint8`..`uint256` | Checked unsigned ints; `>= 0` assumed in Z3 |
 | `i8`, `i16`, `i32`, `i64`, `i128`, `i256` | `int8`..`int256` | Signed ints |
 | `Amount<T, decimals: N>` | `uint128` | Domain-unit-safe decimal amount (`E0204`). `lower_mir.rs` hardcodes `bits: 128` regardless of `T` (e.g., `Amount<u256, decimals: 18>` also becomes `uint128`). |
 | `List<T>` | `<abi(T)>[]` | Dynamic list |
 | `Array<T, N>` | `<abi(T)>[N]` | Fixed-length array (indexed with `arr[idx]`) |
-| `Map<K, V>` | `bytes32` (fallback) | Parsed as generic `TypeExpr`; lowers as `Record("Map")` |
+| `Dict<K, V>` | mapping | Key-value mapping type (supports nested `Dict<Address, Dict<Address, u256>>`) |
 | `Bps` | `bytes32` (fallback) | Recognized as non-negative `Int` in `zork-verify` |
 | Any `entity`/`resource`/`struct`/`enum` | `bytes32` | Treated as `MirType::Record(name)` |
 
@@ -158,7 +161,7 @@ return                        # or `return expr`
 
 ---
 
-## 5. Compile-Time Safety & Error Codes (`E0001`–`E0209`)
+## 5. Compile-Time Safety & Error Codes (`E0001`–`E0309`)
 
 | Code | Stage | Meaning | How to Fix |
 |---|---|---|---|
@@ -177,12 +180,15 @@ return                        # or `return expr`
 | `E0207` | Checker | Division or modulo by literal `0` | Guard denominator with `requires b > 0` and never divide/mod by `0` |
 | `E0208` | Checker | Self-transfer double-spend hazard (`transfer amt from x to x`) | Ensure `from` and `to` are distinct |
 | `E0209` | Checker | Privilege escalation: `mint`, `burn`, or `destroy` on a `by anyone` action | Restrict `by` to an authority (e.g. `by supply.authority`, `by owner`, `by caller`) |
+| `E0210` | Checker (warning, opt-in) | Unguarded zero-amount `transfer` (or `transfer`/`transferFrom` action). Silent by default; enabled via `--warn-zero-transfer` | Add `requires amount > 0` (or keep silent for EIP-20 zero-value transfers) |
+| `E0220` | Checker | Duplicate parameters of the same `singleton entity` in one function | Pass each `singleton entity` at most once per function |
+| `E0309` | Checker | Event declares more than 3 `indexed` parameters | Keep at most 3 `indexed` parameters per event |
 
 ---
 
 ## 6. Critical Compiler Semantics & Current Limitations (Read Before Generating Code!)
 
-AI agents must account for what the v0.3 compiler **actually lowers and checks**:
+AI agents must account for what the v0.4.1 compiler **actually lowers and checks**:
 
 1. **Checked arithmetic (`let r = a <op> b`) & native `asm.rs` local-slot caveat**:
    - `lower_mir.rs` lowers `Stmt::Let` with a binary RHS into `MirStmt::CheckedBinOp` (`safeAdd`/`safeSub`/`safeMul`/`safeDiv`/`safeMod` in Yul and checked opcodes in native asm). Hardcoded to `MirType::Uint(128)`.
@@ -237,6 +243,9 @@ AI agents must account for what the v0.3 compiler **actually lowers and checks**
 
 | File | Demonstrates |
 |---|---|
+| `examples/token_suite/modules/erc20_standard.zork` | MetaMask-ready EIP-20 using `singleton entity`, `indexed` events, `Dict`, and dynamic `String` returns |
+| `examples/production/prod_vault.zork` | Production vault with `helper`, `Dict` shares, `indexed` events, and guarded transfers |
+| `examples/solana_cpi/` | Native Solana `sol_invoke_signed_c` CPI helpers (`system_create_account`, `spl_initialize_mint`, `spl_mint_to`, `spl_transfer`, `spl_burn`, `require_owner`) and `seed [...]` PDAs |
 | `examples/token.zork` | Minimal token `mint` and `transfer` |
 | `examples/vault.zork` | Deposit/withdraw vault with CEI ordering |
 | `examples/escrow.zork` | Two-party escrow release |
@@ -256,17 +265,23 @@ AI agents must account for what the v0.3 compiler **actually lowers and checks**
 ## 9. CLI Workflow (Always Run After Writing a Contract)
 
 ```bash
-# 1. Static type & Web3 safety checks (E0001-E0209) + imported std modules
+# 1. Static type & Web3 safety checks (E0001-E0209, E0220, E0309) + imported std modules
 cargo run -q -p zorkc -- check path/to/contract.zork
+
+# 1b. Optional: enable opt-in E0210 warning for unguarded zero-amount transfers
+cargo run -q -p zorkc -- check --warn-zero-transfer path/to/contract.zork
 
 # 2. Formal SMT check with Z3 (requires `z3` in PATH)
 cargo run -q -p zorkc -- verify path/to/contract.zork
 
-# 3. Build for EVM (.bin via native asm, .yul, .abi.json) and/or Solana (.ll, .idl.json)
+# 3. Build for EVM (.bin via native asm, .yul, .abi.json) and/or Solana (.ll, .idl.json, .rs)
 cargo run -q -p zorkc -- build path/to/contract.zork --target all -o out
 
-# 3b. Optional: EVM build with Cancun EIP-1153 transient-storage reentrancy guard
+# 3b. Optional: EVM build with Cancun/Osaka EIP-1153 transient-storage reentrancy guard
 cargo run -q -p zorkc -- build path/to/contract.zork --target evm --evm-version cancun -o out
+
+# 3c. Optional: Solana SBPF v3 ELF build (.so)
+cargo run -q -p zorkc -- build path/to/contract.zork --target solana --emit-sbf -o out
 
 # 4. Format (prints to stdout; trims trailing whitespace, normalizes newlines)
 cargo run -q -p zorkc -- fmt path/to/contract.zork

@@ -79,10 +79,10 @@ fn load_imports_recursive(
 
 fn print_usage() {
     eprintln!("Usage:");
-    eprintln!("  zorkc check  <file.zork>");
+    eprintln!("  zorkc check  <file.zork> [--warn-zero-transfer]");
     eprintln!("  zorkc verify <file.zork>");
     eprintln!(
-        "  zorkc build  <file.zork> [--target evm|solana|all] [--evm-version shanghai|cancun|osaka] [--emit-sbf] [-o <dir>]"
+        "  zorkc build  <file.zork> [--target evm|solana|all] [--evm-version shanghai|cancun|osaka] [--emit-sbf] [--warn-zero-transfer] [-o <dir>]"
     );
     eprintln!("  zorkc fmt    <file.zork>");
 }
@@ -93,6 +93,20 @@ struct BuildOptions<'a> {
     out_dir: &'a str,
     evm_cancun: bool,
     emit_sbf: bool,
+    warn_zero_transfer: bool,
+}
+
+fn parse_check_args(args: &[String]) -> Result<bool, String> {
+    let mut warn_zero_transfer = false;
+    for arg in args {
+        match arg.as_str() {
+            "--warn-zero-transfer" => warn_zero_transfer = true,
+            other => {
+                return Err(format!("unexpected argument '{other}' for 'zorkc check'"));
+            }
+        }
+    }
+    Ok(warn_zero_transfer)
 }
 
 fn parse_build_args(args: &[String]) -> Result<BuildOptions<'_>, String> {
@@ -100,6 +114,7 @@ fn parse_build_args(args: &[String]) -> Result<BuildOptions<'_>, String> {
     let mut out_dir = "out";
     let mut evm_cancun = false;
     let mut emit_sbf = false;
+    let mut warn_zero_transfer = false;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -145,6 +160,10 @@ fn parse_build_args(args: &[String]) -> Result<BuildOptions<'_>, String> {
                 emit_sbf = true;
                 i += 1;
             }
+            "--warn-zero-transfer" => {
+                warn_zero_transfer = true;
+                i += 1;
+            }
             other => {
                 return Err(format!("unknown option '{other}' for 'zorkc build'"));
             }
@@ -158,6 +177,7 @@ fn parse_build_args(args: &[String]) -> Result<BuildOptions<'_>, String> {
         out_dir,
         evm_cancun,
         emit_sbf,
+        warn_zero_transfer,
     })
 }
 
@@ -267,29 +287,55 @@ fn main() {
     }
 
     let cmd = args[1].as_str();
-    let file = &args[2];
     if !matches!(cmd, "check" | "verify" | "build" | "fmt") {
         eprintln!("error: unknown command '{cmd}'");
         print_usage();
         process::exit(1);
     }
-    if cmd != "build" && args.len() > 3 {
-        eprintln!(
-            "error: unexpected argument '{}' for 'zorkc {cmd}'",
-            args[3]
-        );
-        process::exit(1);
-    }
-    let build_opts = if cmd == "build" {
-        match parse_build_args(&args[3..]) {
-            Ok(opts) => Some(opts),
+
+    // Allow `--warn-zero-transfer` before or after `<file.zork>` for `check` and `build`.
+    let (file, rest_args, leading_warn_zero) =
+        if matches!(cmd, "check" | "build") && args[2] == "--warn-zero-transfer" {
+            let Some(f) = args.get(3) else {
+                print_usage();
+                process::exit(1);
+            };
+            (f, &args[4..], true)
+        } else {
+            (&args[2], &args[3..], false)
+        };
+
+    let (build_opts, warn_zero_transfer) = match cmd {
+        "build" => match parse_build_args(rest_args) {
+            Ok(mut opts) => {
+                if leading_warn_zero {
+                    opts.warn_zero_transfer = true;
+                }
+                let warn = opts.warn_zero_transfer;
+                (Some(opts), warn)
+            }
             Err(err) => {
                 eprintln!("error: {err}");
                 process::exit(1);
             }
+        },
+        "check" => match parse_check_args(rest_args) {
+            Ok(warn) => (None, leading_warn_zero || warn),
+            Err(err) => {
+                eprintln!("error: {err}");
+                process::exit(1);
+            }
+        },
+        _ => {
+            if !rest_args.is_empty() {
+                eprintln!(
+                    "error: unexpected argument '{}' for 'zorkc {cmd}'",
+                    rest_args[0]
+                );
+                process::exit(1);
+            }
+            (None, false)
         }
-    } else {
-        None
     };
 
     let source = match fs::read_to_string(file) {
@@ -336,6 +382,11 @@ fn main() {
             process::exit(1);
         }
     };
+    if warn_zero_transfer {
+        for w in zork_checker::check_zero_transfer_warnings(&program) {
+            eprintln!("warning [{}]: {} (bytes {}..{})", w.code, w.message, w.span.start, w.span.end);
+        }
+    }
     let modules: Vec<_> = modules_with_meta.iter().map(|(m, _)| m).collect();
 
     match cmd {
@@ -454,16 +505,18 @@ mod tests {
                 out_dir: "out",
                 evm_cancun: false,
                 emit_sbf: false,
+                warn_zero_transfer: false,
             }
         );
         assert_eq!(
-            parse_build_args(&s(&["--target", "evm", "--evm-version", "cancun", "-o", "dist"]))
+            parse_build_args(&s(&["--target", "evm", "--evm-version", "cancun", "--warn-zero-transfer", "-o", "dist"]))
                 .unwrap(),
             BuildOptions {
                 target: "evm",
                 out_dir: "dist",
                 evm_cancun: true,
                 emit_sbf: false,
+                warn_zero_transfer: true,
             }
         );
         assert_eq!(
@@ -473,8 +526,12 @@ mod tests {
                 out_dir: "out",
                 evm_cancun: false,
                 emit_sbf: true,
+                warn_zero_transfer: false,
             }
         );
+        assert!(!parse_check_args(&[]).unwrap());
+        assert!(parse_check_args(&s(&["--warn-zero-transfer"])).unwrap());
+        assert!(parse_check_args(&s(&["--bogus"])).is_err());
         assert!(
             !parse_build_args(&s(&["--evm-version", "Shanghai"]))
                 .unwrap()

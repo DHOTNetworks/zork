@@ -36,6 +36,16 @@ pub fn check_program_with_meta(
     }
 }
 
+/// Runs the opt-in `E0210` zero-amount transfer lint (`--warn-zero-transfer`).
+/// Returns `Severity::Warning` diagnostics; never fails compilation on its own.
+pub fn check_zero_transfer_warnings(program: &Program) -> Vec<Diagnostic> {
+    let mut diags = Vec::new();
+    for contract in &program.contracts {
+        security::check_contract_zero_transfer_warnings(contract, &mut diags);
+    }
+    diags
+}
+
 pub fn check_contract(contract: &Contract) -> Result<ZirModule, Vec<Diagnostic>> {
     check_contract_with_meta(contract).map(|(m, _)| m)
 }

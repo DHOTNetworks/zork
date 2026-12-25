@@ -15,7 +15,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.3.4"
+version = "0.4.1"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/DHOTNetworks/zork"
@@ -23,11 +23,11 @@ keywords = ["smart-contracts", "evm", "solana", "compiler", "web3"]
 categories = ["compilers", "command-line-utilities", "cryptography::cryptocurrencies"]
 
 [workspace.dependencies]
-zork-diagnostics = { path = "crates/zork-diagnostics", version = "0.3.4" }
-zork-syntax = { path = "crates/zork-syntax", version = "0.3.4" }
-zork-ir = { path = "crates/zork-ir", version = "0.3.4" }
-zork-checker = { path = "crates/zork-checker", version = "0.3.4" }
-zork-verify = { path = "crates/zork-verify", version = "0.3.4" }
-zork-backend-evm = { path = "crates/zork-backend-evm", version = "0.3.4" }
-zork-backend-solana = { path = "crates/zork-backend-solana", version = "0.3.4" }
-zork-fmt = { path = "crates/zork-fmt", version = "0.3.4" }
+zork-diagnostics = { path = "crates/zork-diagnostics", version = "0.4.1" }
+zork-syntax = { path = "crates/zork-syntax", version = "0.4.1" }
+zork-ir = { path = "crates/zork-ir", version = "0.4.1" }
+zork-checker = { path = "crates/zork-checker", version = "0.4.1" }
+zork-verify = { path = "crates/zork-verify", version = "0.4.1" }
+zork-backend-evm = { path = "crates/zork-backend-evm", version = "0.4.1" }
+zork-backend-solana = { path = "crates/zork-backend-solana", version = "0.4.1" }
+zork-fmt = { path = "crates/zork-fmt", version = "0.4.1" }

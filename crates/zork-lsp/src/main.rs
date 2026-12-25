@@ -170,6 +170,7 @@ pub fn completions() -> &'static [(&'static str, &'static str)] {
         ("std::multisig", "M-of-N multisig approvals and execution"),
         ("contract", "Declare a Zork smart contract"),
         ("entity", "Declare shared on-chain state"),
+        ("singleton", "Declare a contract-wide single-instance entity"),
         ("resource", "Declare linear Move-style value"),
         ("struct", "Declare a composite value struct"),
         ("enum", "Declare a tagged enumeration type"),
@@ -177,6 +178,7 @@ pub fn completions() -> &'static [(&'static str, &'static str)] {
         ("role", "Declare an access-control role alias"),
         ("error", "Declare a custom revert error"),
         ("event", "Declare an emitted on-chain event"),
+        ("indexed", "Mark an event parameter as an indexed log topic (max 3)"),
         ("init", "Deploy-time constructor"),
         ("action", "State-changing entrypoint (requires `by`)"),
         ("automated", "Keeper-triggered schedule (`every ... when ...`)"),
@@ -193,17 +195,26 @@ pub fn completions() -> &'static [(&'static str, &'static str)] {
         ("old", "Reference pre-action state inside `ensures`"),
         ("caller", "Authenticated transaction sender address"),
         ("owner", "Contract deployer/owner address"),
+        ("timestamp", "Current block / slot Unix timestamp"),
+        ("decimals", "Fixed-decimal precision specifier in `Amount<T, decimals: N>`"),
         ("Amount<u128, decimals: 6>", "Domain-safe fixed-decimal token amount"),
         ("List<Address>", "Dynamic list type"),
         ("Array<u128, 4>", "Fixed-length array type"),
         ("Map<Address, u128>", "Key-value mapping type"),
         ("Dict<Address, u128>", "Key-value dictionary type"),
+        ("system_create_account", "Solana CPI helper: create an account via System Program"),
+        ("spl_initialize_mint", "Solana CPI helper: initialize an SPL Token mint"),
+        ("spl_mint_to", "Solana CPI helper: mint SPL tokens to an account"),
+        ("spl_transfer", "Solana CPI helper: transfer SPL tokens via `sol_invoke_signed_c`"),
+        ("spl_burn", "Solana CPI helper: burn SPL tokens from an account"),
+        ("require_owner", "Solana CPI helper: assert account owner matches expected program ID"),
     ]
 }
 
 pub fn hover_doc(word: &str) -> Option<&'static str> {
     Some(match word {
         "entity" => "Shared on-chain record passed explicitly as `name: Type` or `name: mut Type`.",
+        "singleton" => "Single-instance `entity` with a fixed storage layout (Solidity-style global contract state; duplicate params rejected by `E0220`).",
         "resource" => "Linear Move-style value: cannot be double-destroyed (`E0203`) or self-transferred (`E0208`).",
         "struct" => "Composite data structure with named typed fields.",
         "enum" => "Discrete enumeration type lowered to integer discriminants.",
@@ -211,6 +222,7 @@ pub fn hover_doc(word: &str) -> Option<&'static str> {
         "role" => "Named authorization role used in `by <role>` clauses.",
         "error" => "Custom typed error declaration for explicit revert diagnostics.",
         "event" => "On-chain log event emitted by actions via `emits EventName(...)`.",
+        "indexed" => "Marks an event parameter as an indexed log topic (at most 3 per event, enforced by `E0309`).",
         "by" => "Mandatory authorization clause (`by caller`, `by anyone`, `by owner`, or `by <expr>`). Checked by `E0201`.",
         "automated" => "Keeper-triggered automation (`automated every <interval> [when <cond>]`). Emits Chainlink `checkUpkeep`/`performUpkeep` on EVM.",
         "init" => "Deploy-time constructor. On EVM, decodes ABI-encoded args via `codecopy` and rejects `address(0)`.",
@@ -227,8 +239,17 @@ pub fn hover_doc(word: &str) -> Option<&'static str> {
         "old" => "Refers to the pre-state value of an expression inside an `ensures` postcondition.",
         "caller" => "Authenticated signer/sender address for the current transaction.",
         "owner" => "Contract owner/deployer address stored at initialization.",
+        "timestamp" => "Current block timestamp on EVM (`TIMESTAMP`) or `Clock::unix_timestamp` on Solana.",
+        "decimals" => "Fixed-decimal precision specifier used in `Amount<T, decimals: N>` (checked by `E0204`).",
         "Amount" => "Decimal-safe numeric type (`Amount<u128, decimals: N>`). Prevents mixing decimals (`E0204`).",
+        "Dict" => "Key-value mapping type (`Dict<K, V>`, supports nested dicts like `Dict<Address, Dict<Address, u256>>`).",
         "view" => "Read-only query function; mutations and external calls are rejected (`E0206`).",
+        "system_create_account" => "Built-in Solana CPI helper invoking System Program `CreateAccount` via `sol_invoke_signed_c`.",
+        "spl_initialize_mint" => "Built-in Solana CPI helper invoking SPL Token `InitializeMint` via `sol_invoke_signed_c`.",
+        "spl_mint_to" => "Built-in Solana CPI helper invoking SPL Token `MintTo` via `sol_invoke_signed_c`.",
+        "spl_transfer" => "Built-in Solana CPI helper invoking SPL Token `Transfer` via `sol_invoke_signed_c`.",
+        "spl_burn" => "Built-in Solana CPI helper invoking SPL Token `Burn` via `sol_invoke_signed_c`.",
+        "require_owner" => "Built-in Solana CPI safety helper asserting an account's owner matches the expected program ID.",
         _ => return None,
     })
 }
@@ -410,7 +431,7 @@ pub fn handle_message(msg: &str, docs: &mut HashMap<String, String>) -> (Option<
     match method.as_str() {
         "initialize" => {
             let resp = format!(
-                r#"{{"jsonrpc":"2.0","id":{id},"result":{{"capabilities":{{"textDocumentSync":1,"hoverProvider":true,"completionProvider":{{"triggerCharacters":[":","."]}}}},"serverInfo":{{"name":"zork-lsp","version":"0.2.0"}}}}}}"#
+                r#"{{"jsonrpc":"2.0","id":{id},"result":{{"capabilities":{{"textDocumentSync":1,"hoverProvider":true,"completionProvider":{{"triggerCharacters":[":","."]}}}},"serverInfo":{{"name":"zork-lsp","version":"0.4.1"}}}}}}"#
             );
             (Some(resp), false)
         }
@@ -551,8 +572,34 @@ mod tests {
     #[test]
     fn provides_expanded_completions_and_hover_docs() {
         let expected = [
-            "role", "const", "struct", "enum", "error", "event", "requires", "ensures", "emits",
-            "transfer", "mint", "burn", "create", "destroy", "call", "old", "caller", "owner",
+            "role",
+            "const",
+            "struct",
+            "enum",
+            "error",
+            "event",
+            "requires",
+            "ensures",
+            "emits",
+            "transfer",
+            "mint",
+            "burn",
+            "create",
+            "destroy",
+            "call",
+            "old",
+            "caller",
+            "owner",
+            "singleton",
+            "indexed",
+            "timestamp",
+            "decimals",
+            "system_create_account",
+            "spl_initialize_mint",
+            "spl_mint_to",
+            "spl_transfer",
+            "spl_burn",
+            "require_owner",
         ];
         let comp_labels: Vec<&str> = completions().iter().map(|(k, _)| *k).collect();
         for kw in expected {
@@ -565,6 +612,8 @@ mod tests {
                 "missing hover doc for '{kw}'"
             );
         }
+        assert!(comp_labels.contains(&"Dict<Address, u128>"));
+        assert!(hover_doc("Dict").is_some());
     }
 
     #[test]
