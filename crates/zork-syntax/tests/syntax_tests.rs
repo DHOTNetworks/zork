@@ -458,3 +458,94 @@ contract SingletonDemo
         other => panic!("expected Action set_flag, got {other:?}"),
     }
 }
+
+#[test]
+fn parses_payable_action_and_keeps_payable_as_contextual_ident() {
+    let src = "\
+contract PayableDemo
+  entity Vault
+    balance: u256 = 0
+    payable: Bool = false
+
+  payable action deposit(v: mut Vault)
+    by anyone
+    does
+      v.balance = v.balance + msg_value
+
+  action set_flag(v: mut Vault, payable: Bool)
+    by anyone
+    does
+      v.payable = payable
+";
+    let prog = parse_source(src).expect("payable action should parse");
+    let items = &prog.contracts[0].items;
+    match &items[1] {
+        zork_syntax::ast::ContractItem::Action(a) => {
+            assert_eq!(a.name, "deposit");
+            assert!(a.is_payable);
+        }
+        other => panic!("expected payable Action deposit, got {other:?}"),
+    }
+    match &items[2] {
+        zork_syntax::ast::ContractItem::Action(a) => {
+            assert_eq!(a.name, "set_flag");
+            assert!(!a.is_payable);
+            assert_eq!(a.params[1].name, "payable");
+        }
+        other => panic!("expected non-payable Action set_flag, got {other:?}"),
+    }
+}
+
+#[test]
+fn parses_typed_integer_suffixes_and_rejects_invalid_suffixes() {
+    let src = "\
+contract TypedIntSeeds
+  entity Vault
+    seed [\"vault\", 1u8, 2u16, 3u32, 4u64, 5u128, 6u256, 7i8, 8i16, 9i32, 10i64, 11i128, 12i256, 1_000u64, 42]
+    val: u64 = 0u64
+
+  view get_vals(v: Vault) -> u64
+    let a = 1u8
+    let b = 0xffu8
+    let c = 1_000u64
+    return c
+";
+    let prog = parse_source(src).expect("typed integer suffixes should parse");
+    match &prog.contracts[0].items[0] {
+        zork_syntax::ast::ContractItem::Entity(e) => {
+            assert_eq!(e.seeds.len(), 15);
+            let expected = [
+                "1u8", "2u16", "3u32", "4u64", "5u128", "6u256",
+                "7i8", "8i16", "9i32", "10i64", "11i128", "12i256",
+                "1000u64", "42",
+            ];
+            for (i, exp) in expected.iter().enumerate() {
+                match &e.seeds[i + 1] {
+                    zork_syntax::ast::Expr::Int(v, _) => assert_eq!(v, exp),
+                    other => panic!("seed {} expected Int({exp}), got {other:?}", i + 1),
+                }
+            }
+        }
+        other => panic!("expected Entity Vault, got {other:?}"),
+    }
+
+    // Invalid suffixes and empty hex digits before suffix must fail with E0006
+    for bad in [
+        "let x = 1u9\n",
+        "let x = 1u8x\n",
+        "let x = 1i4\n",
+        "let x = 0xffu9\n",
+        "let x = 0xu8\n",
+        "let x = 0Xu64\n",
+        "let x = 0x_u8\n",
+    ] {
+        let err = zork_syntax::lexer::lex(bad).expect_err(&format!("should reject: {bad}"));
+        assert_eq!(err.code, "E0006", "unexpected error code for {bad}: {err:?}");
+    }
+
+    // Unsuffixed literals and decimals still lex normally
+    let tokens = zork_syntax::lexer::lex("let a = 42\nlet b = 1.5\nlet c = 0xdeadbeef\n").expect("lex ok");
+    assert!(tokens.iter().any(|t| matches!(&t.kind, zork_syntax::token::TokenKind::Int(v) if v == "42")));
+    assert!(tokens.iter().any(|t| matches!(&t.kind, zork_syntax::token::TokenKind::Decimal(v) if v == "1.5")));
+    assert!(tokens.iter().any(|t| matches!(&t.kind, zork_syntax::token::TokenKind::Hex(v) if v == "0xdeadbeef")));
+}

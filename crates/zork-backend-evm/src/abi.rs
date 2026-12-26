@@ -334,7 +334,7 @@ pub fn keccak256(input: &[u8]) -> [u8; 32] {
 /// Parses an integer literal (decimal, `0x` hex, or negative `-...`) into 256-bit
 /// big-endian two's complement bytes.
 pub fn parse_int_256_be(s: &str) -> [u8; 32] {
-    let trimmed = s.trim();
+    let (trimmed, _) = zork_ir::mir::split_int_suffix(s);
     let (neg, body) = if let Some(rest) = trimmed.strip_prefix('-') {
         (true, rest.trim())
     } else {
@@ -585,6 +585,8 @@ impl ModuleTypeInfo {
             MirValue::Local(n) => {
                 if n == "timestamp" && !self.local_types.contains_key(&(func_name.to_string(), n.clone())) {
                     Some(MirType::Uint(64))
+                } else if n == "msg_value" && !self.local_types.contains_key(&(func_name.to_string(), n.clone())) {
+                    Some(MirType::Uint(256))
                 } else {
                     self.local_types
                         .get(&(func_name.to_string(), n.clone()))
@@ -598,7 +600,16 @@ impl ModuleTypeInfo {
             MirValue::Bool(_) => Some(MirType::Bool),
             MirValue::Caller | MirValue::Owner => Some(MirType::Address),
             MirValue::Str(_) => Some(MirType::String),
-            MirValue::Int(s) if s.trim_start().starts_with('-') => Some(MirType::Int(256)),
+            MirValue::Int(s) => {
+                let (digits, suffix) = zork_ir::mir::split_int_suffix(s);
+                if let Some(ty) = suffix.and_then(zork_ir::mir::int_suffix_to_mir_type) {
+                    Some(ty)
+                } else if digits.starts_with('-') {
+                    Some(MirType::Int(256))
+                } else {
+                    None
+                }
+            }
             MirValue::Not(_) => Some(MirType::Bool),
             MirValue::Binary { op, lhs, rhs } => match op {
                 MirBinOp::Eq
@@ -641,5 +652,54 @@ impl ModuleTypeInfo {
                     .and_then(|t| mir_type_bits(&t))
             })
             .filter(|&b| b < 256)
+    }
+}
+
+/// Resolved EVM target address, ABI selector, and encoded arguments for `MirStmt::ExternalCall`.
+pub struct ResolvedExternalCall<'a> {
+    pub callee: Option<MirValue>,
+    pub selector: u32,
+    pub sig: String,
+    pub call_args: &'a [MirValue],
+}
+
+/// Resolves `call target(args...)` or `call callee::method(args...)` into an EVM ABI call.
+pub fn resolve_external_call<'a>(
+    target: &str,
+    args: &'a [MirValue],
+    func_name: &str,
+    type_info: &ModuleTypeInfo,
+    rec_params: &HashMap<String, String>,
+) -> ResolvedExternalCall<'a> {
+    let (callee, method_name, call_args) = if let Some((prefix, method)) = target.split_once("::") {
+        (Some(MirValue::Local(prefix.to_string())), method, args)
+    } else if !args.is_empty()
+        && matches!(
+            type_info.infer_val_type(func_name, &args[0], rec_params),
+            Some(MirType::Address)
+        )
+    {
+        (Some(args[0].clone()), target, &args[1..])
+    } else {
+        (None, target, args)
+    };
+
+    let arg_tys: Vec<String> = call_args
+        .iter()
+        .map(|a| {
+            type_info
+                .infer_val_type(func_name, a, rec_params)
+                .as_ref()
+                .map(abi_type_name)
+                .unwrap_or_else(|| "uint256".to_string())
+        })
+        .collect();
+    let sig = format!("{method_name}({})", arg_tys.join(","));
+    let selector = function_selector(&sig);
+    ResolvedExternalCall {
+        callee,
+        selector,
+        sig,
+        call_args,
     }
 }

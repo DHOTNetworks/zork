@@ -886,4 +886,50 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn typed_integer_suffixes_encode_and_verify_cleanly() {
+        assert_eq!(expr::hex_to_decimal_string("0xffu8"), Some("255".into()));
+        assert_eq!(expr::hex_to_decimal_string("0x1_00u16"), Some("256".into()));
+        assert_eq!(expr::hex_to_decimal_string("0xu8"), None);
+        assert_eq!(expr::hex_to_decimal_string("0xffu9"), None);
+        assert!(expr::parse_expr("1u8 + 0xffu8 <= 256u16").is_some());
+        assert!(expr::parse_expr("1_000u64 >= 0u64").is_some());
+        assert!(expr::parse_expr("x >= -5i32").is_some());
+        assert!(expr::parse_expr("1u9 + 2").is_none());
+        assert!(expr::parse_expr("0xu8").is_none());
+
+        let mut m = sample_module("state.fee_bps <= 1000u64");
+        m.entities[0].fields.push(ZirField {
+            name: "fee_bps".into(),
+            ty: "u64".into(),
+            decimals: None,
+            default: Some("50u64".into()),
+        });
+        m.actions.push(ZirAction {
+            name: "set_fee".into(),
+            auth: "owner".into(),
+            params: vec![
+                ZirParam {
+                    name: "s".into(),
+                    ty: "State".into(),
+                    is_mut: true,
+                    is_resource: false,
+                },
+                ZirParam {
+                    name: "new_fee".into(),
+                    ty: "u64".into(),
+                    is_mut: false,
+                    is_resource: false,
+                },
+            ],
+            requires: vec!["new_fee <= 0xffu8".into()],
+            effects: vec![ZirInstr::Assign {
+                target: "s.fee_bps".into(),
+                expr: "new_fee + 1u8".into(),
+            }],
+            emits: vec![],
+        });
+        assert_eq!(verify_module(&m), VerifyOutcome::Proved);
+    }
 }

@@ -84,6 +84,9 @@ fn check_contract_inner(
     let mut enum_names: HashSet<String> = HashSet::new();
     let mut helper_ret_types: HashMap<String, TypeExpr> = HashMap::new();
 
+    // Validate typed integer literal bounds across the contract (E0221)
+    check_contract_int_literal_ranges(contract, &mut diags);
+
     // Duplicate declaration checks per namespace
     let mut seen_types: HashSet<String> = HashSet::new();
     let mut seen_consts: HashSet<String> = HashSet::new();
@@ -117,7 +120,8 @@ fn check_contract_inner(
                 security::check_expr_security(&c.value, &c.name, &mut diags);
                 const_types.insert(c.name.clone(), c.ty.clone());
                 if let Expr::Int(v, _) = &c.value {
-                    if let Ok(n) = v.parse::<u64>() {
+                    let (digits, _) = zork_ir::mir::split_int_suffix(v);
+                    if let Ok(n) = digits.parse::<u64>() {
                         const_int_values.insert(c.name.clone(), n);
                     }
                 }
@@ -1169,7 +1173,8 @@ fn check_stmts_recursive(
 
 fn validate_bounded_for_iter(iter: &Expr, env: &CheckEnv<'_>) -> Option<TypeExpr> {
     if let Expr::Int(v, span) = iter {
-        if let Ok(n) = v.parse::<u64>() {
+        let (digits, _) = zork_ir::mir::split_int_suffix(v);
+        if let Ok(n) = digits.parse::<u64>() {
             if n <= 64 {
                 return Some(TypeExpr {
                     name: "u64".to_string(),
@@ -1777,7 +1782,24 @@ fn validate_dict_type(ty: &TypeExpr, diags: &mut Vec<Diagnostic>) {
 
 fn infer_expr_type(expr: &Expr) -> Option<&'static str> {
     match expr {
-        Expr::Int(_, _) => Some("u256"),
+        Expr::Int(v, _) => {
+            let (_, suffix) = zork_ir::mir::split_int_suffix(v);
+            Some(match suffix {
+                Some("u8") => "u8",
+                Some("u16") => "u16",
+                Some("u32") => "u32",
+                Some("u64") => "u64",
+                Some("u128") => "u128",
+                Some("u256") => "u256",
+                Some("i8") => "i8",
+                Some("i16") => "i16",
+                Some("i32") => "i32",
+                Some("i64") => "i64",
+                Some("i128") => "i128",
+                Some("i256") => "i256",
+                _ => "u256",
+            })
+        }
         Expr::Decimal(_, _) => Some("Decimal"),
         Expr::Str(_, _) => Some("String"),
         Expr::Bool(_, _) => Some("Bool"),
@@ -2081,4 +2103,332 @@ pub fn merge_imported_contracts(target: &mut Contract, imported: &[Contract]) {
         to_prepend.append(&mut target.items);
         target.items = to_prepend;
     }
+}
+
+/// Validates that every typed integer literal (`u8`..`u256`, `i8`..`i256`) fits within
+/// its declared bit width and signedness (emitting `E0221` on overflow or negative unsigned).
+fn check_contract_int_literal_ranges(contract: &Contract, diags: &mut Vec<Diagnostic>) {
+    for item in &contract.items {
+        match item {
+            ContractItem::Const(c) => check_expr_int_literal_ranges(&c.value, diags),
+            ContractItem::Role(r) => check_expr_int_literal_ranges(&r.target, diags),
+            ContractItem::Enum(_) | ContractItem::Event(_) | ContractItem::Error(_) => {}
+            ContractItem::Entity(e) => {
+                for seed in &e.seeds {
+                    check_expr_int_literal_ranges(seed, diags);
+                }
+                for f in &e.fields {
+                    if let Some(def) = &f.default {
+                        check_expr_int_literal_ranges(def, diags);
+                    }
+                }
+            }
+            ContractItem::Resource(r) => {
+                for f in &r.fields {
+                    if let Some(def) = &f.default {
+                        check_expr_int_literal_ranges(def, diags);
+                    }
+                }
+            }
+            ContractItem::Struct(s) => {
+                for f in &s.fields {
+                    if let Some(def) = &f.default {
+                        check_expr_int_literal_ranges(def, diags);
+                    }
+                }
+            }
+            ContractItem::Invariant(inv) => check_expr_int_literal_ranges(&inv.condition, diags),
+            ContractItem::Init(init) => {
+                for req in &init.requires {
+                    check_expr_int_literal_ranges(&req.condition, diags);
+                    if let Some(err) = &req.error {
+                        check_expr_int_literal_ranges(err, diags);
+                    }
+                }
+                check_stmts_int_literal_ranges(&init.body, diags);
+            }
+            ContractItem::Action(a) => {
+                if let Some(AuthClause::Expr(e)) = &a.by {
+                    check_expr_int_literal_ranges(e, diags);
+                }
+                if let Some(auto) = &a.automated {
+                    check_expr_int_literal_ranges(&auto.interval, diags);
+                    if let Some(cond) = &auto.condition {
+                        check_expr_int_literal_ranges(cond, diags);
+                    }
+                }
+                for req in &a.requires {
+                    check_expr_int_literal_ranges(&req.condition, diags);
+                    if let Some(err) = &req.error {
+                        check_expr_int_literal_ranges(err, diags);
+                    }
+                }
+                check_stmts_int_literal_ranges(&a.body, diags);
+                for ens in &a.ensures {
+                    check_expr_int_literal_ranges(ens, diags);
+                }
+                for em in &a.emits {
+                    for arg in &em.args {
+                        check_expr_int_literal_ranges(arg, diags);
+                    }
+                }
+            }
+            ContractItem::View(v) => check_stmts_int_literal_ranges(&v.body, diags),
+            ContractItem::Helper(h) => check_stmts_int_literal_ranges(&h.body, diags),
+        }
+    }
+}
+
+fn check_stmts_int_literal_ranges(stmts: &[Stmt], diags: &mut Vec<Diagnostic>) {
+    for stmt in stmts {
+        match stmt {
+            Stmt::Let { value, .. } => check_expr_int_literal_ranges(value, diags),
+            Stmt::Assign { target, value, .. } => {
+                check_expr_int_literal_ranges(target, diags);
+                check_expr_int_literal_ranges(value, diags);
+            }
+            Stmt::If { cond, then_body, else_body, .. } => {
+                check_expr_int_literal_ranges(cond, diags);
+                check_stmts_int_literal_ranges(then_body, diags);
+                check_stmts_int_literal_ranges(else_body, diags);
+            }
+            Stmt::For { iter, body, .. } => {
+                check_expr_int_literal_ranges(iter, diags);
+                check_stmts_int_literal_ranges(body, diags);
+            }
+            Stmt::Transfer { amount, from, to, .. } => {
+                check_expr_int_literal_ranges(amount, diags);
+                check_expr_int_literal_ranges(from, diags);
+                check_expr_int_literal_ranges(to, diags);
+            }
+            Stmt::Mint { amount, to, .. } => {
+                check_expr_int_literal_ranges(amount, diags);
+                check_expr_int_literal_ranges(to, diags);
+            }
+            Stmt::Burn { amount, from, .. } => {
+                check_expr_int_literal_ranges(amount, diags);
+                check_expr_int_literal_ranges(from, diags);
+            }
+            Stmt::Create { fields, .. } => {
+                for (_, val) in fields {
+                    check_expr_int_literal_ranges(val, diags);
+                }
+            }
+            Stmt::Destroy { target, .. } => check_expr_int_literal_ranges(target, diags),
+            Stmt::Call { args, .. } => {
+                for arg in args {
+                    check_expr_int_literal_ranges(arg, diags);
+                }
+            }
+            Stmt::Fail { reason, .. } => check_expr_int_literal_ranges(reason, diags),
+            Stmt::Return { value: Some(v), .. } => check_expr_int_literal_ranges(v, diags),
+            Stmt::Return { value: None, .. } => {}
+            Stmt::Expr { expr, .. } => check_expr_int_literal_ranges(expr, diags),
+        }
+    }
+}
+
+fn check_expr_int_literal_ranges(expr: &Expr, diags: &mut Vec<Diagnostic>) {
+    match expr {
+        Expr::Int(v, span) | Expr::Hex(v, span) => {
+            validate_typed_int_literal(v, false, *span, diags);
+        }
+        Expr::Binary { op: BinOp::Sub, left, right, span }
+            if matches!(left.as_ref(), Expr::Int(z, _) if z == "0") =>
+        {
+            match right.as_ref() {
+                Expr::Int(v, _) | Expr::Hex(v, _) => {
+                    validate_typed_int_literal(v, true, *span, diags);
+                }
+                other => check_expr_int_literal_ranges(other, diags),
+            }
+        }
+        Expr::Binary { left, right, .. } => {
+            check_expr_int_literal_ranges(left, diags);
+            check_expr_int_literal_ranges(right, diags);
+        }
+        Expr::FieldAccess { base: inner, .. }
+        | Expr::Not(inner, _)
+        | Expr::Old(inner, _) => check_expr_int_literal_ranges(inner, diags),
+        Expr::Index { base, index, .. } => {
+            check_expr_int_literal_ranges(base, diags);
+            check_expr_int_literal_ranges(index, diags);
+        }
+        Expr::Call { args, .. } => {
+            for arg in args {
+                check_expr_int_literal_ranges(arg, diags);
+            }
+        }
+        Expr::DictLiteral { entries, .. } => {
+            for (k, v) in entries {
+                check_expr_int_literal_ranges(k, diags);
+                check_expr_int_literal_ranges(v, diags);
+            }
+        }
+        Expr::Ident(..) | Expr::Caller(_) | Expr::Owner(_) | Expr::Decimal(..) | Expr::Str(..) | Expr::Bool(..) => {}
+    }
+}
+
+fn validate_typed_int_literal(
+    raw: &str,
+    negated: bool,
+    span: zork_diagnostics::Span,
+    diags: &mut Vec<Diagnostic>,
+) {
+    let (digits, Some(suffix)) = zork_ir::mir::split_int_suffix(raw) else {
+        return;
+    };
+    let (is_signed, bits): (bool, u16) = match suffix {
+        "u8" => (false, 8),
+        "u16" => (false, 16),
+        "u32" => (false, 32),
+        "u64" => (false, 64),
+        "u128" => (false, 128),
+        "u256" => (false, 256),
+        "i8" => (true, 8),
+        "i16" => (true, 16),
+        "i32" => (true, 32),
+        "i64" => (true, 64),
+        "i128" => (true, 128),
+        "i256" => (true, 256),
+        _ => return,
+    };
+    let display = if negated {
+        format!("-{raw}")
+    } else {
+        raw.to_string()
+    };
+    if !is_signed && negated {
+        diags.push(Diagnostic {
+            severity: Severity::Error,
+            code: "E0221",
+            message: format!(
+                "negative integer literal '{display}' is invalid for unsigned type {suffix}"
+            ),
+            span,
+        });
+        return;
+    }
+    let Some(mag) = parse_u256_magnitude(digits) else {
+        diags.push(Diagnostic {
+            severity: Severity::Error,
+            code: "E0221",
+            message: format!(
+                "integer literal '{display}' is out of range for {suffix}"
+            ),
+            span,
+        });
+        return;
+    };
+    let max_mag = if is_signed {
+        let pos_max = u256_max_signed(bits);
+        if negated {
+            u256_add_one(pos_max)
+        } else {
+            pos_max
+        }
+    } else {
+        u256_max_unsigned(bits)
+    };
+    if mag > max_mag {
+        let msg = if is_signed && bits < 128 {
+            let min_v = -(1i128 << (bits - 1));
+            let max_v = (1i128 << (bits - 1)) - 1;
+            format!("integer literal '{display}' is out of range for {suffix} ({min_v}..={max_v})")
+        } else if !is_signed && bits < 128 {
+            let max_v = (1u128 << bits) - 1;
+            format!("integer literal '{display}' is out of range for {suffix} (0..={max_v})")
+        } else {
+            format!("integer literal '{display}' is out of range for {suffix}")
+        };
+        diags.push(Diagnostic {
+            severity: Severity::Error,
+            code: "E0221",
+            message: msg,
+            span,
+        });
+    }
+}
+
+/// Big-endian `[u64; 4]` unsigned 256-bit magnitude parser (decimal or `0x`-prefixed hex).
+fn parse_u256_magnitude(digits: &str) -> Option<[u64; 4]> {
+    let trimmed = digits.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut acc = [0u64; 4];
+    if let Some(hex) = trimmed.strip_prefix("0x").or_else(|| trimmed.strip_prefix("0X")) {
+        if hex.is_empty() {
+            return None;
+        }
+        for b in hex.bytes() {
+            let nibble = match b {
+                b'0'..=b'9' => (b - b'0') as u64,
+                b'a'..=b'f' => (b - b'a' + 10) as u64,
+                b'A'..=b'F' => (b - b'A' + 10) as u64,
+                _ => return None,
+            };
+            if acc[0] >> 60 != 0 {
+                return None;
+            }
+            let c0 = acc[1] >> 60;
+            let c1 = acc[2] >> 60;
+            let c2 = acc[3] >> 60;
+            acc[0] = (acc[0] << 4) | c0;
+            acc[1] = (acc[1] << 4) | c1;
+            acc[2] = (acc[2] << 4) | c2;
+            acc[3] = (acc[3] << 4) | nibble;
+        }
+        return Some(acc);
+    }
+    for b in trimmed.bytes() {
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        let mut carry = (b - b'0') as u128;
+        for limb in acc.iter_mut().rev() {
+            let prod = (*limb as u128) * 10 + carry;
+            *limb = prod as u64;
+            carry = prod >> 64;
+        }
+        if carry != 0 {
+            return None;
+        }
+    }
+    Some(acc)
+}
+
+fn u256_max_unsigned(bits: u16) -> [u64; 4] {
+    match bits {
+        8 => [0, 0, 0, u8::MAX as u64],
+        16 => [0, 0, 0, u16::MAX as u64],
+        32 => [0, 0, 0, u32::MAX as u64],
+        64 => [0, 0, 0, u64::MAX],
+        128 => [0, 0, u64::MAX, u64::MAX],
+        256 => [u64::MAX, u64::MAX, u64::MAX, u64::MAX],
+        _ => [0, 0, 0, 0],
+    }
+}
+
+fn u256_max_signed(bits: u16) -> [u64; 4] {
+    match bits {
+        8 => [0, 0, 0, i8::MAX as u64],
+        16 => [0, 0, 0, i16::MAX as u64],
+        32 => [0, 0, 0, i32::MAX as u64],
+        64 => [0, 0, 0, i64::MAX as u64],
+        128 => [0, 0, i64::MAX as u64, u64::MAX],
+        256 => [i64::MAX as u64, u64::MAX, u64::MAX, u64::MAX],
+        _ => [0, 0, 0, 0],
+    }
+}
+
+fn u256_add_one(mut x: [u64; 4]) -> [u64; 4] {
+    for limb in x.iter_mut().rev() {
+        let (next, overflow) = limb.overflowing_add(1);
+        *limb = next;
+        if !overflow {
+            break;
+        }
+    }
+    x
 }

@@ -10,8 +10,8 @@ use zork_ir::mir::{MirBinOp, MirFunction, MirModule, MirStmt, MirTerminator, Mir
 
 use crate::abi::{
     abi_encode_dynamic_words, abi_type_name, event_signature, event_topic, function_selector,
-    is_dynamic_abi_type, is_singleton_param, parse_int_256_be, ModuleTypeInfo, StorageLayout,
-    OWNER_SLOT, REENTRANCY_GUARD_SLOT,
+    is_dynamic_abi_type, is_singleton_param, keccak256, parse_int_256_be, resolve_external_call,
+    ModuleTypeInfo, StorageLayout, OWNER_SLOT, REENTRANCY_GUARD_SLOT,
 };
 
 /// Latest EVM opcode subset (includes Shanghai `PUSH0` and Cancun `TLOAD`/`TSTORE`/`MCOPY`).
@@ -43,8 +43,12 @@ pub enum Op {
     Keccak256,
     CalldataLoad,
     CalldataSize,
+    CalldataCopy,
     CodeSize,
     CodeCopy,
+    ReturnDataSize,
+    ReturnDataCopy,
+    Address,
     Caller,
     CallValue,
     Timestamp,
@@ -56,6 +60,7 @@ pub enum Op {
     Jump,
     JumpI,
     JumpDest,
+    Gas,
     /// EIP-1153 transient storage load (Cancun)
     TLoad,
     /// EIP-1153 transient storage store (Cancun)
@@ -79,6 +84,9 @@ pub enum Op {
     Log2,
     Log3,
     Log4,
+    Call,
+    DelegateCall,
+    StaticCall,
     Return,
     Revert,
     // Symbolic assembler pseudo-ops resolved in pass 2
@@ -125,12 +133,16 @@ impl Op {
             Op::Shr => out.push(0x1c),
             Op::Clz => out.push(0x1e),
             Op::Keccak256 => out.push(0x20),
+            Op::Address => out.push(0x30),
             Op::Caller => out.push(0x33),
             Op::CallValue => out.push(0x34),
             Op::CalldataLoad => out.push(0x35),
             Op::CalldataSize => out.push(0x36),
+            Op::CalldataCopy => out.push(0x37),
             Op::CodeSize => out.push(0x38),
             Op::CodeCopy => out.push(0x39),
+            Op::ReturnDataSize => out.push(0x3d),
+            Op::ReturnDataCopy => out.push(0x3e),
             Op::Timestamp => out.push(0x42),
             Op::Pop => out.push(0x50),
             Op::MLoad => out.push(0x51),
@@ -140,6 +152,7 @@ impl Op {
             Op::Jump => out.push(0x56),
             Op::JumpI => out.push(0x57),
             Op::JumpDest => out.push(0x5b),
+            Op::Gas => out.push(0x5a),
             Op::TLoad => out.push(0x5c),
             Op::TStore => out.push(0x5d),
             Op::MCopy => out.push(0x5e),
@@ -172,6 +185,9 @@ impl Op {
             Op::Log2 => out.push(0xa2),
             Op::Log3 => out.push(0xa3),
             Op::Log4 => out.push(0xa4),
+            Op::Call => out.push(0xf1),
+            Op::DelegateCall => out.push(0xf4),
+            Op::StaticCall => out.push(0xfa),
             Op::Return => out.push(0xf3),
             Op::Revert => out.push(0xfd),
             Op::Label(_) | Op::LabelDyn(_) => {}
@@ -189,26 +205,102 @@ impl Op {
     }
 }
 
-/// Assembles a slice of `Op`s into raw EVM bytecode using a 2-pass label resolver.
-pub fn assemble(ops: &[Op]) -> Vec<u8> {
-    let mut labels = HashMap::new();
-    let mut offset = 0usize;
+/// Returns a boolean mask indicating which ops should be skipped because they are
+/// unreferenced `Op::JumpDest` markers immediately following unused label(s).
+fn unused_jumpdest_mask(ops: &[Op]) -> Vec<bool> {
+    let mut referenced: HashSet<&str> = HashSet::new();
     for op in ops {
         match op {
+            Op::PushLabel(name) => {
+                referenced.insert(name);
+            }
+            Op::PushLabelDyn(name) => {
+                referenced.insert(name.as_str());
+            }
+            _ => {}
+        }
+    }
+
+    let mut skip = vec![false; ops.len()];
+    let mut i = 0;
+    while i < ops.len() {
+        if matches!(ops[i], Op::Label(_) | Op::LabelDyn(_)) {
+            let mut any_ref = false;
+            let mut j = i;
+            while j < ops.len() {
+                match &ops[j] {
+                    Op::Label(name) => {
+                        if referenced.contains(name) {
+                            any_ref = true;
+                        }
+                        j += 1;
+                    }
+                    Op::LabelDyn(name) => {
+                        if referenced.contains(name.as_str()) {
+                            any_ref = true;
+                        }
+                        j += 1;
+                    }
+                    _ => break,
+                }
+            }
+            if !any_ref && j < ops.len() && matches!(ops[j], Op::JumpDest) {
+                skip[j] = true;
+            }
+            i = j + 1;
+        } else {
+            i += 1;
+        }
+    }
+    skip
+}
+
+/// Assembles a slice of `Op`s into raw EVM bytecode using a 2-pass label resolver,
+/// failing with an explicit error if any label offset exceeds the 16-bit `PUSH2` limit (65,535 bytes).
+pub fn try_assemble(ops: &[Op]) -> Result<Vec<u8>, String> {
+    let skip = unused_jumpdest_mask(ops);
+    let mut labels = HashMap::new();
+    let mut offset = 0usize;
+    for (idx, op) in ops.iter().enumerate() {
+        if skip[idx] {
+            continue;
+        }
+        match op {
             Op::Label(name) => {
-                labels.insert((*name).to_string(), offset as u16);
+                let off_u16 = u16::try_from(offset).map_err(|_| {
+                    format!(
+                        "EVM bytecode label '{name}' offset {offset} exceeds 16-bit Push2 limit ({})",
+                        u16::MAX
+                    )
+                })?;
+                labels.insert((*name).to_string(), off_u16);
             }
             Op::LabelDyn(name) => {
-                labels.insert(name.clone(), offset as u16);
+                let off_u16 = u16::try_from(offset).map_err(|_| {
+                    format!(
+                        "EVM bytecode label '{name}' offset {offset} exceeds 16-bit Push2 limit ({})",
+                        u16::MAX
+                    )
+                })?;
+                labels.insert(name.clone(), off_u16);
             }
             _ => offset += op.byte_len(),
         }
     }
     let mut bytes = Vec::with_capacity(offset);
-    for op in ops {
+    for (idx, op) in ops.iter().enumerate() {
+        if skip[idx] {
+            continue;
+        }
         op.encode(&labels, &mut bytes);
     }
-    bytes
+    Ok(bytes)
+}
+
+/// Assembles a slice of `Op`s into raw EVM bytecode using a 2-pass label resolver.
+/// Panics if any label offset exceeds the 16-bit `PUSH2` limit (65,535 bytes).
+pub fn assemble(ops: &[Op]) -> Vec<u8> {
+    try_assemble(ops).unwrap_or_else(|e| panic!("{e}"))
 }
 
 fn push_u64(v: u64) -> Op {
@@ -249,6 +341,7 @@ fn push_decimal(s: &str) -> Op {
 
 struct ValEnv<'a> {
     func_name: &'a str,
+    is_action: bool,
     param_offsets: &'a HashMap<String, u64>,
     mem_locals: &'a HashMap<String, u64>,
     storage_locals: &'a HashMap<String, u64>,
@@ -258,6 +351,7 @@ struct ValEnv<'a> {
     type_info: &'a ModuleTypeInfo,
     scratch_off: u64,
     in_init: bool,
+    init_rt_len: u64,
     label_counter: &'a mut usize,
 }
 
@@ -575,7 +669,21 @@ fn emit_binop_ops(
             ops.push(Op::IsZero);
             ops.push(Op::PushLabel(rev));
             ops.push(Op::JumpI);
-            ops.push(if signed { Op::SMod } else { Op::Mod });
+            if signed {
+                // Reject INT256_MIN % -1 for parity with safeSDiv and Solana's signed rem overflow check (error 11)
+                ops.push(Op::PushBytes(int256_min_bytes()));
+                ops.push(Op::Dup2);
+                ops.push(Op::Eq);
+                ops.push(Op::PushBytes(vec![0xff; 32]));
+                ops.push(Op::Dup4);
+                ops.push(Op::Eq);
+                ops.push(Op::And);
+                ops.push(Op::PushLabel(rev));
+                ops.push(Op::JumpI);
+                ops.push(Op::SMod);
+            } else {
+                ops.push(Op::Mod);
+            }
         }
         MirBinOp::Eq => ops.push(Op::Eq),
         MirBinOp::NotEq => {
@@ -630,6 +738,9 @@ fn emit_val_ops(
         MirValue::Local(n) if n == "expr" => ops.push(Op::Push1(1)),
         MirValue::Local(n) if n == "timestamp" && !env.param_offsets.contains_key(n) => {
             ops.push(Op::Timestamp);
+        }
+        MirValue::Local(n) if n == "msg_value" && !env.param_offsets.contains_key(n) => {
+            ops.push(Op::CallValue);
         }
         MirValue::Local(n) if env.singleton_params.contains(n) => {
             ops.push(Op::Push0);
@@ -741,13 +852,6 @@ fn emit_param_validation(
             ops.push(Op::Shr);
             ops.push(Op::PushLabel(rev));
             ops.push(Op::JumpI);
-            if in_init {
-                ops.push(push_u64(off));
-                ops.push(Op::MLoad);
-                ops.push(Op::IsZero);
-                ops.push(Op::PushLabel(rev));
-                ops.push(Op::JumpI);
-            }
         }
         MirType::Bool => {
             ops.push(Op::Push1(1));
@@ -781,6 +885,136 @@ fn emit_param_validation(
     }
 }
 
+fn count_local_uses_in_val(val: &MirValue, counts: &mut HashMap<String, usize>) {
+    match val {
+        MirValue::Local(n) => {
+            *counts.entry(n.clone()).or_insert(0) += 1;
+        }
+        MirValue::Field { base, .. } => {
+            *counts.entry(base.clone()).or_insert(0) += 1;
+        }
+        MirValue::Index { base, index } => {
+            count_local_uses_in_val(base, counts);
+            count_local_uses_in_val(index, counts);
+        }
+        MirValue::Not(inner) => count_local_uses_in_val(inner, counts),
+        MirValue::Binary { lhs, rhs, .. } => {
+            count_local_uses_in_val(lhs, counts);
+            count_local_uses_in_val(rhs, counts);
+        }
+        MirValue::Bool(_) | MirValue::Int(_) | MirValue::Str(_) | MirValue::Caller | MirValue::Owner | MirValue::MapLiteral(_) => {}
+    }
+}
+
+fn count_local_uses_in_fn(func: &MirFunction) -> HashMap<String, usize> {
+    let mut counts = HashMap::new();
+    for bb in &func.blocks {
+        for stmt in &bb.stmts {
+            match stmt {
+                MirStmt::Require { cond, .. } => count_local_uses_in_val(cond, &mut counts),
+                MirStmt::Assign { target, value } => {
+                    if !matches!(target, MirValue::Local(_)) {
+                        count_local_uses_in_val(target, &mut counts);
+                    }
+                    count_local_uses_in_val(value, &mut counts);
+                }
+                MirStmt::CheckedBinOp { lhs, rhs, .. } => {
+                    count_local_uses_in_val(lhs, &mut counts);
+                    count_local_uses_in_val(rhs, &mut counts);
+                }
+                MirStmt::Transfer { amount, from, to } => {
+                    count_local_uses_in_val(amount, &mut counts);
+                    count_local_uses_in_val(from, &mut counts);
+                    count_local_uses_in_val(to, &mut counts);
+                }
+                MirStmt::Mint { amount, to } => {
+                    count_local_uses_in_val(amount, &mut counts);
+                    count_local_uses_in_val(to, &mut counts);
+                }
+                MirStmt::Burn { amount, from } => {
+                    count_local_uses_in_val(amount, &mut counts);
+                    count_local_uses_in_val(from, &mut counts);
+                }
+                MirStmt::Destroy { target } => count_local_uses_in_val(target, &mut counts),
+                MirStmt::Emit { args, .. } => {
+                    for a in args {
+                        count_local_uses_in_val(a, &mut counts);
+                    }
+                }
+                MirStmt::ExternalCall { target, args } => {
+                    *counts.entry(target.clone()).or_insert(0) += 1;
+                    if let Some((base, _)) = target.split_once("::") {
+                        *counts.entry(base.to_string()).or_insert(0) += 1;
+                    }
+                    for a in args {
+                        count_local_uses_in_val(a, &mut counts);
+                    }
+                }
+                MirStmt::Create { .. } => {}
+            }
+        }
+        match &bb.terminator {
+            MirTerminator::Branch { cond, .. } => count_local_uses_in_val(cond, &mut counts),
+            MirTerminator::Return(Some(v)) => count_local_uses_in_val(v, &mut counts),
+            _ => {}
+        }
+    }
+    counts
+}
+
+fn is_zero_int(v: &MirValue) -> bool {
+    matches!(v, MirValue::Int(s) if zork_ir::mir::split_int_suffix(s).0 == "0")
+}
+
+fn val_key(v: &MirValue) -> String {
+    format!("{v:?}")
+}
+
+fn val_is_pure_param_or_const(v: &MirValue, env: &ValEnv<'_>) -> bool {
+    match v {
+        MirValue::Int(_) | MirValue::Bool(_) | MirValue::Caller | MirValue::Owner => true,
+        MirValue::Local(n) => env.param_offsets.contains_key(n),
+        _ => false,
+    }
+}
+
+fn record_proven_fact(
+    op: MirBinOp,
+    lhs: &MirValue,
+    rhs: &MirValue,
+    proven_ge: &mut HashSet<(String, String)>,
+    proven_nonzero: &mut HashSet<String>,
+) {
+    match op {
+        MirBinOp::GtEq => {
+            proven_ge.insert((val_key(lhs), val_key(rhs)));
+        }
+        MirBinOp::LtEq => {
+            proven_ge.insert((val_key(rhs), val_key(lhs)));
+        }
+        MirBinOp::Gt => {
+            proven_ge.insert((val_key(lhs), val_key(rhs)));
+            if is_zero_int(rhs) {
+                proven_nonzero.insert(val_key(lhs));
+            }
+        }
+        MirBinOp::Lt => {
+            proven_ge.insert((val_key(rhs), val_key(lhs)));
+            if is_zero_int(lhs) {
+                proven_nonzero.insert(val_key(rhs));
+            }
+        }
+        MirBinOp::NotEq => {
+            if is_zero_int(rhs) {
+                proven_nonzero.insert(val_key(lhs));
+            } else if is_zero_int(lhs) {
+                proven_nonzero.insert(val_key(rhs));
+            }
+        }
+        _ => {}
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn emit_fn_blocks(
     mir: &MirModule,
@@ -793,6 +1027,7 @@ fn emit_fn_blocks(
     ops: &mut Vec<Op>,
 ) {
     let rev = env.revert_label();
+    let local_uses = count_local_uses_in_fn(func);
     let emit_guard_exit = |ops: &mut Vec<Op>| {
         if func.is_action {
             ops.push(Op::Push0);
@@ -826,7 +1061,65 @@ fn emit_fn_blocks(
     for bb in &func.blocks {
         ops.push(Op::LabelDyn(format!("{block_prefix}_{}", bb.id)));
         ops.push(Op::JumpDest);
-        for stmt in &bb.stmts {
+        // Track facts proven by `requires` within this basic block so redundant
+        // checked_sub / checked_div guards can be elided safely.
+        let mut proven_ge: HashSet<(String, String)> = HashSet::new();
+        let mut proven_nonzero: HashSet<String> = HashSet::new();
+        let mut stmt_idx = 0usize;
+        while stmt_idx < bb.stmts.len() {
+            let stmt = &bb.stmts[stmt_idx];
+            // Fast path: fuse single-use `CheckedBinOp` directly consumed by `Require`
+            // on the EVM stack (eliminates MSTORE(0x80) / MLOAD(0x80) round-trip).
+            if let (
+                MirStmt::CheckedBinOp {
+                    dst,
+                    op,
+                    lhs,
+                    rhs,
+                    ty,
+                },
+                Some(MirStmt::Require {
+                    cond: MirValue::Local(req_name),
+                    ..
+                }),
+            ) = (stmt, bb.stmts.get(stmt_idx + 1))
+            {
+                if dst == req_name
+                    && local_uses.get(dst).copied().unwrap_or(0) == 1
+                    && !env.param_offsets.contains_key(dst)
+                {
+                    let is_cmp = matches!(
+                        op,
+                        MirBinOp::Eq
+                            | MirBinOp::NotEq
+                            | MirBinOp::Lt
+                            | MirBinOp::LtEq
+                            | MirBinOp::Gt
+                            | MirBinOp::GtEq
+                            | MirBinOp::And
+                            | MirBinOp::Or
+                    );
+                    let signed = if is_cmp {
+                        env.type_info.is_signed_val(env.func_name, lhs, env.rec_params)
+                            || env.type_info.is_signed_val(env.func_name, rhs, env.rec_params)
+                    } else {
+                        matches!(ty, MirType::Int(_))
+                    };
+                    emit_binop_ops(*op, lhs, rhs, signed, env, layout, ops);
+                    ops.push(Op::IsZero);
+                    ops.push(Op::PushLabel(rev));
+                    ops.push(Op::JumpI);
+                    if !signed
+                        && val_is_pure_param_or_const(lhs, env)
+                        && val_is_pure_param_or_const(rhs, env)
+                    {
+                        record_proven_fact(*op, lhs, rhs, &mut proven_ge, &mut proven_nonzero);
+                    }
+                    stmt_idx += 2;
+                    continue;
+                }
+            }
+            stmt_idx += 1;
             match stmt {
                 MirStmt::Require { cond, .. } => {
                     emit_val_ops(cond, env, layout, ops);
@@ -838,6 +1131,9 @@ fn emit_fn_blocks(
                     target: MirValue::Local(n),
                     value,
                 } => {
+                    let key = val_key(&MirValue::Local(n.clone()));
+                    proven_ge.retain(|(a, b)| a != &key && b != &key);
+                    proven_nonzero.remove(&key);
                     emit_val_ops(value, env, layout, ops);
                     if let Some(&mem_off) = env.mem_locals.get(n) {
                         ops.push(push_u64(mem_off));
@@ -853,6 +1149,545 @@ fn emit_fn_blocks(
                     }
                 }
                 MirStmt::Assign { target, value } => {
+                    let is_str_target = matches!(target, MirValue::Field { .. })
+                        && matches!(
+                            env.type_info.infer_val_type(env.func_name, target, env.rec_params),
+                            Some(MirType::String | MirType::Bytes)
+                        );
+                    let is_str_value = matches!(value, MirValue::Str(_))
+                        || (matches!(value, MirValue::Local(n) if env.param_offsets.contains_key(n))
+                            && matches!(
+                                env.type_info.infer_val_type(env.func_name, value, env.rec_params),
+                                Some(MirType::String | MirType::Bytes)
+                            ));
+                    if matches!(target, MirValue::Field { .. }) && (is_str_target || is_str_value) {
+                        match value {
+                            MirValue::Str(s) => {
+                                let bytes = s.as_bytes();
+                                let lbl_id = *env.label_counter;
+                                *env.label_counter += 1;
+                                let lbl_clr_loop = format!("str_lit_clr_loop_{lbl_id}");
+                                let lbl_clr_done = format!("str_lit_clr_done_{lbl_id}");
+                                let s_slot_mem = emit_scratch_base;
+                                let d_slot_mem = emit_scratch_base + 32;
+                                let old_w_mem = emit_scratch_base + 64;
+                                let idx_mem = emit_scratch_base + 96;
+
+                                // Save target slot and compute old_words if previous value was long
+                                emit_target_slot_ops(target, env, layout, ops);
+                                ops.push(push_u64(s_slot_mem));
+                                ops.push(Op::MStore);
+                                ops.push(push_u64(s_slot_mem));
+                                ops.push(Op::MLoad);
+                                ops.push(Op::SLoad); // old_hdr
+                                ops.push(Op::Dup1);
+                                ops.push(Op::Push1(1));
+                                ops.push(Op::And); // old_hdr & 1
+                                ops.push(Op::Push1(1));
+                                ops.push(Op::Swap1);
+                                // if (old_hdr & 1) == 0 -> old_words = 0, else (old_hdr >> 1) + 31 >> 5
+                                let lbl_was_long = format!("str_lit_was_long_{lbl_id}");
+                                let lbl_old_ok = format!("str_lit_old_ok_{lbl_id}");
+                                ops.push(Op::Pop);
+                                ops.push(Op::PushLabelDyn(lbl_was_long.clone()));
+                                ops.push(Op::JumpI);
+                                ops.push(Op::Pop);
+                                ops.push(Op::Push0);
+                                ops.push(push_u64(old_w_mem));
+                                ops.push(Op::MStore);
+                                ops.push(Op::PushLabelDyn(lbl_old_ok.clone()));
+                                ops.push(Op::Jump);
+                                ops.push(Op::LabelDyn(lbl_was_long));
+                                ops.push(Op::JumpDest);
+                                ops.push(Op::Push1(1));
+                                ops.push(Op::Shr);
+                                ops.push(Op::Push1(31));
+                                ops.push(Op::Add);
+                                ops.push(Op::Push1(5));
+                                ops.push(Op::Shr);
+                                ops.push(push_u64(old_w_mem));
+                                ops.push(Op::MStore);
+                                ops.push(Op::LabelDyn(lbl_old_ok));
+                                ops.push(Op::JumpDest);
+
+                                let new_words = if bytes.len() <= 31 {
+                                    let mut word = [0u8; 32];
+                                    word[..bytes.len()].copy_from_slice(bytes);
+                                    word[31] = (bytes.len() * 2) as u8;
+                                    ops.push(push_bytes_trimmed(&word));
+                                    ops.push(push_u64(s_slot_mem));
+                                    ops.push(Op::MLoad);
+                                    ops.push(Op::SStore);
+                                    0u64
+                                } else {
+                                    let (len, words) = abi_encode_dynamic_words(bytes);
+                                    // sstore(s_slot, len * 2 + 1)
+                                    ops.push(push_u64((len * 2 + 1) as u64));
+                                    ops.push(push_u64(s_slot_mem));
+                                    ops.push(Op::MLoad);
+                                    ops.push(Op::SStore);
+                                    // d_slot = keccak256(s_slot_mem, 32)
+                                    ops.push(Op::Push1(32));
+                                    ops.push(push_u64(s_slot_mem));
+                                    ops.push(Op::Keccak256);
+                                    ops.push(push_u64(d_slot_mem));
+                                    ops.push(Op::MStore);
+                                    for (wi, word) in words.iter().enumerate() {
+                                        ops.push(push_bytes_trimmed(word));
+                                        ops.push(push_u64(d_slot_mem));
+                                        ops.push(Op::MLoad);
+                                        if wi > 0 {
+                                            ops.push(push_u64(wi as u64));
+                                            ops.push(Op::Add);
+                                        }
+                                        ops.push(Op::SStore);
+                                    }
+                                    words.len() as u64
+                                };
+
+                                // Clear trailing slots [new_words .. old_words) if old_words > new_words
+                                ops.push(push_u64(new_words));
+                                ops.push(push_u64(old_w_mem));
+                                ops.push(Op::MLoad);
+                                ops.push(Op::Gt); // old_words > new_words
+                                ops.push(Op::IsZero);
+                                ops.push(Op::PushLabelDyn(lbl_clr_done.clone()));
+                                ops.push(Op::JumpI);
+                                if new_words == 0 {
+                                    ops.push(Op::Push1(32));
+                                    ops.push(push_u64(s_slot_mem));
+                                    ops.push(Op::Keccak256);
+                                    ops.push(push_u64(d_slot_mem));
+                                    ops.push(Op::MStore);
+                                }
+                                ops.push(push_u64(new_words));
+                                ops.push(push_u64(idx_mem));
+                                ops.push(Op::MStore);
+                                ops.push(Op::LabelDyn(lbl_clr_loop.clone()));
+                                ops.push(Op::JumpDest);
+                                ops.push(push_u64(old_w_mem));
+                                ops.push(Op::MLoad);
+                                ops.push(push_u64(idx_mem));
+                                ops.push(Op::MLoad);
+                                ops.push(Op::Lt); // idx < old_words
+                                ops.push(Op::IsZero);
+                                ops.push(Op::PushLabelDyn(lbl_clr_done.clone()));
+                                ops.push(Op::JumpI);
+                                ops.push(Op::Push0);
+                                ops.push(push_u64(idx_mem));
+                                ops.push(Op::MLoad);
+                                ops.push(push_u64(d_slot_mem));
+                                ops.push(Op::MLoad);
+                                ops.push(Op::Add);
+                                ops.push(Op::SStore);
+                                ops.push(Op::Push1(1));
+                                ops.push(push_u64(idx_mem));
+                                ops.push(Op::MLoad);
+                                ops.push(Op::Add);
+                                ops.push(push_u64(idx_mem));
+                                ops.push(Op::MStore);
+                                ops.push(Op::PushLabelDyn(lbl_clr_loop));
+                                ops.push(Op::Jump);
+                                ops.push(Op::LabelDyn(lbl_clr_done));
+                                ops.push(Op::JumpDest);
+                                continue;
+                            }
+                            MirValue::Local(pname) if env.param_offsets.contains_key(pname) => {
+                                let p_off = env.param_offsets[pname.as_str()];
+                                let lbl_id = *env.label_counter;
+                                *env.label_counter += 1;
+                                let lbl_long = format!("str_store_long_{lbl_id}");
+                                let lbl_loop = format!("str_store_loop_{lbl_id}");
+                                let lbl_full = format!("str_store_full_{lbl_id}");
+                                let lbl_done = format!("str_store_done_{lbl_id}");
+
+                                // Scratch memory slots (all >= emit_scratch_base, disjoint from param heads and locals)
+                                let s_slot_mem = emit_scratch_base;
+                                let len_mem = emit_scratch_base + 32;
+                                let src_mem = emit_scratch_base + 64;
+                                let d_slot_mem = emit_scratch_base + 96;
+                                let idx_mem = emit_scratch_base + 128;
+                                let tmp_mem = emit_scratch_base + 160;
+
+                                // Save target storage slot
+                                emit_target_slot_ops(target, env, layout, ops);
+                                ops.push(push_u64(s_slot_mem));
+                                ops.push(Op::MStore);
+
+                                if env.in_init {
+                                    // Overflow-safe codesize() bounds checks for constructor dynamic args
+                                    // args_start = runtime_start + init_rt_len
+                                    ops.push(Op::CodeSize);
+                                    ops.push(push_u64(env.init_rt_len));
+                                    ops.push(Op::PushLabel("runtime_start"));
+                                    ops.push(Op::Add); // args_start
+                                    ops.push(Op::Dup1);
+                                    ops.push(Op::Swap2); // [args_start, codesize, args_start]
+                                    ops.push(Op::Gt); // args_start > codesize
+                                    ops.push(Op::PushLabel(rev));
+                                    ops.push(Op::JumpI);
+                                    // check rel <= codesize() - args_start
+                                    ops.push(push_u64(env.init_rt_len));
+                                    ops.push(Op::PushLabel("runtime_start"));
+                                    ops.push(Op::Add); // args_start
+                                    ops.push(Op::CodeSize);
+                                    ops.push(Op::Sub); // codesize - args_start
+                                    ops.push(push_u64(p_off));
+                                    ops.push(Op::MLoad); // rel
+                                    ops.push(Op::Gt); // rel > codesize - args_start
+                                    ops.push(Op::PushLabel(rev));
+                                    ops.push(Op::JumpI);
+
+                                    // codecopy(tmp_mem, args_start + rel, 32); len = mload(tmp_mem)
+                                    ops.push(Op::Push1(32));
+                                    ops.push(push_u64(p_off));
+                                    ops.push(Op::MLoad);
+                                    ops.push(push_u64(env.init_rt_len));
+                                    ops.push(Op::PushLabel("runtime_start"));
+                                    ops.push(Op::Add);
+                                    ops.push(Op::Add);
+                                    ops.push(push_u64(tmp_mem));
+                                    ops.push(Op::CodeCopy);
+                                    ops.push(push_u64(tmp_mem));
+                                    ops.push(Op::MLoad);
+                                    ops.push(push_u64(len_mem));
+                                    ops.push(Op::MStore);
+
+                                    // data_src = args_start + rel + 32
+                                    ops.push(Op::Push1(32));
+                                    ops.push(push_u64(p_off));
+                                    ops.push(Op::MLoad);
+                                    ops.push(push_u64(env.init_rt_len));
+                                    ops.push(Op::PushLabel("runtime_start"));
+                                    ops.push(Op::Add);
+                                    ops.push(Op::Add);
+                                    ops.push(Op::Add);
+                                    ops.push(push_u64(src_mem));
+                                    ops.push(Op::MStore);
+
+                                    // check data_src <= codesize() && len <= codesize() - data_src
+                                    ops.push(Op::CodeSize);
+                                    ops.push(push_u64(src_mem));
+                                    ops.push(Op::MLoad);
+                                    ops.push(Op::Gt); // data_src > codesize
+                                    ops.push(Op::PushLabel(rev));
+                                    ops.push(Op::JumpI);
+                                    ops.push(push_u64(src_mem));
+                                    ops.push(Op::MLoad);
+                                    ops.push(Op::CodeSize);
+                                    ops.push(Op::Sub);
+                                    ops.push(push_u64(len_mem));
+                                    ops.push(Op::MLoad);
+                                    ops.push(Op::Gt); // len > codesize - data_src
+                                    ops.push(Op::PushLabel(rev));
+                                    ops.push(Op::JumpI);
+                                } else {
+                                    // if calldatasize() < 36 || rel > calldatasize() - 36 -> revert
+                                    ops.push(Op::CalldataSize);
+                                    ops.push(Op::Push1(36));
+                                    ops.push(Op::Gt); // 36 > calldatasize()
+                                    ops.push(Op::PushLabel(rev));
+                                    ops.push(Op::JumpI);
+                                    ops.push(Op::Push1(36));
+                                    ops.push(Op::CalldataSize);
+                                    ops.push(Op::Sub); // calldatasize() - 36
+                                    ops.push(push_u64(p_off));
+                                    ops.push(Op::CalldataLoad); // rel
+                                    ops.push(Op::Gt); // rel > calldatasize() - 36
+                                    ops.push(Op::PushLabel(rev));
+                                    ops.push(Op::JumpI);
+
+                                    // len = calldataload(4 + rel)
+                                    ops.push(push_u64(p_off));
+                                    ops.push(Op::CalldataLoad);
+                                    ops.push(Op::Push1(4));
+                                    ops.push(Op::Add);
+                                    ops.push(Op::CalldataLoad);
+                                    ops.push(push_u64(len_mem));
+                                    ops.push(Op::MStore);
+
+                                    // data_src = 36 + rel
+                                    ops.push(push_u64(p_off));
+                                    ops.push(Op::CalldataLoad);
+                                    ops.push(Op::Push1(36));
+                                    ops.push(Op::Add);
+                                    ops.push(push_u64(src_mem));
+                                    ops.push(Op::MStore);
+
+                                    // if len > calldatasize() - data_src -> revert
+                                    ops.push(push_u64(src_mem));
+                                    ops.push(Op::MLoad);
+                                    ops.push(Op::CalldataSize);
+                                    ops.push(Op::Sub); // calldatasize() - data_src
+                                    ops.push(push_u64(len_mem));
+                                    ops.push(Op::MLoad); // len
+                                    ops.push(Op::Gt); // len > calldatasize() - data_src
+                                    ops.push(Op::PushLabel(rev));
+                                    ops.push(Op::JumpI);
+                                }
+
+                                // if len >= 32 (i.e. 31 < len) goto lbl_long
+                                ops.push(push_u64(len_mem));
+                                ops.push(Op::MLoad);
+                                ops.push(Op::Push1(31));
+                                ops.push(Op::Lt);
+                                ops.push(Op::PushLabelDyn(lbl_long.clone()));
+                                ops.push(Op::JumpI);
+
+                                // Short string (len <= 31):
+                                if env.in_init {
+                                    ops.push(Op::Push1(32));
+                                    ops.push(push_u64(src_mem));
+                                    ops.push(Op::MLoad);
+                                    ops.push(push_u64(tmp_mem));
+                                    ops.push(Op::CodeCopy);
+                                    ops.push(push_u64(tmp_mem));
+                                    ops.push(Op::MLoad);
+                                } else {
+                                    ops.push(push_u64(src_mem));
+                                    ops.push(Op::MLoad);
+                                    ops.push(Op::CalldataLoad);
+                                }
+                                // mask = not(shr(len * 8, not(0)))
+                                ops.push(Op::Push0);
+                                ops.push(Op::Not);
+                                ops.push(Op::Push1(8));
+                                ops.push(push_u64(len_mem));
+                                ops.push(Op::MLoad);
+                                ops.push(Op::Mul);
+                                ops.push(Op::Shr);
+                                ops.push(Op::Not);
+                                ops.push(Op::And);
+                                // or(masked_word, len * 2)
+                                ops.push(Op::Push1(2));
+                                ops.push(push_u64(len_mem));
+                                ops.push(Op::MLoad);
+                                ops.push(Op::Mul);
+                                ops.push(Op::Or);
+                                // sstore(s_slot, word)
+                                ops.push(push_u64(s_slot_mem));
+                                ops.push(Op::MLoad);
+                                ops.push(Op::SStore);
+                                ops.push(Op::PushLabelDyn(lbl_done.clone()));
+                                ops.push(Op::Jump);
+
+                                // Long string (len >= 32):
+                                ops.push(Op::LabelDyn(lbl_long));
+                                ops.push(Op::JumpDest);
+                                // sstore(s_slot, len * 2 + 1)
+                                ops.push(Op::Push1(1));
+                                ops.push(Op::Push1(2));
+                                ops.push(push_u64(len_mem));
+                                ops.push(Op::MLoad);
+                                ops.push(Op::Mul);
+                                ops.push(Op::Add);
+                                ops.push(push_u64(s_slot_mem));
+                                ops.push(Op::MLoad);
+                                ops.push(Op::SStore);
+                                // d_slot = keccak256(s_slot_mem, 32)
+                                ops.push(Op::Push1(32));
+                                ops.push(push_u64(s_slot_mem));
+                                ops.push(Op::Keccak256);
+                                ops.push(push_u64(d_slot_mem));
+                                ops.push(Op::MStore);
+                                // idx = 0
+                                ops.push(Op::Push0);
+                                ops.push(push_u64(idx_mem));
+                                ops.push(Op::MStore);
+
+                                ops.push(Op::LabelDyn(lbl_loop.clone()));
+                                ops.push(Op::JumpDest);
+                                // if !(idx < len) goto lbl_done
+                                ops.push(push_u64(len_mem));
+                                ops.push(Op::MLoad);
+                                ops.push(push_u64(idx_mem));
+                                ops.push(Op::MLoad);
+                                ops.push(Op::Lt);
+                                ops.push(Op::IsZero);
+                                ops.push(Op::PushLabelDyn(lbl_done.clone()));
+                                ops.push(Op::JumpI);
+
+                                // load word at src + idx
+                                if env.in_init {
+                                    ops.push(Op::Push1(32));
+                                    ops.push(push_u64(idx_mem));
+                                    ops.push(Op::MLoad);
+                                    ops.push(push_u64(src_mem));
+                                    ops.push(Op::MLoad);
+                                    ops.push(Op::Add);
+                                    ops.push(push_u64(tmp_mem));
+                                    ops.push(Op::CodeCopy);
+                                    ops.push(push_u64(tmp_mem));
+                                    ops.push(Op::MLoad);
+                                } else {
+                                    ops.push(push_u64(idx_mem));
+                                    ops.push(Op::MLoad);
+                                    ops.push(push_u64(src_mem));
+                                    ops.push(Op::MLoad);
+                                    ops.push(Op::Add);
+                                    ops.push(Op::CalldataLoad);
+                                }
+                                // if !(idx + 32 > len) goto lbl_full
+                                ops.push(push_u64(len_mem));
+                                ops.push(Op::MLoad);
+                                ops.push(Op::Push1(32));
+                                ops.push(push_u64(idx_mem));
+                                ops.push(Op::MLoad);
+                                ops.push(Op::Add);
+                                ops.push(Op::Gt);
+                                ops.push(Op::IsZero);
+                                ops.push(Op::PushLabelDyn(lbl_full.clone()));
+                                ops.push(Op::JumpI);
+                                // mask trailing bytes: rem = len - idx
+                                ops.push(Op::Push0);
+                                ops.push(Op::Not);
+                                ops.push(Op::Push1(8));
+                                ops.push(push_u64(idx_mem));
+                                ops.push(Op::MLoad);
+                                ops.push(push_u64(len_mem));
+                                ops.push(Op::MLoad);
+                                ops.push(Op::Sub);
+                                ops.push(Op::Mul);
+                                ops.push(Op::Shr);
+                                ops.push(Op::Not);
+                                ops.push(Op::And);
+
+                                ops.push(Op::LabelDyn(lbl_full));
+                                ops.push(Op::JumpDest);
+                                // sstore(d_slot + (idx >> 5), word)
+                                ops.push(push_u64(idx_mem));
+                                ops.push(Op::MLoad);
+                                ops.push(Op::Push1(5));
+                                ops.push(Op::Shr);
+                                ops.push(push_u64(d_slot_mem));
+                                ops.push(Op::MLoad);
+                                ops.push(Op::Add);
+                                ops.push(Op::SStore);
+                                // idx += 32
+                                ops.push(Op::Push1(32));
+                                ops.push(push_u64(idx_mem));
+                                ops.push(Op::MLoad);
+                                ops.push(Op::Add);
+                                ops.push(push_u64(idx_mem));
+                                ops.push(Op::MStore);
+                                ops.push(Op::PushLabelDyn(lbl_loop));
+                                ops.push(Op::Jump);
+
+                                ops.push(Op::LabelDyn(lbl_done));
+                                ops.push(Op::JumpDest);
+                                continue;
+                            }
+                            MirValue::Field { .. } => {
+                                let lbl_id = *env.label_counter;
+                                *env.label_counter += 1;
+                                let lbl_done = format!("str_copy_done_{lbl_id}");
+                                let lbl_loop = format!("str_copy_loop_{lbl_id}");
+                                let src_slot_mem = emit_scratch_base;
+                                let dst_slot_mem = emit_scratch_base + 32;
+                                let len_mem = emit_scratch_base + 64;
+                                let src_d_mem = emit_scratch_base + 96;
+                                let dst_d_mem = emit_scratch_base + 128;
+                                let idx_mem = emit_scratch_base + 160;
+
+                                // Save src_slot and dst_slot
+                                emit_target_slot_ops(value, env, layout, ops);
+                                ops.push(push_u64(src_slot_mem));
+                                ops.push(Op::MStore);
+                                emit_target_slot_ops(target, env, layout, ops);
+                                ops.push(push_u64(dst_slot_mem));
+                                ops.push(Op::MStore);
+
+                                // hdr = sload(src_slot); sstore(dst_slot, hdr)
+                                ops.push(push_u64(src_slot_mem));
+                                ops.push(Op::MLoad);
+                                ops.push(Op::SLoad);
+                                ops.push(Op::Dup1);
+                                ops.push(push_u64(dst_slot_mem));
+                                ops.push(Op::MLoad);
+                                ops.push(Op::SStore);
+
+                                // if (hdr & 1) == 0 goto lbl_done
+                                ops.push(Op::Push1(1));
+                                ops.push(Op::And);
+                                ops.push(Op::IsZero);
+                                ops.push(Op::PushLabelDyn(lbl_done.clone()));
+                                ops.push(Op::JumpI);
+
+                                // len = sload(src_slot) >> 1
+                                ops.push(push_u64(src_slot_mem));
+                                ops.push(Op::MLoad);
+                                ops.push(Op::SLoad);
+                                ops.push(Op::Push1(1));
+                                ops.push(Op::Shr);
+                                ops.push(push_u64(len_mem));
+                                ops.push(Op::MStore);
+
+                                // src_d = keccak256(src_slot_mem, 32)
+                                ops.push(Op::Push1(32));
+                                ops.push(push_u64(src_slot_mem));
+                                ops.push(Op::Keccak256);
+                                ops.push(push_u64(src_d_mem));
+                                ops.push(Op::MStore);
+
+                                // dst_d = keccak256(dst_slot_mem, 32)
+                                ops.push(Op::Push1(32));
+                                ops.push(push_u64(dst_slot_mem));
+                                ops.push(Op::Keccak256);
+                                ops.push(push_u64(dst_d_mem));
+                                ops.push(Op::MStore);
+
+                                // idx = 0
+                                ops.push(Op::Push0);
+                                ops.push(push_u64(idx_mem));
+                                ops.push(Op::MStore);
+
+                                ops.push(Op::LabelDyn(lbl_loop.clone()));
+                                ops.push(Op::JumpDest);
+                                // if !(idx < len) goto lbl_done
+                                ops.push(push_u64(len_mem));
+                                ops.push(Op::MLoad);
+                                ops.push(push_u64(idx_mem));
+                                ops.push(Op::MLoad);
+                                ops.push(Op::Lt);
+                                ops.push(Op::IsZero);
+                                ops.push(Op::PushLabelDyn(lbl_done.clone()));
+                                ops.push(Op::JumpI);
+
+                                // sstore(dst_d + (idx >> 5), sload(src_d + (idx >> 5)))
+                                ops.push(push_u64(idx_mem));
+                                ops.push(Op::MLoad);
+                                ops.push(Op::Push1(5));
+                                ops.push(Op::Shr);
+                                ops.push(push_u64(src_d_mem));
+                                ops.push(Op::MLoad);
+                                ops.push(Op::Add);
+                                ops.push(Op::SLoad);
+                                ops.push(push_u64(idx_mem));
+                                ops.push(Op::MLoad);
+                                ops.push(Op::Push1(5));
+                                ops.push(Op::Shr);
+                                ops.push(push_u64(dst_d_mem));
+                                ops.push(Op::MLoad);
+                                ops.push(Op::Add);
+                                ops.push(Op::SStore);
+
+                                // idx += 32
+                                ops.push(Op::Push1(32));
+                                ops.push(push_u64(idx_mem));
+                                ops.push(Op::MLoad);
+                                ops.push(Op::Add);
+                                ops.push(push_u64(idx_mem));
+                                ops.push(Op::MStore);
+                                ops.push(Op::PushLabelDyn(lbl_loop));
+                                ops.push(Op::Jump);
+
+                                ops.push(Op::LabelDyn(lbl_done));
+                                ops.push(Op::JumpDest);
+                                continue;
+                            }
+                            _ => {}
+                        }
+                    }
                     emit_val_ops(value, env, layout, ops);
                     emit_target_slot_ops(target, env, layout, ops);
                     ops.push(Op::SStore);
@@ -881,7 +1716,30 @@ fn emit_fn_blocks(
                     } else {
                         matches!(ty, MirType::Int(_))
                     };
-                    emit_binop_ops(*op, lhs, rhs, signed, env, layout, ops);
+                    let skip_sub_check = !signed
+                        && matches!(op, MirBinOp::Sub)
+                        && proven_ge.contains(&(val_key(lhs), val_key(rhs)));
+                    let skip_div_check = !signed
+                        && matches!(op, MirBinOp::Div | MirBinOp::Rem)
+                        && proven_nonzero.contains(&val_key(rhs));
+                    let dst_key = val_key(&MirValue::Local(dst.clone()));
+                    proven_ge.retain(|(a, b)| a != &dst_key && b != &dst_key);
+                    proven_nonzero.remove(&dst_key);
+                    if skip_sub_check {
+                        emit_val_ops(rhs, env, layout, ops);
+                        emit_val_ops(lhs, env, layout, ops);
+                        ops.push(Op::Sub);
+                    } else if skip_div_check {
+                        emit_val_ops(rhs, env, layout, ops);
+                        emit_val_ops(lhs, env, layout, ops);
+                        ops.push(if matches!(op, MirBinOp::Div) {
+                            Op::Div
+                        } else {
+                            Op::Mod
+                        });
+                    } else {
+                        emit_binop_ops(*op, lhs, rhs, signed, env, layout, ops);
+                    }
                     match ty {
                         MirType::Uint(bits) | MirType::Amount { bits, .. }
                             if matches!(op, MirBinOp::Add | MirBinOp::Mul) && *bits < 256 =>
@@ -1062,29 +1920,417 @@ fn emit_fn_blocks(
                     let sig = event_signature(event_name, mir);
                     let topic = event_topic(&sig);
                     let ev_decl = mir.events.iter().find(|e| e.name == *event_name);
-                    let mut indexed_args = Vec::new();
+                    let mut indexed_args: Vec<(&MirValue, bool)> = Vec::new();
                     let mut data_args: Vec<(&MirValue, bool)> = Vec::new();
                     for (i, arg) in args.iter().enumerate() {
+                        let is_dyn = ev_decl
+                            .and_then(|e| e.params.get(i))
+                            .is_some_and(|(_, t)| is_dynamic_abi_type(t));
                         if ev_decl.is_some_and(|e| e.is_indexed(i)) && indexed_args.len() < 3 {
-                            indexed_args.push(arg);
+                            indexed_args.push((arg, is_dyn));
                         } else {
-                            let is_dyn = ev_decl
-                                .and_then(|e| e.params.get(i))
-                                .is_some_and(|(_, t)| is_dynamic_abi_type(t));
                             data_args.push((arg, is_dyn));
                         }
                     }
-                    let mut tail_off = (data_args.len() as u64) * 32;
+                    let has_runtime_dyn = data_args
+                        .iter()
+                        .any(|(arg, is_dyn)| *is_dyn && !matches!(arg, MirValue::Str(_)));
+                    let init_tail = (data_args.len() as u64) * 32;
+                    let ev_data_base = if has_runtime_dyn {
+                        emit_scratch_base + 128
+                    } else {
+                        emit_scratch_base
+                    };
+                    let tail_mem = emit_scratch_base;
+                    let tmp_rel_mem = emit_scratch_base + 32;
+                    let tmp_len_mem = emit_scratch_base + 64;
+                    let tmp_pad_mem = emit_scratch_base + 96;
+                    if has_runtime_dyn {
+                        ops.push(push_u64(init_tail));
+                        ops.push(push_u64(tail_mem));
+                        ops.push(Op::MStore);
+                    }
+                    let mut tail_off = init_tail;
                     for (i, (arg, is_dyn)) in data_args.iter().enumerate() {
-                        let head_off = emit_scratch_base + (i as u64) * 32;
+                        let head_off = ev_data_base + (i as u64) * 32;
                         if *is_dyn {
-                            ops.push(push_u64(tail_off));
+                            if !has_runtime_dyn {
+                                ops.push(push_u64(tail_off));
+                                ops.push(push_u64(head_off));
+                                ops.push(Op::MStore);
+                                let tail_abs = ev_data_base + tail_off;
+                                match arg {
+                                    MirValue::Str(s) => {
+                                        let (len, words) = abi_encode_dynamic_words(s.as_bytes());
+                                        ops.push(push_u64(len as u64));
+                                        ops.push(push_u64(tail_abs));
+                                        ops.push(Op::MStore);
+                                        for (wi, word) in words.iter().enumerate() {
+                                            ops.push(push_bytes_trimmed(word));
+                                            ops.push(push_u64(tail_abs + 32 + (wi as u64) * 32));
+                                            ops.push(Op::MStore);
+                                        }
+                                        tail_off += 32 + (words.len() as u64) * 32;
+                                    }
+                                    _ => unreachable!(),
+                                }
+                            } else if let MirValue::Str(s) = arg {
+                                let (len, words) = abi_encode_dynamic_words(s.as_bytes());
+                                // mstore(head_off, tail)
+                                ops.push(push_u64(tail_mem));
+                                ops.push(Op::MLoad);
+                                ops.push(push_u64(head_off));
+                                ops.push(Op::MStore);
+                                // mstore(ev_data_base + tail, len)
+                                ops.push(push_u64(len as u64));
+                                ops.push(push_u64(tail_mem));
+                                ops.push(Op::MLoad);
+                                ops.push(push_u64(ev_data_base));
+                                ops.push(Op::Add);
+                                ops.push(Op::MStore);
+                                for (wi, word) in words.iter().enumerate() {
+                                    ops.push(push_bytes_trimmed(word));
+                                    ops.push(push_u64(32 + (wi as u64) * 32));
+                                    ops.push(push_u64(tail_mem));
+                                    ops.push(Op::MLoad);
+                                    ops.push(push_u64(ev_data_base));
+                                    ops.push(Op::Add);
+                                    ops.push(Op::Add);
+                                    ops.push(Op::MStore);
+                                }
+                                ops.push(push_u64(32 + (words.len() as u64) * 32));
+                                ops.push(push_u64(tail_mem));
+                                ops.push(Op::MLoad);
+                                ops.push(Op::Add);
+                                ops.push(push_u64(tail_mem));
+                                ops.push(Op::MStore);
+                            } else if let MirValue::Local(pname) = arg {
+                                if env.param_offsets.contains_key(pname.as_str()) && !env.in_init {
+                                    let p_off = env.param_offsets[pname.as_str()];
+                                    ops.push(push_u64(p_off));
+                                    ops.push(Op::CalldataLoad);
+                                    ops.push(push_u64(tmp_rel_mem));
+                                    ops.push(Op::MStore);
+                                    // overflow-safe bounds check
+                                    ops.push(Op::CalldataSize);
+                                    ops.push(Op::Push1(36));
+                                    ops.push(Op::Gt);
+                                    ops.push(Op::PushLabel("revert_err"));
+                                    ops.push(Op::JumpI);
+                                    ops.push(Op::Push1(36));
+                                    ops.push(Op::CalldataSize);
+                                    ops.push(Op::Sub);
+                                    ops.push(push_u64(tmp_rel_mem));
+                                    ops.push(Op::MLoad);
+                                    ops.push(Op::Gt);
+                                    ops.push(Op::PushLabel("revert_err"));
+                                    ops.push(Op::JumpI);
+                                    // len
+                                    ops.push(push_u64(tmp_rel_mem));
+                                    ops.push(Op::MLoad);
+                                    ops.push(Op::Push1(4));
+                                    ops.push(Op::Add);
+                                    ops.push(Op::CalldataLoad);
+                                    ops.push(Op::Dup1);
+                                    ops.push(push_u64(tmp_len_mem));
+                                    ops.push(Op::MStore);
+                                    // pad = (len + 31) & ~31
+                                    ops.push(Op::Push1(31));
+                                    ops.push(Op::Add);
+                                    ops.push(Op::Push1(31));
+                                    ops.push(Op::Not);
+                                    ops.push(Op::And);
+                                    ops.push(push_u64(tmp_pad_mem));
+                                    ops.push(Op::MStore);
+                                    // check len <= calldatasize() - (36 + rel)
+                                    ops.push(push_u64(tmp_rel_mem));
+                                    ops.push(Op::MLoad);
+                                    ops.push(Op::Push1(36));
+                                    ops.push(Op::Add);
+                                    ops.push(Op::CalldataSize);
+                                    ops.push(Op::Sub);
+                                    ops.push(push_u64(tmp_len_mem));
+                                    ops.push(Op::MLoad);
+                                    ops.push(Op::Gt);
+                                    ops.push(Op::PushLabel("revert_err"));
+                                    ops.push(Op::JumpI);
+                                    // head = tail
+                                    ops.push(push_u64(tail_mem));
+                                    ops.push(Op::MLoad);
+                                    ops.push(push_u64(head_off));
+                                    ops.push(Op::MStore);
+                                    // write len
+                                    ops.push(push_u64(tmp_len_mem));
+                                    ops.push(Op::MLoad);
+                                    ops.push(push_u64(tail_mem));
+                                    ops.push(Op::MLoad);
+                                    ops.push(push_u64(ev_data_base));
+                                    ops.push(Op::Add);
+                                    ops.push(Op::MStore);
+                                    // copy bytes
+                                    ops.push(push_u64(tmp_pad_mem));
+                                    ops.push(Op::MLoad);
+                                    ops.push(push_u64(tmp_rel_mem));
+                                    ops.push(Op::MLoad);
+                                    ops.push(Op::Push1(36));
+                                    ops.push(Op::Add);
+                                    ops.push(Op::Push1(32));
+                                    ops.push(push_u64(tail_mem));
+                                    ops.push(Op::MLoad);
+                                    ops.push(push_u64(ev_data_base));
+                                    ops.push(Op::Add);
+                                    ops.push(Op::Add);
+                                    ops.push(Op::CalldataCopy);
+                                    // tail += 32 + pad
+                                    ops.push(Op::Push1(32));
+                                    ops.push(push_u64(tmp_pad_mem));
+                                    ops.push(Op::MLoad);
+                                    ops.push(Op::Add);
+                                    ops.push(push_u64(tail_mem));
+                                    ops.push(Op::MLoad);
+                                    ops.push(Op::Add);
+                                    ops.push(push_u64(tail_mem));
+                                    ops.push(Op::MStore);
+                                } else {
+                                    ops.push(push_u64(tail_mem));
+                                    ops.push(Op::MLoad);
+                                    ops.push(push_u64(head_off));
+                                    ops.push(Op::MStore);
+                                    ops.push(push_u64(32));
+                                    ops.push(push_u64(tail_mem));
+                                    ops.push(Op::MLoad);
+                                    ops.push(push_u64(ev_data_base));
+                                    ops.push(Op::Add);
+                                    ops.push(Op::MStore);
+                                    emit_val_ops(arg, env, layout, ops);
+                                    ops.push(Op::Push1(32));
+                                    ops.push(push_u64(tail_mem));
+                                    ops.push(Op::MLoad);
+                                    ops.push(push_u64(ev_data_base));
+                                    ops.push(Op::Add);
+                                    ops.push(Op::Add);
+                                    ops.push(Op::MStore);
+                                    ops.push(push_u64(64));
+                                    ops.push(push_u64(tail_mem));
+                                    ops.push(Op::MLoad);
+                                    ops.push(Op::Add);
+                                    ops.push(push_u64(tail_mem));
+                                    ops.push(Op::MStore);
+                                }
+                            } else {
+                                ops.push(push_u64(tail_mem));
+                                ops.push(Op::MLoad);
+                                ops.push(push_u64(head_off));
+                                ops.push(Op::MStore);
+                                ops.push(push_u64(32));
+                                ops.push(push_u64(tail_mem));
+                                ops.push(Op::MLoad);
+                                ops.push(push_u64(ev_data_base));
+                                ops.push(Op::Add);
+                                ops.push(Op::MStore);
+                                emit_val_ops(arg, env, layout, ops);
+                                ops.push(Op::Push1(32));
+                                ops.push(push_u64(tail_mem));
+                                ops.push(Op::MLoad);
+                                ops.push(push_u64(ev_data_base));
+                                ops.push(Op::Add);
+                                ops.push(Op::Add);
+                                ops.push(Op::MStore);
+                                ops.push(push_u64(64));
+                                ops.push(push_u64(tail_mem));
+                                ops.push(Op::MLoad);
+                                ops.push(Op::Add);
+                                ops.push(push_u64(tail_mem));
+                                ops.push(Op::MStore);
+                            }
+                        } else {
+                            emit_val_ops(arg, env, layout, ops);
                             ops.push(push_u64(head_off));
                             ops.push(Op::MStore);
-                            let tail_abs = emit_scratch_base + tail_off;
-                            match arg {
-                                MirValue::Str(s) => {
-                                    let (len, words) = abi_encode_dynamic_words(s.as_bytes());
+                        }
+                    }
+                    for (arg, is_dyn) in indexed_args.iter().rev() {
+                        if *is_dyn {
+                            if let MirValue::Str(s) = arg {
+                                let h = keccak256(s.as_bytes());
+                                ops.push(push_bytes_trimmed(&h));
+                            } else if let MirValue::Local(pname) = arg {
+                                if env.param_offsets.contains_key(pname.as_str()) && !env.in_init {
+                                    let p_off = env.param_offsets[pname.as_str()];
+                                    let scratch = emit_scratch_base + 512;
+                                    // rel = calldataload(p_off), bounds-check, copy to scratch, keccak256
+                                    ops.push(push_u64(p_off));
+                                    ops.push(Op::CalldataLoad);
+                                    ops.push(push_u64(tmp_rel_mem));
+                                    ops.push(Op::MStore);
+                                    ops.push(Op::CalldataSize);
+                                    ops.push(Op::Push1(36));
+                                    ops.push(Op::Gt);
+                                    ops.push(Op::PushLabel("revert_err"));
+                                    ops.push(Op::JumpI);
+                                    ops.push(Op::Push1(36));
+                                    ops.push(Op::CalldataSize);
+                                    ops.push(Op::Sub);
+                                    ops.push(push_u64(tmp_rel_mem));
+                                    ops.push(Op::MLoad);
+                                    ops.push(Op::Gt);
+                                    ops.push(Op::PushLabel("revert_err"));
+                                    ops.push(Op::JumpI);
+                                    ops.push(push_u64(tmp_rel_mem));
+                                    ops.push(Op::MLoad);
+                                    ops.push(Op::Push1(4));
+                                    ops.push(Op::Add);
+                                    ops.push(Op::CalldataLoad);
+                                    ops.push(push_u64(tmp_len_mem));
+                                    ops.push(Op::MStore);
+                                    ops.push(push_u64(tmp_rel_mem));
+                                    ops.push(Op::MLoad);
+                                    ops.push(Op::Push1(36));
+                                    ops.push(Op::Add);
+                                    ops.push(Op::CalldataSize);
+                                    ops.push(Op::Sub);
+                                    ops.push(push_u64(tmp_len_mem));
+                                    ops.push(Op::MLoad);
+                                    ops.push(Op::Gt);
+                                    ops.push(Op::PushLabel("revert_err"));
+                                    ops.push(Op::JumpI);
+                                    ops.push(push_u64(tmp_len_mem));
+                                    ops.push(Op::MLoad);
+                                    ops.push(push_u64(tmp_rel_mem));
+                                    ops.push(Op::MLoad);
+                                    ops.push(Op::Push1(36));
+                                    ops.push(Op::Add);
+                                    ops.push(push_u64(scratch));
+                                    ops.push(Op::CalldataCopy);
+                                    ops.push(push_u64(tmp_len_mem));
+                                    ops.push(Op::MLoad);
+                                    ops.push(push_u64(scratch));
+                                    ops.push(Op::Keccak256);
+                                } else {
+                                    emit_val_ops(arg, env, layout, ops);
+                                }
+                            } else {
+                                emit_val_ops(arg, env, layout, ops);
+                            }
+                        } else {
+                            emit_val_ops(arg, env, layout, ops);
+                        }
+                    }
+                    ops.push(push_bytes_trimmed(&topic));
+                    if data_args.is_empty() {
+                        ops.push(Op::Push0);
+                        ops.push(Op::Push0);
+                    } else if has_runtime_dyn {
+                        ops.push(push_u64(tail_mem));
+                        ops.push(Op::MLoad);
+                        ops.push(push_u64(ev_data_base));
+                    } else {
+                        ops.push(push_u64(tail_off));
+                        ops.push(push_u64(ev_data_base));
+                    }
+                    let log_op = match indexed_args.len() {
+                        0 => Op::Log1,
+                        1 => Op::Log2,
+                        2 => Op::Log3,
+                        _ => Op::Log4,
+                    };
+                    ops.push(log_op);
+                }
+                MirStmt::ExternalCall { target, args } => {
+                    let resolved = resolve_external_call(
+                        target,
+                        args,
+                        env.func_name,
+                        env.type_info,
+                        env.rec_params,
+                    );
+                    let lbl_id = *env.label_counter;
+                    *env.label_counter += 1;
+                    let lbl_ok = format!("extcall_ok_{lbl_id}");
+                    let base = emit_scratch_base;
+                    let callee_mem = base;
+                    let tail_mem = base + 32;
+                    let tmp_len_mem = base + 64;
+                    let tmp_pad_mem = base + 96;
+                    let tmp_slot_mem = base + 128;
+                    let tmp_d_mem = base + 160;
+                    let tmp_idx_mem = base + 192;
+                    let tmp_rel_mem = base + 224;
+                    let has_runtime_dyn = resolved.call_args.iter().any(|arg| {
+                        let is_dyn = env
+                            .type_info
+                            .infer_val_type(env.func_name, arg, env.rec_params)
+                            .is_some_and(|t| is_dynamic_abi_type(&t));
+                        is_dyn && !matches!(arg, MirValue::Str(_))
+                    });
+                    let calldata_base = if has_runtime_dyn { base + 256 } else { base + 32 };
+                    let body_base = calldata_base + 4;
+
+                    // Evaluate callee address into callee_mem first (may clobber 0..64 via map lookups)
+                    let callee = resolved.callee.as_ref().unwrap_or_else(|| {
+                        panic!("EVM backend: external call '{target}' is missing an explicit callee address")
+                    });
+                    emit_val_ops(callee, env, layout, ops);
+                    ops.push(push_u64(callee_mem));
+                    ops.push(Op::MStore);
+
+                    // Write 4-byte selector left-aligned at calldata_base
+                    ops.push(Op::Push4(resolved.selector));
+                    ops.push(Op::Push1(224));
+                    ops.push(Op::Shl);
+                    ops.push(push_u64(calldata_base));
+                    ops.push(Op::MStore);
+
+                    let init_tail = (resolved.call_args.len() as u64) * 32;
+                    let mut tail_off = init_tail;
+                    if has_runtime_dyn {
+                        ops.push(push_u64(init_tail));
+                        ops.push(push_u64(tail_mem));
+                        ops.push(Op::MStore);
+                    }
+
+                    for (i, arg) in resolved.call_args.iter().enumerate() {
+                        let head_abs = body_base + (i as u64) * 32;
+                        let is_dyn = env
+                            .type_info
+                            .infer_val_type(env.func_name, arg, env.rec_params)
+                            .is_some_and(|t| is_dynamic_abi_type(&t));
+                        if is_dyn {
+                            if let MirValue::Str(s) = arg {
+                                let (len, words) = abi_encode_dynamic_words(s.as_bytes());
+                                if has_runtime_dyn {
+                                    // mstore(head_abs, tail)
+                                    ops.push(push_u64(tail_mem));
+                                    ops.push(Op::MLoad);
+                                    ops.push(push_u64(head_abs));
+                                    ops.push(Op::MStore);
+                                    // mstore(body_base + tail, len)
+                                    ops.push(push_u64(len as u64));
+                                    ops.push(push_u64(tail_mem));
+                                    ops.push(Op::MLoad);
+                                    ops.push(push_u64(body_base));
+                                    ops.push(Op::Add);
+                                    ops.push(Op::MStore);
+                                    for (wi, word) in words.iter().enumerate() {
+                                        ops.push(push_bytes_trimmed(word));
+                                        ops.push(push_u64(tail_mem));
+                                        ops.push(Op::MLoad);
+                                        ops.push(push_u64(body_base + 32 + (wi as u64) * 32));
+                                        ops.push(Op::Add);
+                                        ops.push(Op::MStore);
+                                    }
+                                    // tail += 32 + words.len() * 32
+                                    ops.push(push_u64(32 + (words.len() as u64) * 32));
+                                    ops.push(push_u64(tail_mem));
+                                    ops.push(Op::MLoad);
+                                    ops.push(Op::Add);
+                                    ops.push(push_u64(tail_mem));
+                                    ops.push(Op::MStore);
+                                } else {
+                                    ops.push(push_u64(tail_off));
+                                    ops.push(push_u64(head_abs));
+                                    ops.push(Op::MStore);
+                                    let tail_abs = body_base + tail_off;
                                     ops.push(push_u64(len as u64));
                                     ops.push(push_u64(tail_abs));
                                     ops.push(Op::MStore);
@@ -1095,42 +2341,320 @@ fn emit_fn_blocks(
                                     }
                                     tail_off += 32 + (words.len() as u64) * 32;
                                 }
-                                _ => {
-                                    ops.push(push_u64(32));
-                                    ops.push(push_u64(tail_abs));
+                            } else if let MirValue::Local(pname) = arg {
+                                if env.param_offsets.contains_key(pname.as_str()) && !env.in_init {
+                                    let p_off = env.param_offsets[pname.as_str()];
+                                    // rel = calldataload(p_off)
+                                    ops.push(push_u64(p_off));
+                                    ops.push(Op::CalldataLoad);
+                                    ops.push(push_u64(tmp_rel_mem));
+                                    ops.push(Op::MStore);
+                                    // if calldatasize() < 36 || rel > calldatasize() - 36 -> revert
+                                    ops.push(Op::CalldataSize);
+                                    ops.push(Op::Push1(36));
+                                    ops.push(Op::Gt); // 36 > calldatasize()
+                                    ops.push(Op::PushLabel("revert_err"));
+                                    ops.push(Op::JumpI);
+                                    ops.push(Op::Push1(36));
+                                    ops.push(Op::CalldataSize);
+                                    ops.push(Op::Sub);
+                                    ops.push(push_u64(tmp_rel_mem));
+                                    ops.push(Op::MLoad);
+                                    ops.push(Op::Gt); // rel > calldatasize() - 36
+                                    ops.push(Op::PushLabel("revert_err"));
+                                    ops.push(Op::JumpI);
+                                    // len = calldataload(4 + rel)
+                                    ops.push(push_u64(tmp_rel_mem));
+                                    ops.push(Op::MLoad);
+                                    ops.push(Op::Push1(4));
+                                    ops.push(Op::Add);
+                                    ops.push(Op::CalldataLoad);
+                                    ops.push(Op::Dup1);
+                                    ops.push(push_u64(tmp_len_mem));
+                                    ops.push(Op::MStore);
+                                    // pad = (len + 31) & ~31
+                                    ops.push(Op::Push1(31));
+                                    ops.push(Op::Add);
+                                    ops.push(Op::Push1(31));
+                                    ops.push(Op::Not);
+                                    ops.push(Op::And);
+                                    ops.push(push_u64(tmp_pad_mem));
+                                    ops.push(Op::MStore);
+                                    // if len > calldatasize() - (36 + rel) -> revert
+                                    ops.push(push_u64(tmp_rel_mem));
+                                    ops.push(Op::MLoad);
+                                    ops.push(Op::Push1(36));
+                                    ops.push(Op::Add);
+                                    ops.push(Op::CalldataSize);
+                                    ops.push(Op::Sub);
+                                    ops.push(push_u64(tmp_len_mem));
+                                    ops.push(Op::MLoad);
+                                    ops.push(Op::Gt); // len > calldatasize() - (36 + rel)
+                                    ops.push(Op::PushLabel("revert_err"));
+                                    ops.push(Op::JumpI);
+                                    // mstore(head_abs, tail)
+                                    ops.push(push_u64(tail_mem));
+                                    ops.push(Op::MLoad);
+                                    ops.push(push_u64(head_abs));
+                                    ops.push(Op::MStore);
+                                    // mstore(body_base + tail, len)
+                                    ops.push(push_u64(tmp_len_mem));
+                                    ops.push(Op::MLoad);
+                                    ops.push(push_u64(tail_mem));
+                                    ops.push(Op::MLoad);
+                                    ops.push(push_u64(body_base));
+                                    ops.push(Op::Add);
+                                    ops.push(Op::MStore);
+                                    // calldatacopy(body_base + tail + 32, 36 + rel, pad)
+                                    ops.push(push_u64(tmp_pad_mem));
+                                    ops.push(Op::MLoad);
+                                    ops.push(push_u64(tmp_rel_mem));
+                                    ops.push(Op::MLoad);
+                                    ops.push(Op::Push1(36));
+                                    ops.push(Op::Add);
+                                    ops.push(push_u64(tail_mem));
+                                    ops.push(Op::MLoad);
+                                    ops.push(push_u64(body_base + 32));
+                                    ops.push(Op::Add);
+                                    ops.push(Op::CalldataCopy);
+                                    // tail += 32 + pad
+                                    ops.push(push_u64(tmp_pad_mem));
+                                    ops.push(Op::MLoad);
+                                    ops.push(Op::Push1(32));
+                                    ops.push(Op::Add);
+                                    ops.push(push_u64(tail_mem));
+                                    ops.push(Op::MLoad);
+                                    ops.push(Op::Add);
+                                    ops.push(push_u64(tail_mem));
+                                    ops.push(Op::MStore);
+                                } else {
+                                    // Fallback for init / non-param dynamic local
+                                    ops.push(push_u64(tail_mem));
+                                    ops.push(Op::MLoad);
+                                    ops.push(push_u64(head_abs));
+                                    ops.push(Op::MStore);
+                                    ops.push(Op::Push1(32));
+                                    ops.push(push_u64(tail_mem));
+                                    ops.push(Op::MLoad);
+                                    ops.push(push_u64(body_base));
+                                    ops.push(Op::Add);
                                     ops.push(Op::MStore);
                                     emit_val_ops(arg, env, layout, ops);
-                                    ops.push(push_u64(tail_abs + 32));
+                                    ops.push(push_u64(tail_mem));
+                                    ops.push(Op::MLoad);
+                                    ops.push(push_u64(body_base + 32));
+                                    ops.push(Op::Add);
                                     ops.push(Op::MStore);
-                                    tail_off += 64;
+                                    ops.push(Op::Push1(64));
+                                    ops.push(push_u64(tail_mem));
+                                    ops.push(Op::MLoad);
+                                    ops.push(Op::Add);
+                                    ops.push(push_u64(tail_mem));
+                                    ops.push(Op::MStore);
                                 }
+                            } else if matches!(arg, MirValue::Field { .. }) {
+                                let flbl_id = *env.label_counter;
+                                *env.label_counter += 1;
+                                let lbl_long = format!("extcall_flong_{flbl_id}");
+                                let lbl_loop = format!("extcall_floop_{flbl_id}");
+                                let lbl_done = format!("extcall_fdone_{flbl_id}");
+                                // mstore(head_abs, tail)
+                                ops.push(push_u64(tail_mem));
+                                ops.push(Op::MLoad);
+                                ops.push(push_u64(head_abs));
+                                ops.push(Op::MStore);
+                                // fs = slot; fh = sload(fs)
+                                emit_target_slot_ops(arg, env, layout, ops);
+                                ops.push(Op::Dup1);
+                                ops.push(push_u64(tmp_slot_mem));
+                                ops.push(Op::MStore);
+                                ops.push(Op::SLoad);
+                                ops.push(Op::Dup1);
+                                ops.push(push_u64(tmp_rel_mem)); // reuse for hdr
+                                ops.push(Op::MStore);
+                                // if (fh & 1) != 0 goto lbl_long
+                                ops.push(Op::Push1(1));
+                                ops.push(Op::And);
+                                ops.push(Op::PushLabelDyn(lbl_long.clone()));
+                                ops.push(Op::JumpI);
+                                // Short string: len = (fh & 0xff) >> 1; data = fh & ~0xff
+                                ops.push(Op::Push1(0xff));
+                                ops.push(push_u64(tmp_rel_mem));
+                                ops.push(Op::MLoad);
+                                ops.push(Op::And);
+                                ops.push(Op::Push1(1));
+                                ops.push(Op::Shr);
+                                ops.push(push_u64(tail_mem));
+                                ops.push(Op::MLoad);
+                                ops.push(push_u64(body_base));
+                                ops.push(Op::Add);
+                                ops.push(Op::MStore);
+                                ops.push(Op::Push1(0xff));
+                                ops.push(Op::Not);
+                                ops.push(push_u64(tmp_rel_mem));
+                                ops.push(Op::MLoad);
+                                ops.push(Op::And);
+                                ops.push(push_u64(tail_mem));
+                                ops.push(Op::MLoad);
+                                ops.push(push_u64(body_base + 32));
+                                ops.push(Op::Add);
+                                ops.push(Op::MStore);
+                                ops.push(Op::Push1(64));
+                                ops.push(push_u64(tail_mem));
+                                ops.push(Op::MLoad);
+                                ops.push(Op::Add);
+                                ops.push(push_u64(tail_mem));
+                                ops.push(Op::MStore);
+                                ops.push(Op::PushLabelDyn(lbl_done.clone()));
+                                ops.push(Op::Jump);
+                                // Long string:
+                                ops.push(Op::LabelDyn(lbl_long));
+                                ops.push(Op::JumpDest);
+                                ops.push(push_u64(tmp_rel_mem));
+                                ops.push(Op::MLoad);
+                                ops.push(Op::Push1(1));
+                                ops.push(Op::Shr);
+                                ops.push(Op::Dup1);
+                                ops.push(push_u64(tmp_len_mem));
+                                ops.push(Op::MStore);
+                                ops.push(push_u64(tail_mem));
+                                ops.push(Op::MLoad);
+                                ops.push(push_u64(body_base));
+                                ops.push(Op::Add);
+                                ops.push(Op::MStore);
+                                // fd = keccak256(tmp_slot_mem, 32)
+                                ops.push(Op::Push1(32));
+                                ops.push(push_u64(tmp_slot_mem));
+                                ops.push(Op::Keccak256);
+                                ops.push(push_u64(tmp_d_mem));
+                                ops.push(Op::MStore);
+                                // idx = 0
+                                ops.push(Op::Push0);
+                                ops.push(push_u64(tmp_idx_mem));
+                                ops.push(Op::MStore);
+                                ops.push(Op::LabelDyn(lbl_loop.clone()));
+                                ops.push(Op::JumpDest);
+                                ops.push(push_u64(tmp_len_mem));
+                                ops.push(Op::MLoad);
+                                ops.push(push_u64(tmp_idx_mem));
+                                ops.push(Op::MLoad);
+                                ops.push(Op::Lt);
+                                ops.push(Op::IsZero);
+                                ops.push(Op::PushLabelDyn(format!("{lbl_done}_tail")));
+                                ops.push(Op::JumpI);
+                                // mstore(body_base + tail + 32 + idx, sload(fd + (idx >> 5)))
+                                ops.push(push_u64(tmp_idx_mem));
+                                ops.push(Op::MLoad);
+                                ops.push(Op::Push1(5));
+                                ops.push(Op::Shr);
+                                ops.push(push_u64(tmp_d_mem));
+                                ops.push(Op::MLoad);
+                                ops.push(Op::Add);
+                                ops.push(Op::SLoad);
+                                ops.push(push_u64(tmp_idx_mem));
+                                ops.push(Op::MLoad);
+                                ops.push(push_u64(tail_mem));
+                                ops.push(Op::MLoad);
+                                ops.push(push_u64(body_base + 32));
+                                ops.push(Op::Add);
+                                ops.push(Op::Add);
+                                ops.push(Op::MStore);
+                                // idx += 32
+                                ops.push(Op::Push1(32));
+                                ops.push(push_u64(tmp_idx_mem));
+                                ops.push(Op::MLoad);
+                                ops.push(Op::Add);
+                                ops.push(push_u64(tmp_idx_mem));
+                                ops.push(Op::MStore);
+                                ops.push(Op::PushLabelDyn(lbl_loop));
+                                ops.push(Op::Jump);
+                                ops.push(Op::LabelDyn(format!("{lbl_done}_tail")));
+                                ops.push(Op::JumpDest);
+                                // tail += 32 + ((len + 31) & ~31)
+                                ops.push(push_u64(tmp_len_mem));
+                                ops.push(Op::MLoad);
+                                ops.push(Op::Push1(31));
+                                ops.push(Op::Add);
+                                ops.push(Op::Push1(31));
+                                ops.push(Op::Not);
+                                ops.push(Op::And);
+                                ops.push(Op::Push1(32));
+                                ops.push(Op::Add);
+                                ops.push(push_u64(tail_mem));
+                                ops.push(Op::MLoad);
+                                ops.push(Op::Add);
+                                ops.push(push_u64(tail_mem));
+                                ops.push(Op::MStore);
+                                ops.push(Op::LabelDyn(lbl_done));
+                                ops.push(Op::JumpDest);
+                            } else {
+                                ops.push(push_u64(tail_mem));
+                                ops.push(Op::MLoad);
+                                ops.push(push_u64(head_abs));
+                                ops.push(Op::MStore);
+                                ops.push(Op::Push1(32));
+                                ops.push(push_u64(tail_mem));
+                                ops.push(Op::MLoad);
+                                ops.push(push_u64(body_base));
+                                ops.push(Op::Add);
+                                ops.push(Op::MStore);
+                                emit_val_ops(arg, env, layout, ops);
+                                ops.push(push_u64(tail_mem));
+                                ops.push(Op::MLoad);
+                                ops.push(push_u64(body_base + 32));
+                                ops.push(Op::Add);
+                                ops.push(Op::MStore);
+                                ops.push(Op::Push1(64));
+                                ops.push(push_u64(tail_mem));
+                                ops.push(Op::MLoad);
+                                ops.push(Op::Add);
+                                ops.push(push_u64(tail_mem));
+                                ops.push(Op::MStore);
                             }
                         } else {
                             emit_val_ops(arg, env, layout, ops);
-                            ops.push(push_u64(head_off));
+                            ops.push(push_u64(head_abs));
                             ops.push(Op::MStore);
                         }
                     }
-                    for arg in indexed_args.iter().rev() {
-                        emit_val_ops(arg, env, layout, ops);
-                    }
-                    ops.push(push_bytes_trimmed(&topic));
-                    if data_args.is_empty() {
-                        ops.push(Op::Push0);
-                        ops.push(Op::Push0);
+
+                    // Push CALL / STATICCALL arguments
+                    ops.push(Op::Push0); // retSize
+                    ops.push(Op::Push0); // retOffset
+                    if has_runtime_dyn {
+                        ops.push(push_u64(tail_mem));
+                        ops.push(Op::MLoad);
+                        ops.push(Op::Push1(4));
+                        ops.push(Op::Add); // argsSize = 4 + tail
                     } else {
-                        ops.push(push_u64(tail_off));
-                        ops.push(push_u64(emit_scratch_base));
+                        ops.push(push_u64(4 + tail_off)); // argsSize
                     }
-                    let log_op = match indexed_args.len() {
-                        0 => Op::Log1,
-                        1 => Op::Log2,
-                        2 => Op::Log3,
-                        _ => Op::Log4,
-                    };
-                    ops.push(log_op);
+                    ops.push(push_u64(calldata_base)); // argsOffset
+                    if env.is_action || env.in_init {
+                        ops.push(Op::Push0); // value = 0
+                        ops.push(push_u64(callee_mem));
+                        ops.push(Op::MLoad); // address
+                        ops.push(Op::Gas); // gas
+                        ops.push(Op::Call);
+                    } else {
+                        ops.push(push_u64(callee_mem));
+                        ops.push(Op::MLoad); // address
+                        ops.push(Op::Gas); // gas
+                        ops.push(Op::StaticCall);
+                    }
+                    // if ok != 0 goto lbl_ok; else bubble up revert data
+                    ops.push(Op::PushLabelDyn(lbl_ok.clone()));
+                    ops.push(Op::JumpI);
+                    ops.push(Op::ReturnDataSize);
+                    ops.push(Op::Push0);
+                    ops.push(Op::Push0);
+                    ops.push(Op::ReturnDataCopy);
+                    ops.push(Op::ReturnDataSize);
+                    ops.push(Op::Push0);
+                    ops.push(Op::Revert);
+                    ops.push(Op::LabelDyn(lbl_ok));
+                    ops.push(Op::JumpDest);
                 }
-                MirStmt::ExternalCall { .. } => {}
             }
         }
 
@@ -1160,45 +2684,263 @@ fn emit_fn_blocks(
                     ops.push(Op::Jump);
                 } else if func.ret_ty != MirType::Unit {
                     if is_dynamic_abi_type(&func.ret_ty) {
-                        let total_len = match val_opt {
-                            Some(MirValue::Str(s)) => {
-                                ops.push(push_u64(0x20));
-                                ops.push(Op::Push0);
+                        if let Some(MirValue::Str(s)) = val_opt {
+                            ops.push(push_u64(0x20));
+                            ops.push(Op::Push0);
+                            ops.push(Op::MStore);
+                            let (len, words) = abi_encode_dynamic_words(s.as_bytes());
+                            ops.push(push_u64(len as u64));
+                            ops.push(push_u64(32));
+                            ops.push(Op::MStore);
+                            for (wi, word) in words.iter().enumerate() {
+                                ops.push(push_bytes_trimmed(word));
+                                ops.push(push_u64(64 + (wi as u64) * 32));
                                 ops.push(Op::MStore);
-                                let (len, words) = abi_encode_dynamic_words(s.as_bytes());
-                                ops.push(push_u64(len as u64));
-                                ops.push(push_u64(32));
-                                ops.push(Op::MStore);
-                                for (wi, word) in words.iter().enumerate() {
-                                    ops.push(push_bytes_trimmed(word));
-                                    ops.push(push_u64(64 + (wi as u64) * 32));
-                                    ops.push(Op::MStore);
-                                }
-                                64 + (words.len() as u64) * 32
                             }
-                            _ => {
-                                // Evaluate and store value at 64 before writing header
-                                // at 0/32 because map lookups clobber scratch memory 0..64.
-                                if let Some(v) = val_opt {
-                                    emit_val_ops(v, env, layout, ops);
-                                } else {
-                                    ops.push(Op::Push0);
-                                }
-                                ops.push(push_u64(64));
-                                ops.push(Op::MStore);
-                                ops.push(push_u64(0x20));
+                            let total_len = 64 + (words.len() as u64) * 32;
+                            emit_guard_exit(ops);
+                            ops.push(push_u64(total_len));
+                            ops.push(Op::Push0);
+                            ops.push(Op::Return);
+                        } else if matches!(val_opt, Some(MirValue::Field { .. }))
+                            && val_opt.as_ref().is_some_and(|v| {
+                                matches!(
+                                    env.type_info.infer_val_type(env.func_name, v, env.rec_params),
+                                    Some(MirType::String | MirType::Bytes)
+                                )
+                            })
+                        {
+                            let lbl_id = *env.label_counter;
+                            *env.label_counter += 1;
+                            let lbl_long = format!("str_ret_long_{lbl_id}");
+                            let lbl_loop = format!("str_ret_loop_{lbl_id}");
+                            let lbl_end = format!("str_ret_end_{lbl_id}");
+                            let s_slot_mem = emit_scratch_base;
+                            let hdr_mem = emit_scratch_base + 32;
+                            let len_mem = emit_scratch_base + 64;
+                            let d_slot_mem = emit_scratch_base + 96;
+                            let idx_mem = emit_scratch_base + 128;
+
+                            emit_target_slot_ops(val_opt.as_ref().unwrap(), env, layout, ops);
+                            ops.push(Op::Dup1);
+                            ops.push(push_u64(s_slot_mem));
+                            ops.push(Op::MStore);
+                            ops.push(Op::SLoad);
+                            ops.push(push_u64(hdr_mem));
+                            ops.push(Op::MStore);
+
+                            // mstore(0, 0x20)
+                            ops.push(push_u64(0x20));
+                            ops.push(Op::Push0);
+                            ops.push(Op::MStore);
+
+                            // if (hdr & 1) != 0 goto lbl_long
+                            ops.push(Op::Push1(1));
+                            ops.push(push_u64(hdr_mem));
+                            ops.push(Op::MLoad);
+                            ops.push(Op::And);
+                            ops.push(Op::PushLabelDyn(lbl_long.clone()));
+                            ops.push(Op::JumpI);
+
+                            // Short string:
+                            // len = (hdr & 0xff) >> 1
+                            ops.push(Op::Push1(0xff));
+                            ops.push(push_u64(hdr_mem));
+                            ops.push(Op::MLoad);
+                            ops.push(Op::And);
+                            ops.push(Op::Push1(1));
+                            ops.push(Op::Shr);
+                            ops.push(push_u64(32));
+                            ops.push(Op::MStore);
+                            // data = hdr & ~0xff
+                            ops.push(Op::Push1(0xff));
+                            ops.push(Op::Not);
+                            ops.push(push_u64(hdr_mem));
+                            ops.push(Op::MLoad);
+                            ops.push(Op::And);
+                            ops.push(push_u64(64));
+                            ops.push(Op::MStore);
+                            emit_guard_exit(ops);
+                            ops.push(push_u64(96));
+                            ops.push(Op::Push0);
+                            ops.push(Op::Return);
+
+                            // Long string:
+                            ops.push(Op::LabelDyn(lbl_long));
+                            ops.push(Op::JumpDest);
+                            // len = hdr >> 1
+                            ops.push(push_u64(hdr_mem));
+                            ops.push(Op::MLoad);
+                            ops.push(Op::Push1(1));
+                            ops.push(Op::Shr);
+                            ops.push(Op::Dup1);
+                            ops.push(push_u64(len_mem));
+                            ops.push(Op::MStore);
+                            ops.push(push_u64(32));
+                            ops.push(Op::MStore);
+                            // d_slot = keccak256(s_slot_mem, 32)
+                            ops.push(Op::Push1(32));
+                            ops.push(push_u64(s_slot_mem));
+                            ops.push(Op::Keccak256);
+                            ops.push(push_u64(d_slot_mem));
+                            ops.push(Op::MStore);
+                            // idx = 0
+                            ops.push(Op::Push0);
+                            ops.push(push_u64(idx_mem));
+                            ops.push(Op::MStore);
+
+                            ops.push(Op::LabelDyn(lbl_loop.clone()));
+                            ops.push(Op::JumpDest);
+                            // if !(idx < len) goto lbl_end
+                            ops.push(push_u64(len_mem));
+                            ops.push(Op::MLoad);
+                            ops.push(push_u64(idx_mem));
+                            ops.push(Op::MLoad);
+                            ops.push(Op::Lt);
+                            ops.push(Op::IsZero);
+                            ops.push(Op::PushLabelDyn(lbl_end.clone()));
+                            ops.push(Op::JumpI);
+
+                            // mstore(64 + idx, sload(d_slot + (idx >> 5)))
+                            ops.push(push_u64(idx_mem));
+                            ops.push(Op::MLoad);
+                            ops.push(Op::Push1(5));
+                            ops.push(Op::Shr);
+                            ops.push(push_u64(d_slot_mem));
+                            ops.push(Op::MLoad);
+                            ops.push(Op::Add);
+                            ops.push(Op::SLoad);
+                            ops.push(push_u64(idx_mem));
+                            ops.push(Op::MLoad);
+                            ops.push(push_u64(64));
+                            ops.push(Op::Add);
+                            ops.push(Op::MStore);
+
+                            // idx += 32
+                            ops.push(Op::Push1(32));
+                            ops.push(push_u64(idx_mem));
+                            ops.push(Op::MLoad);
+                            ops.push(Op::Add);
+                            ops.push(push_u64(idx_mem));
+                            ops.push(Op::MStore);
+                            ops.push(Op::PushLabelDyn(lbl_loop));
+                            ops.push(Op::Jump);
+
+                            ops.push(Op::LabelDyn(lbl_end));
+                            ops.push(Op::JumpDest);
+                            emit_guard_exit(ops);
+                            // return(0, 64 + ((len + 31) & ~31))
+                            ops.push(Op::Push1(31));
+                            ops.push(Op::Not);
+                            ops.push(Op::Push1(31));
+                            ops.push(push_u64(len_mem));
+                            ops.push(Op::MLoad);
+                            ops.push(Op::Add);
+                            ops.push(Op::And);
+                            ops.push(push_u64(64));
+                            ops.push(Op::Add);
+                            ops.push(Op::Push0);
+                            ops.push(Op::Return);
+                        } else if let Some(MirValue::Local(pname)) = val_opt.as_ref().filter(|v| {
+                            matches!(v, MirValue::Local(n) if env.param_offsets.contains_key(n))
+                                && matches!(
+                                    env.type_info.infer_val_type(env.func_name, v, env.rec_params),
+                                    Some(MirType::String | MirType::Bytes)
+                                )
+                        }) {
+                            let p_off = env.param_offsets[pname.as_str()];
+                            let len_mem = emit_scratch_base;
+                            let padded_mem = emit_scratch_base + 32;
+                            // Overflow-safe bounds check: calldatasize() >= 36 && rel <= calldatasize() - 36
+                            ops.push(Op::CalldataSize);
+                            ops.push(Op::Push1(36));
+                            ops.push(Op::Gt);
+                            ops.push(Op::PushLabel("revert_err"));
+                            ops.push(Op::JumpI);
+                            ops.push(Op::Push1(36));
+                            ops.push(Op::CalldataSize);
+                            ops.push(Op::Sub);
+                            ops.push(push_u64(p_off));
+                            ops.push(Op::CalldataLoad);
+                            ops.push(Op::Gt);
+                            ops.push(Op::PushLabel("revert_err"));
+                            ops.push(Op::JumpI);
+                            // rel = calldataload(p_off)
+                            // len = calldataload(4 + rel)
+                            ops.push(push_u64(p_off));
+                            ops.push(Op::CalldataLoad);
+                            ops.push(Op::Push1(4));
+                            ops.push(Op::Add);
+                            ops.push(Op::CalldataLoad);
+                            ops.push(Op::Dup1);
+                            ops.push(push_u64(len_mem));
+                            ops.push(Op::MStore);
+                            // check len <= calldatasize() - (36 + rel)
+                            ops.push(push_u64(p_off));
+                            ops.push(Op::CalldataLoad);
+                            ops.push(Op::Push1(36));
+                            ops.push(Op::Add);
+                            ops.push(Op::CalldataSize);
+                            ops.push(Op::Sub);
+                            ops.push(push_u64(len_mem));
+                            ops.push(Op::MLoad);
+                            ops.push(Op::Gt);
+                            ops.push(Op::PushLabel("revert_err"));
+                            ops.push(Op::JumpI);
+                            // padded = (len + 31) & ~31
+                            ops.push(push_u64(len_mem));
+                            ops.push(Op::MLoad);
+                            ops.push(Op::Push1(31));
+                            ops.push(Op::Add);
+                            ops.push(Op::Push1(31));
+                            ops.push(Op::Not);
+                            ops.push(Op::And);
+                            ops.push(Op::Dup1);
+                            ops.push(push_u64(padded_mem));
+                            ops.push(Op::MStore);
+                            // calldatacopy(64, 36 + rel, padded)
+                            ops.push(push_u64(p_off));
+                            ops.push(Op::CalldataLoad);
+                            ops.push(Op::Push1(36));
+                            ops.push(Op::Add);
+                            ops.push(push_u64(64));
+                            ops.push(Op::CalldataCopy);
+                            // mstore(0, 0x20); mstore(32, len)
+                            ops.push(push_u64(0x20));
+                            ops.push(Op::Push0);
+                            ops.push(Op::MStore);
+                            ops.push(push_u64(len_mem));
+                            ops.push(Op::MLoad);
+                            ops.push(push_u64(32));
+                            ops.push(Op::MStore);
+                            emit_guard_exit(ops);
+                            ops.push(push_u64(padded_mem));
+                            ops.push(Op::MLoad);
+                            ops.push(push_u64(64));
+                            ops.push(Op::Add);
+                            ops.push(Op::Push0);
+                            ops.push(Op::Return);
+                        } else {
+                            // Evaluate and store value at 64 before writing header
+                            // at 0/32 because map lookups clobber scratch memory 0..64.
+                            if let Some(v) = val_opt {
+                                emit_val_ops(v, env, layout, ops);
+                            } else {
                                 ops.push(Op::Push0);
-                                ops.push(Op::MStore);
-                                ops.push(push_u64(32));
-                                ops.push(push_u64(32));
-                                ops.push(Op::MStore);
-                                96
                             }
-                        };
-                        emit_guard_exit(ops);
-                        ops.push(push_u64(total_len));
-                        ops.push(Op::Push0);
-                        ops.push(Op::Return);
+                            ops.push(push_u64(64));
+                            ops.push(Op::MStore);
+                            ops.push(push_u64(0x20));
+                            ops.push(Op::Push0);
+                            ops.push(Op::MStore);
+                            ops.push(push_u64(32));
+                            ops.push(push_u64(32));
+                            ops.push(Op::MStore);
+                            emit_guard_exit(ops);
+                            ops.push(push_u64(96));
+                            ops.push(Op::Push0);
+                            ops.push(Op::Return);
+                        }
                     } else {
                         if let Some(v) = val_opt {
                             emit_val_ops(v, env, layout, ops);
@@ -1234,11 +2976,14 @@ impl EvmVersion {
         matches!(self, EvmVersion::Cancun | EvmVersion::Osaka)
     }
 
-    pub fn from_str_name(s: &str) -> Self {
+    /// Parses an EVM hardfork name strictly. Returns `None` for unknown versions
+    /// instead of silently defaulting to a fork with EIP-1153 `TLOAD`/`TSTORE`.
+    pub fn from_str_name(s: &str) -> Option<Self> {
         match s.to_ascii_lowercase().as_str() {
-            "shanghai" => EvmVersion::Shanghai,
-            "cancun" => EvmVersion::Cancun,
-            _ => EvmVersion::Osaka,
+            "shanghai" => Some(EvmVersion::Shanghai),
+            "cancun" => Some(EvmVersion::Cancun),
+            "osaka" => Some(EvmVersion::Osaka),
+            _ => None,
         }
     }
 }
@@ -1257,10 +3002,6 @@ pub fn assemble_mir_to_evm_with_options(mir: &MirModule, use_transient_guard: bo
 
     // 1. Assemble runtime bytecode
     let mut rt: Vec<Op> = vec![
-        // Reject non-zero ETH value on all calls (nonpayable)
-        Op::CallValue,
-        Op::PushLabel("revert_err"),
-        Op::JumpI,
         // Revert if calldatasize() < 4
         Op::Push1(4),
         Op::CalldataSize,
@@ -1317,6 +3058,13 @@ pub fn assemble_mir_to_evm_with_options(mir: &MirModule, use_transient_guard: bo
         rt.push(Op::JumpDest);
         rt.push(Op::Pop); // pop selector
 
+        // Non-payable by default: reject non-zero ETH value unless `payable action`
+        if !func.is_payable {
+            rt.push(Op::CallValue);
+            rt.push(Op::PushLabel("revert_err"));
+            rt.push(Op::JumpI);
+        }
+
         // Reentrancy guard enter (slot 0 — SLOAD/SSTORE by default, TLOAD/TSTORE for Cancun EIP-1153)
         // Skip for read-only views so STATICCALL never attempts a state write.
         if func.is_action {
@@ -1367,13 +3115,14 @@ pub fn assemble_mir_to_evm_with_options(mir: &MirModule, use_transient_guard: bo
             emit_param_validation(pname, pty, off, false, "revert_err", &mut rt);
         }
 
-        let locals_in_memory = !func.is_action;
+        let locals_in_memory = true;
         let (mem_locals, storage_locals, next_local_mem) =
             collect_fn_locals(func, &param_offsets, locals_in_memory, 0x80, &mut layout);
         let emit_scratch_base = next_local_mem.max(0x80);
         let rec_params = StorageLayout::record_params_of(func);
         let mut env = ValEnv {
             func_name: &func.name,
+            is_action: func.is_action,
             param_offsets: &param_offsets,
             mem_locals: &mem_locals,
             storage_locals: &storage_locals,
@@ -1383,6 +3132,7 @@ pub fn assemble_mir_to_evm_with_options(mir: &MirModule, use_transient_guard: bo
             type_info: &type_info,
             scratch_off: 0,
             in_init: false,
+            init_rt_len: 0,
             label_counter: &mut rt_label_counter,
         };
 
@@ -1461,42 +3211,301 @@ pub fn assemble_mir_to_evm_with_options(mir: &MirModule, use_transient_guard: bo
     }
 
     if has_auto {
+        let automated_fns: Vec<(u32, Option<u64>)> = mir
+            .functions
+            .iter()
+            .filter(|f| f.automated)
+            .map(|f| {
+                let param_tys: Vec<String> = f
+                    .params
+                    .iter()
+                    .filter(|(_, t, _)| !is_singleton_param(mir, t))
+                    .map(|(_, t, _)| abi_type_name(t))
+                    .collect();
+                let sig = format!("{}({})", f.name, param_tys.join(","));
+                let sel = function_selector(&sig);
+                let rec_params: HashMap<&str, &str> = f
+                    .params
+                    .iter()
+                    .filter_map(|(n, t, _)| {
+                        if let MirType::Record(r) = t {
+                            Some((n.as_str(), r.as_str()))
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+                let is_per_record = matches!(
+                    &f.automated_interval,
+                    Some(MirValue::Field { base, .. })
+                        if rec_params.contains_key(base.as_str())
+                            && !f
+                                .params
+                                .iter()
+                                .any(|(n, t, _)| n == base && is_singleton_param(mir, t))
+                );
+                let global_slot = if !is_per_record {
+                    Some(layout.slot_of_field(&f.name, "last_run"))
+                } else {
+                    None
+                };
+                (sel, global_slot)
+            })
+            .collect();
+
+        // Chainlink-compatible checkUpkeep(bytes checkData) -> (bool upkeepNeeded, bytes performData)
+        // When upkeep is ready and non-empty checkData is supplied, forwards checkData immediately
+        // after the 4-byte automated selector in performData.
         rt.push(Op::Label("check_upkeep"));
         rt.push(Op::JumpDest);
         rt.push(Op::Pop);
-        rt.push(Op::Push1(1));
+        // Scratch slots: 0x00 = _cd_ptr, 0x20 = _cd_len, 0x40 = _cd_off
+        rt.push(Op::Push0);
         rt.push(Op::Push0);
         rt.push(Op::MStore);
+        rt.push(Op::Push0);
+        rt.push(Op::Push1(0x20));
+        rt.push(Op::MStore);
+        // if calldatasize() >= 68, parse & bounds-check checkData
+        rt.push(Op::CalldataSize);
+        rt.push(Op::Push1(68));
+        rt.push(Op::Gt); // 68 > calldatasize()
+        rt.push(Op::PushLabel("check_upkeep_no_cd"));
+        rt.push(Op::JumpI);
+        // rel = calldataload(4); if rel > calldatasize() - 36 -> revert
+        rt.push(Op::Push1(36));
+        rt.push(Op::CalldataSize);
+        rt.push(Op::Sub);
+        rt.push(Op::Push1(4));
+        rt.push(Op::CalldataLoad);
+        rt.push(Op::Gt);
+        rt.push(Op::PushLabel("revert_err"));
+        rt.push(Op::JumpI);
+        // off = 4 + rel; store at 0x40
+        rt.push(Op::Push1(4));
+        rt.push(Op::Push1(4));
+        rt.push(Op::CalldataLoad);
+        rt.push(Op::Add);
+        rt.push(Op::Push1(0x40));
+        rt.push(Op::MStore);
+        // len = calldataload(off); store at 0x20
+        rt.push(Op::Push1(0x40));
+        rt.push(Op::MLoad);
+        rt.push(Op::CalldataLoad);
+        rt.push(Op::Push1(0x20));
+        rt.push(Op::MStore);
+        // ptr = off + 32; store at 0x00
         rt.push(Op::Push1(32));
+        rt.push(Op::Push1(0x40));
+        rt.push(Op::MLoad);
+        rt.push(Op::Add);
+        rt.push(Op::Push0);
+        rt.push(Op::MStore);
+        // if len > calldatasize() - ptr -> revert
+        rt.push(Op::Push0);
+        rt.push(Op::MLoad);
+        rt.push(Op::CalldataSize);
+        rt.push(Op::Sub);
+        rt.push(Op::Push1(0x20));
+        rt.push(Op::MLoad);
+        rt.push(Op::Gt);
+        rt.push(Op::PushLabel("revert_err"));
+        rt.push(Op::JumpI);
+        rt.push(Op::Label("check_upkeep_no_cd"));
+        rt.push(Op::JumpDest);
+        for (ai, (_sel, global_slot)) in automated_fns.iter().enumerate() {
+            if let Some(slot) = global_slot {
+                rt.push(push_u64(*slot));
+                rt.push(Op::SLoad);
+                rt.push(Op::Timestamp);
+                rt.push(Op::Lt);
+                rt.push(Op::IsZero);
+                rt.push(Op::PushLabelDyn(format!("check_upkeep_ready_{ai}")));
+                rt.push(Op::JumpI);
+            }
+        }
+        // Not ready: return (false, "")
+        rt.push(Op::Push0);
+        rt.push(Op::Push0);
+        rt.push(Op::MStore);
+        rt.push(Op::Push1(0x40));
+        rt.push(Op::Push1(0x20));
+        rt.push(Op::MStore);
+        rt.push(Op::Push0);
+        rt.push(Op::Push1(0x40));
+        rt.push(Op::MStore);
+        rt.push(Op::Push0);
+        rt.push(Op::Push1(0x60));
+        rt.push(Op::MStore);
+        rt.push(Op::Push1(0x80));
         rt.push(Op::Push0);
         rt.push(Op::Return);
+        for (ai, (sel, global_slot)) in automated_fns.iter().enumerate() {
+            if global_slot.is_some() {
+                rt.push(Op::LabelDyn(format!("check_upkeep_ready_{ai}")));
+                rt.push(Op::JumpDest);
+                // Save _cd_ptr (0x00) and _cd_len (0x20) to scratch 0x80/0xa0 before writing ABI head
+                rt.push(Op::Push0);
+                rt.push(Op::MLoad);
+                rt.push(Op::Push1(0x80));
+                rt.push(Op::MStore);
+                rt.push(Op::Push1(0x20));
+                rt.push(Op::MLoad);
+                rt.push(Op::Push1(0xa0));
+                rt.push(Op::MStore);
+                // Write ABI head: (true, 0x40, 4 + _cd_len, sel << 224)
+                rt.push(Op::Push1(1));
+                rt.push(Op::Push0);
+                rt.push(Op::MStore);
+                rt.push(Op::Push1(0x40));
+                rt.push(Op::Push1(0x20));
+                rt.push(Op::MStore);
+                rt.push(Op::Push1(4));
+                rt.push(Op::Push1(0xa0));
+                rt.push(Op::MLoad);
+                rt.push(Op::Add); // pdata_len = 4 + _cd_len
+                rt.push(Op::Dup1);
+                rt.push(Op::Push1(0x40));
+                rt.push(Op::MStore);
+                rt.push(Op::Push4(*sel));
+                rt.push(Op::Push1(224));
+                rt.push(Op::Shl);
+                rt.push(Op::Push1(0x60));
+                rt.push(Op::MStore);
+                // Wait: copy checkData to 0x64 first if _cd_len > 0 (note 0x80/0xa0 will be overwritten by copy if _cd_len > 28)
+                // So load _cd_len and _cd_ptr onto stack BEFORE calldatacopy!
+                // Stack currently has [pdata_len]
+                rt.push(Op::Push1(0xa0));
+                rt.push(Op::MLoad); // [_cd_len, pdata_len]
+                rt.push(Op::IsZero);
+                rt.push(Op::PushLabelDyn(format!("check_upkeep_ret4_{ai}")));
+                rt.push(Op::JumpI);
+                // [_cd_len > 0]: compute ret_size = 0x60 + ((pdata_len + 31) & ~31)
+                rt.push(Op::Push1(31));
+                rt.push(Op::Add);
+                rt.push(Op::Push1(31));
+                rt.push(Op::Not);
+                rt.push(Op::And);
+                rt.push(Op::Push1(0x60));
+                rt.push(Op::Add); // [ret_size]
+                // calldatacopy(0x64, _cd_ptr, _cd_len)
+                rt.push(Op::Push1(0xa0));
+                rt.push(Op::MLoad); // size = _cd_len
+                rt.push(Op::Push1(0x80));
+                rt.push(Op::MLoad); // offset = _cd_ptr
+                rt.push(Op::Push1(0x64)); // destOffset
+                rt.push(Op::CalldataCopy);
+                // return(0x00, ret_size)
+                rt.push(Op::Push0);
+                rt.push(Op::Return);
+                rt.push(Op::LabelDyn(format!("check_upkeep_ret4_{ai}")));
+                rt.push(Op::JumpDest);
+                rt.push(Op::Pop); // pop pdata_len
+                rt.push(Op::Push1(0x80));
+                rt.push(Op::Push0);
+                rt.push(Op::Return);
+            }
+        }
 
+        // Chainlink-compatible performUpkeep(bytes performData):
+        // Validates callvalue == 0, bounds-checks ABI bytes payload (overflow-free),
+        // verifies selector is an allowlisted automated action, and self-delegatecalls.
         rt.push(Op::Label("perform_upkeep"));
         rt.push(Op::JumpDest);
         rt.push(Op::Pop);
-        rt.push(push_u64(REENTRANCY_GUARD_SLOT));
-        rt.push(if use_transient_guard {
-            Op::TLoad
-        } else {
-            Op::SLoad
-        });
+        // Reject non-zero msg.value
+        rt.push(Op::CallValue);
         rt.push(Op::PushLabel("revert_err"));
         rt.push(Op::JumpI);
-        rt.push(Op::Push1(1));
-        rt.push(push_u64(REENTRANCY_GUARD_SLOT));
-        rt.push(if use_transient_guard {
-            Op::TStore
-        } else {
-            Op::SStore
-        });
+        // Require calldatasize() >= 68
+        rt.push(Op::Push1(68));
+        rt.push(Op::CalldataSize);
+        rt.push(Op::Lt);
+        rt.push(Op::PushLabel("revert_err"));
+        rt.push(Op::JumpI);
+        // rel := calldataload(4)
+        rt.push(Op::Push1(4));
+        rt.push(Op::CalldataLoad);
+        // if rel > calldatasize() - 36 { revert }
+        rt.push(Op::Push1(36));
+        rt.push(Op::CalldataSize);
+        rt.push(Op::Sub);
+        rt.push(Op::Dup2);
+        rt.push(Op::Gt);
+        rt.push(Op::PushLabel("revert_err"));
+        rt.push(Op::JumpI);
+        // off := rel + 4
+        rt.push(Op::Push1(4));
+        rt.push(Op::Add);
+        // len := calldataload(off)
+        rt.push(Op::Dup1);
+        rt.push(Op::CalldataLoad);
+        // if len < 4 { revert }
+        rt.push(Op::Dup1);
+        rt.push(Op::Push1(4));
+        rt.push(Op::Swap1);
+        rt.push(Op::Lt);
+        rt.push(Op::PushLabel("revert_err"));
+        rt.push(Op::JumpI);
+        // ptr := off + 32  (stack: [len, ptr])
+        rt.push(Op::Swap1);
+        rt.push(Op::Push1(32));
+        rt.push(Op::Add);
+        // if len > calldatasize() - ptr { revert }
+        rt.push(Op::Dup1);
+        rt.push(Op::CalldataSize);
+        rt.push(Op::Sub);
+        rt.push(Op::Dup3);
+        rt.push(Op::Gt);
+        rt.push(Op::PushLabel("revert_err"));
+        rt.push(Op::JumpI);
+        // target_sel := shr(224, calldataload(ptr))  (stack: [len, ptr, target_sel])
+        rt.push(Op::Dup1);
+        rt.push(Op::CalldataLoad);
+        rt.push(Op::Push1(224));
+        rt.push(Op::Shr);
+        // Allowlist check against automated action selectors
+        for (sel, _) in &automated_fns {
+            rt.push(Op::Dup1);
+            rt.push(Op::Push4(*sel));
+            rt.push(Op::Eq);
+            rt.push(Op::PushLabel("perform_upkeep_ok"));
+            rt.push(Op::JumpI);
+        }
+        rt.push(Op::PushLabel("revert_err"));
+        rt.push(Op::Jump);
+        rt.push(Op::Label("perform_upkeep_ok"));
+        rt.push(Op::JumpDest);
+        rt.push(Op::Pop); // pop target_sel -> [len, ptr]
+        // calldatacopy(0x80, ptr, len)
+        rt.push(Op::Dup2);
+        rt.push(Op::Dup2);
+        rt.push(Op::Push1(0x80));
+        rt.push(Op::CalldataCopy);
+        rt.push(Op::Pop); // pop ptr -> [len]
+        // delegatecall(gas(), address(), 0x80, len, 0, 0)
         rt.push(Op::Push0);
-        rt.push(push_u64(REENTRANCY_GUARD_SLOT));
-        rt.push(if use_transient_guard {
-            Op::TStore
-        } else {
-            Op::SStore
-        });
-        rt.push(Op::Stop);
+        rt.push(Op::Push0);
+        rt.push(Op::Dup3);
+        rt.push(Op::Push1(0x80));
+        rt.push(Op::Address);
+        rt.push(Op::Gas);
+        rt.push(Op::DelegateCall);
+        // returndatacopy(0x80, 0, returndatasize())
+        rt.push(Op::ReturnDataSize);
+        rt.push(Op::Push0);
+        rt.push(Op::Push1(0x80));
+        rt.push(Op::ReturnDataCopy);
+        rt.push(Op::PushLabel("perform_upkeep_ret"));
+        rt.push(Op::JumpI);
+        rt.push(Op::ReturnDataSize);
+        rt.push(Op::Push1(0x80));
+        rt.push(Op::Revert);
+        rt.push(Op::Label("perform_upkeep_ret"));
+        rt.push(Op::JumpDest);
+        rt.push(Op::ReturnDataSize);
+        rt.push(Op::Push1(0x80));
+        rt.push(Op::Return);
     }
 
     rt.push(Op::Label("revert_err"));
@@ -1534,13 +3543,24 @@ pub fn assemble_mir_to_evm_with_options(mir: &MirModule, use_transient_guard: bo
         let mut init_offsets = HashMap::new();
         if !abi_init_params.is_empty() {
             let args_bytes = (abi_init_params.len() * 32) as u64;
-            // codecopy(0, sub(codesize(), args_bytes), args_bytes)
-            init_ops.push(push_u64(args_bytes));
-            init_ops.push(push_u64(args_bytes));
-            init_ops.push(Op::CodeSize);
-            init_ops.push(Op::Sub);
-            init_ops.push(Op::Push0);
-            init_ops.push(Op::CodeCopy);
+            let has_dyn_init_params = abi_init_params.iter().any(|(_, t, _)| is_dynamic_abi_type(t));
+            if has_dyn_init_params {
+                // codecopy(0, add(runtime_start, rt_len), args_bytes)
+                init_ops.push(push_u64(args_bytes));
+                init_ops.push(push_u64(runtime_bytes.len() as u64));
+                init_ops.push(Op::PushLabel("runtime_start"));
+                init_ops.push(Op::Add);
+                init_ops.push(Op::Push0);
+                init_ops.push(Op::CodeCopy);
+            } else {
+                // codecopy(0, sub(codesize(), args_bytes), args_bytes)
+                init_ops.push(push_u64(args_bytes));
+                init_ops.push(push_u64(args_bytes));
+                init_ops.push(Op::CodeSize);
+                init_ops.push(Op::Sub);
+                init_ops.push(Op::Push0);
+                init_ops.push(Op::CodeCopy);
+            }
 
             for (i, (pname, pty, _)) in abi_init_params.iter().enumerate() {
                 let off = (i * 32) as u64;
@@ -1552,11 +3572,12 @@ pub fn assemble_mir_to_evm_with_options(mir: &MirModule, use_transient_guard: bo
         let init_scratch = ((abi_init_params.len() * 32) as u64).max(64);
         let init_mem_start = init_scratch + 64;
         let (init_mem_locals, init_storage_locals, init_next_mem) =
-            collect_fn_locals(init, &init_offsets, false, init_mem_start, &mut layout);
+            collect_fn_locals(init, &init_offsets, true, init_mem_start, &mut layout);
         let init_emit_scratch = init_next_mem.max(init_mem_start);
         let init_rec_params = StorageLayout::record_params_of(init);
         let mut init_env = ValEnv {
             func_name: &init.name,
+            is_action: true,
             param_offsets: &init_offsets,
             mem_locals: &init_mem_locals,
             storage_locals: &init_storage_locals,
@@ -1566,6 +3587,7 @@ pub fn assemble_mir_to_evm_with_options(mir: &MirModule, use_transient_guard: bo
             type_info: &type_info,
             scratch_off: init_scratch,
             in_init: true,
+            init_rt_len: runtime_bytes.len() as u64,
             label_counter: &mut init_label_counter,
         };
 
@@ -1584,8 +3606,14 @@ pub fn assemble_mir_to_evm_with_options(mir: &MirModule, use_transient_guard: bo
     init_ops.push(Op::Label("init_done"));
     init_ops.push(Op::JumpDest);
 
-    // Reserve fixed placeholder for initcode length using Push2
-    let rt_len = runtime_bytes.len() as u16;
+    // Reserve fixed placeholder for initcode length using Push2 (checked against u16::MAX)
+    let rt_len = u16::try_from(runtime_bytes.len()).unwrap_or_else(|_| {
+        panic!(
+            "EVM runtime bytecode size {} exceeds 16-bit Push2 limit ({})",
+            runtime_bytes.len(),
+            u16::MAX
+        )
+    });
     init_ops.push(Op::Push2(rt_len));
     init_ops.push(Op::PushLabel("runtime_start"));
     init_ops.push(Op::Push0);

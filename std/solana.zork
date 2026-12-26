@@ -1,0 +1,72 @@
+# Zork Standard Library: Solana Native CPI Helpers (SBPF v3 / sol_invoke_signed_c)
+#
+# Typed action wrappers over Zork's built-in Solana CPI intrinsics:
+#   - system_create_account(lamports, space, owner_idx)
+#   - spl_initialize_mint(decimals)
+#   - spl_mint_to(amount)
+#   - spl_transfer(amount)
+#   - spl_burn(amount)
+#   - require_owner(acct_idx, prog_idx)
+#
+# All wrappers are guarded by `by owner` so unauthorized callers cannot invoke
+# privileged CPI instructions. When targeting Solana (`.rs` or `.ll` SBPF v3),
+# `zork-backend-solana` lowers each `call <intrinsic>(...)` directly into
+# `sol_invoke_signed_c` with automatic PDA signer seed derivation.
+
+contract StdSolana
+  version 1
+
+  # Allocate and assign a new account via the System Program.
+  # Accounts: [0] program state account, [1] payer (signer, writable),
+  #           [2] new_account (signer/PDA, writable), [3] system_program,
+  #           [owner_idx] owner program (optional; defaults to program_id).
+  action system_create_account(lamports: u64, space: u64, owner_idx: u64)
+    by owner
+    requires space > 0
+    does
+      call system_create_account(lamports, space, owner_idx)
+
+  # Initialize an SPL Token mint account.
+  # Accounts: [0] program state account, [1] mint (writable), [2] rent_sysvar,
+  #           [3] mint_authority (optional; defaults to program_id), [4] token_program.
+  action spl_initialize_mint(decimals: u64)
+    by owner
+    requires decimals <= 18
+    does
+      call spl_initialize_mint(decimals)
+
+  # Mint SPL tokens to a destination token account.
+  # Accounts: [0] program state account, [1] mint (writable),
+  #           [2] destination (writable), [3] authority (signer/PDA),
+  #           [4] token_program.
+  action spl_mint_to(amount: u64)
+    by owner
+    requires amount > 0
+    does
+      call spl_mint_to(amount)
+
+  # Transfer SPL tokens between token accounts.
+  # Accounts: [0] program state account, [1] source (writable),
+  #           [2] destination (writable), [3] authority (signer/PDA),
+  #           [4] token_program.
+  action spl_transfer(amount: u64)
+    by owner
+    requires amount > 0
+    does
+      call spl_transfer(amount)
+
+  # Burn SPL tokens from a token account.
+  # Accounts: [0] program state account, [1] source (writable),
+  #           [2] mint (writable), [3] authority (signer/PDA),
+  #           [4] token_program.
+  action spl_burn(amount: u64)
+    by owner
+    requires amount > 0
+    does
+      call spl_burn(amount)
+
+  # Assert that `acct_infos[acct_idx].owner == acct_infos[prog_idx].key`.
+  action require_owner(acct_idx: u64, prog_idx: u64)
+    by owner
+    does
+      call require_owner(acct_idx, prog_idx)

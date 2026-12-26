@@ -127,12 +127,16 @@ fn find_transfer_amount_param(params: &[Param]) -> Option<&Param> {
 
 fn is_one_literal(expr: &Expr) -> bool {
     match expr {
-        Expr::Int(v, _) => v == "1" || v.parse::<u128>().ok() == Some(1),
+        Expr::Int(v, _) => {
+            let (digits, _) = zork_ir::mir::split_int_suffix(v);
+            digits == "1" || digits.parse::<u128>().ok() == Some(1)
+        }
         Expr::Hex(v, _) => {
-            let trimmed = v
+            let (body, _) = zork_ir::mir::split_int_suffix(v);
+            let trimmed = body
                 .strip_prefix("0x")
-                .or_else(|| v.strip_prefix("0X"))
-                .unwrap_or(v);
+                .or_else(|| body.strip_prefix("0X"))
+                .unwrap_or(body);
             u128::from_str_radix(trimmed, 16).ok() == Some(1)
         }
         _ => false,
@@ -141,12 +145,16 @@ fn is_one_literal(expr: &Expr) -> bool {
 
 fn is_positive_literal(expr: &Expr) -> bool {
     match expr {
-        Expr::Int(v, _) => v.parse::<u128>().ok().is_some_and(|n| n > 0),
+        Expr::Int(v, _) => {
+            let (digits, _) = zork_ir::mir::split_int_suffix(v);
+            digits.parse::<u128>().ok().is_some_and(|n| n > 0)
+        }
         Expr::Hex(v, _) => {
-            let trimmed = v
+            let (body, _) = zork_ir::mir::split_int_suffix(v);
+            let trimmed = body
                 .strip_prefix("0x")
-                .or_else(|| v.strip_prefix("0X"))
-                .unwrap_or(v);
+                .or_else(|| body.strip_prefix("0X"))
+                .unwrap_or(body);
             u128::from_str_radix(trimmed, 16).ok().is_some_and(|n| n > 0)
         }
         _ => false,
@@ -382,9 +390,13 @@ fn check_stmts_security(
 
 fn is_zero_literal(expr: &Expr) -> bool {
     match expr {
-        Expr::Int(v, _) => v == "0" || v.parse::<u128>().ok() == Some(0),
+        Expr::Int(v, _) => {
+            let (digits, _) = zork_ir::mir::split_int_suffix(v);
+            digits == "0" || digits.parse::<u128>().ok() == Some(0)
+        }
         Expr::Hex(v, _) => {
-            let trimmed = v.strip_prefix("0x").or_else(|| v.strip_prefix("0X")).unwrap_or(v);
+            let (body, _) = zork_ir::mir::split_int_suffix(v);
+            let trimmed = body.strip_prefix("0x").or_else(|| body.strip_prefix("0X")).unwrap_or(body);
             !trimmed.is_empty() && trimmed.chars().all(|c| c == '0')
         }
         _ => false,

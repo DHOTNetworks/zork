@@ -466,8 +466,8 @@ def run_suite_for_mode(mode: str, vt_so: str, dao_so: str, spl_so: str, vt_kp: s
         )
         check("CpiDao.check_token_owner rejects spoofed owner (Custom(8))", (not ok) and is_custom_err(err, 8), f"ok={ok} err={err} logs={logs}")
 
-        alice = hash_pubkey_128(pubkey_bytes(SigningKey.generate()))
-        bob = hash_pubkey_128(pubkey_bytes(SigningKey.generate()))
+        alice = pubkey_bytes(SigningKey.generate())
+        bob = pubkey_bytes(SigningKey.generate())
 
         # 5. Real CPI: CpiDao.distribute_votes -> VotingToken.mint_to(alice, 500)
         ok, err, _, logs = send_tx(
@@ -480,7 +480,7 @@ def run_suite_for_mode(mode: str, vt_so: str, dao_so: str, spl_so: str, vt_kp: s
                     (pubkey_bytes(vt_state), False, True),
                     (pubkey_bytes(payer), True, False),
                 ],
-                bytes([0]) + u128_le(0) + u128_le(alice) + u128_le(500),
+                bytes([0]) + u128_le(0) + alice + u128_le(500),
             )],
         )
         check("CpiDao.distribute_votes -> VotingToken.mint_to CPI", ok, f"err={err} logs={logs}")
@@ -502,7 +502,7 @@ def run_suite_for_mode(mode: str, vt_so: str, dao_so: str, spl_so: str, vt_kp: s
         # 8. Verify VotingToken.balance_of(alice) == 500
         ok, err, ret, logs = send_tx(
             payer,
-            [(vt_id, [(pubkey_bytes(vt_state), False, False)], bytes([2]) + u128_le(0) + u128_le(alice))],
+            [(vt_id, [(pubkey_bytes(vt_state), False, False)], bytes([2]) + u128_le(0) + alice)],
         )
         check("VotingToken.balance_of(alice) == 500", ok and decode_ret_u128(ret) == 500, f"ok={ok} err={err} ret={ret}")
 
@@ -517,7 +517,7 @@ def run_suite_for_mode(mode: str, vt_so: str, dao_so: str, spl_so: str, vt_kp: s
                     (pubkey_bytes(vt_state), False, True),
                     (pubkey_bytes(payer), True, False),
                 ],
-                bytes([1]) + u128_le(0) + u128_le(alice) + u128_le(bob) + u128_le(200),
+                bytes([1]) + u128_le(0) + alice + bob + u128_le(200),
             )],
         )
         check("CpiDao.transfer_via_cpi -> VotingToken.transfer_votes CPI", ok, f"err={err} logs={logs}")
@@ -525,11 +525,11 @@ def run_suite_for_mode(mode: str, vt_so: str, dao_so: str, spl_so: str, vt_kp: s
         # 10. Verify VotingToken.balance_of(alice) == 300 & bob == 200
         ok_a, err_a, ret_a, _ = send_tx(
             payer,
-            [(vt_id, [(pubkey_bytes(vt_state), False, False)], bytes([2]) + u128_le(0) + u128_le(alice))],
+            [(vt_id, [(pubkey_bytes(vt_state), False, False)], bytes([2]) + u128_le(0) + alice)],
         )
         ok_b, err_b, ret_b, _ = send_tx(
             payer,
-            [(vt_id, [(pubkey_bytes(vt_state), False, False)], bytes([2]) + u128_le(0) + u128_le(bob))],
+            [(vt_id, [(pubkey_bytes(vt_state), False, False)], bytes([2]) + u128_le(0) + bob)],
         )
         check("VotingToken.balance_of(alice) == 300", ok_a and decode_ret_u128(ret_a) == 300, f"ok={ok_a} err={err_a} ret={ret_a}")
         check("VotingToken.balance_of(bob) == 200", ok_b and decode_ret_u128(ret_b) == 200, f"ok={ok_b} err={err_b} ret={ret_b}")
@@ -540,7 +540,7 @@ def run_suite_for_mode(mode: str, vt_so: str, dao_so: str, spl_so: str, vt_kp: s
             [(
                 dao_id,
                 [(dao_pda, False, True), (pubkey_bytes(payer), True, False)],
-                bytes([0]) + u128_le(0) + u128_le(alice) + u128_le(10),
+                bytes([0]) + u128_le(0) + alice + u128_le(10),
             )],
         )
         check("CpiDao.distribute_votes rejects missing callee (Custom(1))", (not ok) and is_custom_err(err, 1), f"ok={ok} err={err} logs={logs}")
@@ -657,6 +657,71 @@ def run_suite_for_mode(mode: str, vt_so: str, dao_so: str, spl_so: str, vt_kp: s
         bal_b2 = int.from_bytes(get_account_data(pubkey_bytes(tok_b))[64:72], "little")
         check("SPL tok_a == 600 after transfer", bal_a2 == 600, f"got {bal_a2}")
         check("SPL tok_b == 250 after transfer+burn", bal_b2 == 250, f"got {bal_b2}")
+
+        # 18. Negative test: 17 accounts (> MAX_ACCOUNTS = 16) must reject Custom(1)
+        extra_accts = [(pubkey_bytes(SigningKey.generate()), False, False) for _ in range(12)]
+        ok_17, err_17, _, logs_17 = send_tx(
+            payer,
+            [(
+                spl_id,
+                [
+                    (bridge_pda, False, True),
+                    (pubkey_bytes(tok_a), False, True),
+                    (pubkey_bytes(tok_b), False, True),
+                    (pubkey_bytes(payer), True, False),
+                    (SPL_TOKEN_PROGRAM_ID, False, False),
+                ] + extra_accts,
+                bytes([3]) + u128_le(0) + u128_le(1),
+            )],
+        )
+        check(
+            "SplBridge rejects 17 accounts (Custom(1))",
+            (not ok_17) and is_custom_err(err_17, 1),
+            f"ok={ok_17} err={err_17} logs={logs_17}",
+        )
+
+        # 19. Negative test: read-only SPL account must reject Custom(7)
+        ok_ro, err_ro, _, logs_ro = send_tx(
+            payer,
+            [(
+                spl_id,
+                [
+                    (bridge_pda, False, True),
+                    (pubkey_bytes(tok_a), False, False),  # read-only!
+                    (pubkey_bytes(tok_b), False, True),
+                    (pubkey_bytes(payer), True, False),
+                    (SPL_TOKEN_PROGRAM_ID, False, False),
+                ],
+                bytes([3]) + u128_le(0) + u128_le(1),
+            )],
+        )
+        check(
+            "SplBridge.transfer_spl rejects read-only SPL account (Custom(7))",
+            (not ok_ro) and is_custom_err(err_ro, 7),
+            f"ok={ok_ro} err={err_ro} logs={logs_ro}",
+        )
+
+        # 20. Negative test: wrong-owner SPL account must reject Custom(8)
+        bogus_sk = SigningKey.generate()
+        ok_wo, err_wo, _, logs_wo = send_tx(
+            payer,
+            [(
+                spl_id,
+                [
+                    (bridge_pda, False, True),
+                    (pubkey_bytes(bogus_sk), False, True),  # SystemProgram-owned, NOT SPL Token!
+                    (pubkey_bytes(tok_b), False, True),
+                    (pubkey_bytes(payer), True, False),
+                    (SPL_TOKEN_PROGRAM_ID, False, False),
+                ],
+                bytes([3]) + u128_le(0) + u128_le(1),
+            )],
+        )
+        check(
+            "SplBridge.transfer_spl rejects wrong-owner SPL account (Custom(8))",
+            (not ok_wo) and is_custom_err(err_wo, 8),
+            f"ok={ok_wo} err={err_wo} logs={logs_wo}",
+        )
 
         print(f"[CPI {mode}] {passed}/{passed + failed} PASS, {failed} FAIL")
         return failed == 0

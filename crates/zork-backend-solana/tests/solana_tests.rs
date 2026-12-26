@@ -13,6 +13,7 @@ fn emits_solana_sbf_llvm_ir_and_idl_from_mir() {
         functions: vec![MirFunction {
             name: "execute_proposal".into(),
             is_action: true,
+            is_payable: false,
             automated: false,
             automated_interval: None,
             auth_check: Some(MirValue::Field {
@@ -55,6 +56,7 @@ fn emits_map_type_in_solana_idl() {
         functions: vec![MirFunction {
             name: "set_balance".into(),
             is_action: true,
+            is_payable: false,
             automated: false,
             automated_interval: None,
             auth_check: Some(MirValue::Caller),
@@ -89,6 +91,7 @@ fn emits_sbf_rust_crate_with_init_defaults_dict_and_per_id_keys() {
         init: Some(MirFunction {
             name: "init".into(),
             is_action: false,
+            is_payable: false,
             automated: false,
             automated_interval: None,
             auth_check: None,
@@ -121,6 +124,7 @@ fn emits_sbf_rust_crate_with_init_defaults_dict_and_per_id_keys() {
         functions: vec![MirFunction {
             name: "set_balance".into(),
             is_action: true,
+            is_payable: false,
             automated: false,
             automated_interval: None,
             auth_check: Some(MirValue::Caller),
@@ -184,6 +188,7 @@ fn enforces_owner_and_field_auth_checks_after_binding_params() {
             MirFunction {
                 name: "admin_only".into(),
                 is_action: true,
+            is_payable: false,
                 automated: false,
                 automated_interval: None,
                 auth_check: Some(MirValue::Owner),
@@ -198,6 +203,7 @@ fn enforces_owner_and_field_auth_checks_after_binding_params() {
             MirFunction {
                 name: "guardian_pause".into(),
                 is_action: true,
+            is_payable: false,
                 automated: false,
                 automated_interval: None,
                 auth_check: Some(MirValue::Field {
@@ -216,10 +222,10 @@ fn enforces_owner_and_field_auth_checks_after_binding_params() {
     };
 
     let rs = zork_backend_solana::emit_sbf_rust_crate(&mir);
-    assert!(rs.contains("if !has_signer || caller != kv_get(data, data_len, OWNER_KEY) { return 13; }"));
+    assert!(rs.contains("let _owner_pk = kv_get_pubkey(data, data_len, OWNER_KEY); if !has_signer || caller_pk.is_null() || !pubkey_eq(caller_pk, _owner_pk.as_ptr()) { return 13; }"));
     let fn1_start = rs.find("unsafe fn zork_action_1(").expect("zork_action_1 missing");
     let fn1 = &rs[fn1_start..];
-    let param_pos = fn1.find("let mut cfg: u128 = read_arg_u128(").expect("cfg param missing");
+    let param_pos = fn1.find("let mut cfg: u128 = read_arg_u128_at(ix_data, ix_len, 1);").expect("cfg param missing");
     let auth_pos = fn1.find("if caller != (kv_get(").expect("field auth check missing");
     assert!(param_pos < auth_pos, "params must be bound before field auth check");
 }
@@ -237,6 +243,7 @@ fn resource_mint_burn_transfer_share_record_amount_key() {
             MirFunction {
                 name: "mint_v".into(),
                 is_action: true,
+            is_payable: false,
                 automated: false,
                 automated_interval: None,
                 auth_check: Some(MirValue::Owner),
@@ -257,6 +264,7 @@ fn resource_mint_burn_transfer_share_record_amount_key() {
             MirFunction {
                 name: "burn_v".into(),
                 is_action: true,
+            is_payable: false,
                 automated: false,
                 automated_interval: None,
                 auth_check: Some(MirValue::Owner),
@@ -329,6 +337,7 @@ fn preserves_u128_values_and_lowers_llvm_ir_bodies() {
         init: Some(MirFunction {
             name: "init".into(),
             is_action: false,
+            is_payable: false,
             automated: false,
             automated_interval: None,
             auth_check: None,
@@ -349,6 +358,7 @@ fn preserves_u128_values_and_lowers_llvm_ir_bodies() {
         functions: vec![MirFunction {
             name: "credit".into(),
             is_action: true,
+            is_payable: false,
             automated: false,
             automated_interval: None,
             auth_check: Some(MirValue::Owner),
@@ -399,6 +409,7 @@ fn llvm_ir_combines_record_id_and_dict_index_keys() {
         functions: vec![MirFunction {
             name: "move_and_log".into(),
             is_action: true,
+            is_payable: false,
             automated: false,
             automated_interval: None,
             auth_check: Some(MirValue::Bool(true)),
@@ -490,6 +501,7 @@ fn llvm_ir_lowers_view_return_data_and_multiblock_cfg() {
             MirFunction {
                 name: "get_total".into(),
                 is_action: false,
+            is_payable: false,
                 automated: false,
                 automated_interval: None,
                 auth_check: None,
@@ -507,6 +519,7 @@ fn llvm_ir_lowers_view_return_data_and_multiblock_cfg() {
             MirFunction {
                 name: "branching_check".into(),
                 is_action: true,
+            is_payable: false,
                 automated: false,
                 automated_interval: None,
                 auth_check: None,
@@ -593,6 +606,7 @@ fn build_full_parity_mir() -> MirModule {
         init: Some(MirFunction {
             name: "init".into(),
             is_action: false,
+            is_payable: false,
             automated: false,
             automated_interval: None,
             auth_check: None,
@@ -635,6 +649,7 @@ fn build_full_parity_mir() -> MirModule {
             MirFunction {
                 name: "only_owner".into(),
                 is_action: true,
+            is_payable: false,
                 automated: false,
                 automated_interval: None,
                 auth_check: Some(MirValue::Owner),
@@ -653,6 +668,7 @@ fn build_full_parity_mir() -> MirModule {
             MirFunction {
                 name: "multi_signer_act".into(),
                 is_action: true,
+            is_payable: false,
                 automated: false,
                 automated_interval: None,
                 auth_check: Some(MirValue::Field {
@@ -671,6 +687,7 @@ fn build_full_parity_mir() -> MirModule {
             MirFunction {
                 name: "typed_math".into(),
                 is_action: true,
+            is_payable: false,
                 automated: false,
                 automated_interval: None,
                 auth_check: Some(MirValue::Caller),
@@ -737,6 +754,7 @@ fn build_full_parity_mir() -> MirModule {
             MirFunction {
                 name: "mint_small".into(),
                 is_action: true,
+            is_payable: false,
                 automated: false,
                 automated_interval: None,
                 auth_check: Some(MirValue::Caller),
@@ -761,6 +779,7 @@ fn build_full_parity_mir() -> MirModule {
             MirFunction {
                 name: "auto_tick".into(),
                 is_action: true,
+            is_payable: false,
                 automated: true,
                 automated_interval: Some(MirValue::Int("60".into())),
                 auth_check: Some(MirValue::Bool(true)),
@@ -782,6 +801,7 @@ fn build_full_parity_mir() -> MirModule {
             MirFunction {
                 name: "destroy_ticket".into(),
                 is_action: true,
+            is_payable: false,
                 automated: false,
                 automated_interval: None,
                 auth_check: Some(MirValue::Caller),
@@ -799,6 +819,7 @@ fn build_full_parity_mir() -> MirModule {
             MirFunction {
                 name: "use_ticket".into(),
                 is_action: false,
+            is_payable: false,
                 automated: false,
                 automated_interval: None,
                 auth_check: None,
@@ -817,6 +838,7 @@ fn build_full_parity_mir() -> MirModule {
             MirFunction {
                 name: "get_cfg_initial".into(),
                 is_action: false,
+            is_payable: false,
                 automated: false,
                 automated_interval: None,
                 auth_check: None,
@@ -1193,13 +1215,16 @@ int main(void) {
     write_u128_arg(ix_act0, 0, 1);
     CHECK(run_call(state, sizeof(state), 2, accts, ix_act0, sizeof(ix_act0), prog_id, 0) == 18, "uninitialized -> 18");
 
-    // 7. Init readonly account 0 -> 7
-    uint8_t ix_init[1 + 3 * 16];
+    // 7. Init readonly account 0 -> 7 (wire ABI: cfg[16], guardian[32], initial[16])
+    uint8_t ix_init[1 + 16 + 32 + 16];
     memset(ix_init, 0, sizeof(ix_init));
     ix_init[0] = 8; // init discriminant
     write_u128_arg(ix_init, 0, 1);
-    write_u128_arg(ix_init, 1, guardian_hash);
-    write_u128_arg(ix_init, 2, 5);
+    memcpy(ix_init + 1 + 16, guardian_pk, 32);
+    {
+        __uint128_t init_v = 5;
+        memcpy(ix_init + 1 + 16 + 32, &init_v, 16);
+    }
     accts[0].is_writable = 0;
     CHECK(run_call(state, sizeof(state), 2, accts, ix_init, sizeof(ix_init), prog_id, 0) == 7, "readonly init -> 7");
     accts[0].is_writable = 1;
@@ -1210,9 +1235,9 @@ int main(void) {
     accts[1].is_signer = 1;
 
     // 9. Init with zero Address -> 17
-    write_u128_arg(ix_init, 1, 0);
+    memset(ix_init + 1 + 16, 0, 32);
     CHECK(run_call(state, sizeof(state), 2, accts, ix_init, sizeof(ix_init), prog_id, 0) == 17, "init zero addr -> 17");
-    write_u128_arg(ix_init, 1, guardian_hash);
+    memcpy(ix_init + 1 + 16, guardian_pk, 32);
 
     // 10. Valid init -> 0, and readonly view get_cfg_initial -> 15
     CHECK(run_call(state, sizeof(state), 2, accts, ix_init, sizeof(ix_init), prog_id, 0) == 0, "valid init -> 0");
@@ -1389,6 +1414,7 @@ fn rust_and_llvm_enforce_min_accounts_parity() {
         init: Some(MirFunction {
             name: "init".into(),
             is_action: true,
+            is_payable: false,
             automated: false,
             automated_interval: None,
             auth_check: None,
@@ -1407,6 +1433,7 @@ fn rust_and_llvm_enforce_min_accounts_parity() {
         functions: vec![MirFunction {
             name: "transfer_three".into(),
             is_action: true,
+            is_payable: false,
             automated: false,
             automated_interval: None,
             auth_check: Some(MirValue::Caller),
@@ -1431,8 +1458,8 @@ fn rust_and_llvm_enforce_min_accounts_parity() {
     assert!(ll.contains("icmp sge i64 %num_accounts, 3"));
     assert!(ll.contains("err_accts_0:\n  ret i64 1"));
     assert!(rs.contains("if num_accounts < 3 { return 1; }"));
-    assert!(rs.contains("zork_action_0(state_data, state_len, ix_data, ix_len, caller, has_signer, &signers, num_signers, num_accounts, program_id, acct_infos.as_ptr())"));
-    assert!(rs.contains("zork_init(state_data, state_len, ix_data, ix_len, caller, has_signer, &signers, num_signers, num_accounts, program_id, acct_infos.as_ptr())"));
+    assert!(rs.contains("zork_action_0(state_data, state_len, ix_data, ix_len, caller, caller_pk, has_signer, &signers, num_signers, num_accounts, program_id, acct_infos.as_ptr())"));
+    assert!(rs.contains("zork_init(state_data, state_len, ix_data, ix_len, caller, caller_pk, has_signer, &signers, num_signers, num_accounts, program_id, acct_infos.as_ptr())"));
 }
 
 #[test]
@@ -1452,6 +1479,7 @@ fn cpi_pda_pubkey_and_spl_helpers_emit_cleanly_in_rust_llvm_and_idl() {
         init: Some(MirFunction {
             name: "init".to_string(),
             is_action: false,
+            is_payable: false,
             automated: false,
             automated_interval: None,
             auth_check: None,
@@ -1467,6 +1495,7 @@ fn cpi_pda_pubkey_and_spl_helpers_emit_cleanly_in_rust_llvm_and_idl() {
             MirFunction {
                 name: "mint_votes".to_string(),
                 is_action: true,
+            is_payable: false,
                 automated: false,
                 automated_interval: None,
                 auth_check: Some(MirValue::Owner),
@@ -1492,6 +1521,7 @@ fn cpi_pda_pubkey_and_spl_helpers_emit_cleanly_in_rust_llvm_and_idl() {
             MirFunction {
                 name: "spl_ops".to_string(),
                 is_action: true,
+            is_payable: false,
                 automated: false,
                 automated_interval: None,
                 auth_check: Some(MirValue::Owner),
@@ -1583,4 +1613,1189 @@ fn cpi_pda_pubkey_and_spl_helpers_emit_cleanly_in_rust_llvm_and_idl() {
     let idl = emit_idl_json_from_mir(&mir);
     assert!(idl.contains(r#""pda":{"seeds":[{"kind":"const","value":"dao_state"}]}"#));
     assert!(idl.contains(r#""cpi":true"#));
+}
+
+#[test]
+fn emits_multi_pda_and_dynamic_seed_validation_in_rs_and_ll() {
+    let mut record_seeds = std::collections::BTreeMap::new();
+    record_seeds.insert("GlobalCfg".to_string(), vec![MirValue::Str("cfg".into())]);
+    record_seeds.insert("Treasury".to_string(), vec![MirValue::Str("treasury".into())]);
+    record_seeds.insert(
+        "UserVault".to_string(),
+        vec![MirValue::Str("vault".into()), MirValue::Local("authority".into())],
+    );
+
+    let mir = MirModule {
+        name: "MultiPda".into(),
+        version: 1,
+        events: vec![],
+        singleton_records: Default::default(),
+        record_seeds,
+        init: None,
+        functions: vec![MirFunction {
+            name: "deposit".into(),
+            is_action: true,
+            is_payable: false,
+            automated: false,
+            automated_interval: None,
+            auth_check: Some(MirValue::Bool(true)),
+            params: vec![
+                ("cfg".into(), MirType::Record("GlobalCfg".into()), false),
+                ("vault".into(), MirType::Record("UserVault".into()), true),
+                ("authority".into(), MirType::Address, false),
+                ("amount".into(), MirType::Uint(128), false),
+            ],
+            ret_ty: MirType::Unit,
+            blocks: vec![MirBlock {
+                id: 0,
+                stmts: vec![],
+                terminator: MirTerminator::Return(None),
+            }],
+        }],
+    };
+
+    let rs = zork_backend_solana::emit_sbf_rust_crate(&mir);
+    assert!(rs.contains("PDA entity 'GlobalCfg' at account[0]"));
+    assert!(rs.contains("PDA entity 'UserVault' at account[1]"));
+    assert!(rs.contains("&authority_pk[..]"));
+    assert!(rs.contains("acct_infos.add(1)"));
+    assert!(rs.contains("Try PDA entity 'GlobalCfg'"));
+    assert!(rs.contains("Try PDA entity 'Treasury'"));
+
+    let ll = zork_backend_solana::emit_llvm_ir_sbf_v3_from_mir(&mir);
+    assert!(ll.contains("PDA check for 'GlobalCfg' at account[0]"));
+    assert!(ll.contains("PDA check for 'UserVault' at account[1]"));
+    assert!(ll.contains("getelementptr i8, ptr %acct_infos, i64 56"));
+    assert!(ll.contains("@.pda_1_seed_0"));
+    assert!(ll.contains("try_pda_1:"));
+    // All allocas in @zork_spl_invoke_if_pda must be hoisted into entry: (SBF llc rejects non-entry allocas)
+    let f1_alloca = ll.find("%fseeds_1 = alloca").expect("fseeds_1 alloca missing");
+    let s1_alloca = ll.find("%sseeds_1 = alloca").expect("sseeds_1 alloca missing");
+    let try_pda_1 = ll.find("try_pda_1:").expect("try_pda_1 label missing");
+    assert!(
+        f1_alloca < try_pda_1 && s1_alloca < try_pda_1,
+        "alloca for secondary PDA must be hoisted before try_pda_1:"
+    );
+    let home = std::env::var("HOME").unwrap_or_default();
+    let llc = std::path::PathBuf::from(&home).join(".cache/solana/v1.57/platform-tools/llvm/bin/llc");
+    if llc.exists() {
+        let tmp = std::env::temp_dir().join("zork_multi_pda_llc_test.ll");
+        let obj = std::env::temp_dir().join("zork_multi_pda_llc_test.o");
+        std::fs::write(&tmp, &ll).unwrap();
+        let out = std::process::Command::new(&llc)
+            .args(["-march=sbf", "-mcpu=v3", "-filetype=obj"])
+            .arg(&tmp)
+            .arg("-o")
+            .arg(&obj)
+            .output()
+            .unwrap();
+        let _ = std::fs::remove_file(&tmp);
+        let _ = std::fs::remove_file(&obj);
+        assert!(
+            out.status.success(),
+            "SBF llc failed on multi-PDA LLVM IR:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
+#[test]
+fn wave1_parity_pubkey_tag_self_transfer_cpi_bounds_and_create() {
+    let mir = MirModule {
+        name: "Wave1Parity".into(),
+        version: 1,
+        events: vec![],
+        singleton_records: Default::default(),
+        record_seeds: Default::default(),
+        init: None,
+        functions: vec![MirFunction {
+            name: "ops".into(),
+            is_action: true,
+            is_payable: false,
+            automated: false,
+            automated_interval: None,
+            auth_check: Some(MirValue::Caller),
+            params: vec![
+                ("a".into(), MirType::Record("Vault".into()), true),
+                ("b".into(), MirType::Record("Vault".into()), true),
+                ("amt".into(), MirType::Uint(128), false),
+            ],
+            ret_ty: MirType::Unit,
+            blocks: vec![MirBlock {
+                id: 0,
+                stmts: vec![
+                    MirStmt::Transfer {
+                        amount: MirValue::Local("amt".into()),
+                        from: MirValue::Local("a".into()),
+                        to: MirValue::Local("b".into()),
+                    },
+                    MirStmt::Create {
+                        type_name: "Item".into(),
+                    },
+                    MirStmt::ExternalCall {
+                        target: "system_create_account".into(),
+                        args: vec![
+                            MirValue::Local("amt".into()),
+                            MirValue::Int("64".into()),
+                        ],
+                    },
+                    MirStmt::ExternalCall {
+                        target: "spl_initialize_mint".into(),
+                        args: vec![MirValue::Local("amt".into())],
+                    },
+                    MirStmt::ExternalCall {
+                        target: "spl_transfer".into(),
+                        args: vec![MirValue::Local("amt".into())],
+                    },
+                ],
+                terminator: MirTerminator::Return(None),
+            }],
+        }],
+    };
+
+    let ll = zork_backend_solana::emit_llvm_ir_from_mir(&mir);
+    let rs = zork_backend_solana::emit_sbf_rust_crate(&mir);
+
+    // CRIT-1: .ll and .rs PUBKEY_HI_TAG must match identically (no stale 106834...)
+    assert!(!ll.contains("106834162506784402847958178137448727091"));
+    let expected_tag = 0x5055_4232_5055_4232_5055_4232_5055_4233u128.to_string();
+    assert!(ll.contains(&expected_tag), ".ll must use exact PUBKEY_HI_TAG");
+    assert!(rs.contains("const PUBKEY_HI_TAG: u128 = 0x5055_4232_5055_4232_5055_4232_5055_4233;"));
+
+    // HIGH-NEW-2: sol_system_create_account must route non-signer PDAs through sol_invoke_signed_if_pda
+    assert!(rs.contains("if new_acct.is_signer == 0 {\n        return sol_invoke_signed_if_pda(&ix, acct_infos, num_accounts, new_acct.key, program_id);"));
+    assert!(ll.contains("call i64 @zork_spl_invoke_if_pda(ptr %ix, ptr %acct_infos, i64 %num_accounts, ptr %new_key, ptr %program_id)"));
+
+    // HIGH-4: CPI helpers must range-check u64::MAX / u8::MAX before truncating
+    assert!(rs.contains("if _lam > (u64::MAX as u128) { return 11; }"));
+    assert!(rs.contains("if _sp > (u64::MAX as u128) { return 11; }"));
+    assert!(rs.contains("if _dec > (u8::MAX as u128) { return 11; }"));
+    assert!(rs.contains("if _amt > (u64::MAX as u128) { return 11; }"));
+
+    // HIGH-5: Self-transfer balance check must run BEFORE _fk != _tk short-circuit
+    let sub_pos = rs.find("let _nfb = match _fb.checked_sub(_amt)").unwrap();
+    let ne_pos = rs.find("if _fk != _tk {").unwrap();
+    assert!(sub_pos < ne_pos, "Rust self-transfer must check balance before _fk != _tk");
+    let ll_fn = &ll[ll.find("define i64 @zork_wave1parity_ops(").unwrap()..];
+    let ll_sub_pos = ll_fn.find("llvm.usub.with.overflow.i128(i128 %fbal_").unwrap();
+    let ll_same_pos = ll_fn.find("%tr_same_").unwrap();
+    assert!(ll_sub_pos < ll_same_pos, "LLVM self-transfer must check balance before same-key branch");
+
+    // MED-2: Create counter must use checked add
+    assert!(rs.contains(".checked_add(1) { Some(v) => v, None => return 11 }"));
+    assert!(ll.contains("llvm.uadd.with.overflow.i128(i128 %cnt_"));
+}
+
+#[test]
+#[should_panic(expected = "exceeds u128 range")]
+fn crit3_solana_rejects_overflowing_u128_literal() {
+    let mir = MirModule {
+        name: "OvLit".into(),
+        version: 1,
+        events: vec![],
+        singleton_records: Default::default(),
+        record_seeds: Default::default(),
+        init: None,
+        functions: vec![MirFunction {
+            name: "big".into(),
+            is_action: false,
+            is_payable: false,
+            automated: false,
+            automated_interval: None,
+            auth_check: None,
+            params: vec![],
+            ret_ty: MirType::Uint(128),
+            blocks: vec![MirBlock {
+                id: 0,
+                stmts: vec![],
+                terminator: MirTerminator::Return(Some(MirValue::Int(
+                    "9999999999999999999999999999999999999999999".into(),
+                ))),
+            }],
+        }],
+    };
+    let _ = zork_backend_solana::emit_sbf_rust_crate(&mir);
+}
+
+#[test]
+fn med3_idl_from_mir_and_zir_share_aligned_schema() {
+    use zork_ir::{ZirAction, ZirModule, ZirParam};
+    let mir = MirModule {
+        name: "Idl\"Check".into(),
+        version: 2,
+        events: vec![],
+        singleton_records: Default::default(),
+        record_seeds: Default::default(),
+        init: None,
+        functions: vec![MirFunction {
+            name: "deposit".into(),
+            is_action: true,
+            is_payable: false,
+            automated: false,
+            automated_interval: None,
+            auth_check: None,
+            params: vec![
+                ("vault".into(), MirType::Record("Vault".into()), true),
+                ("amount".into(), MirType::Uint(64), false),
+            ],
+            ret_ty: MirType::Unit,
+            blocks: vec![MirBlock {
+                id: 0,
+                stmts: vec![],
+                terminator: MirTerminator::Return(None),
+            }],
+        }],
+    };
+    let mir_idl = emit_idl_json_from_mir(&mir);
+    assert!(mir_idl.contains(r#""name":"Idl\"Check""#), "MIR IDL must escape JSON names:\n{mir_idl}");
+    assert!(mir_idl.contains(r#""metadata":{"name":"Idl\"Check","version":"2","spec":"zork-0.4","discriminant":"u8"}"#));
+    assert!(mir_idl.contains(r#""isMut":true,"writable":true,"isSigner":false,"signer":false"#));
+    assert!(mir_idl.contains(r#""errors":["#));
+    assert!(mir_idl.contains(r#""code":5,"name":"AlreadyInitialized""#));
+    assert!(mir_idl.contains(r#""code":6,"name":"DivisionByZero""#));
+    assert!(mir_idl.contains(r#""code":7,"name":"AccountNotWritable""#));
+    assert!(mir_idl.contains(r#""code":8,"name":"InvalidAccountOwner""#));
+    assert!(mir_idl.contains(r#""code":9,"name":"InvalidInstructionData""#));
+    assert!(mir_idl.contains(r#""code":10,"name":"ConstraintViolation""#));
+    assert!(mir_idl.contains(r#""code":11,"name":"ArithmeticOverflow""#));
+    assert!(mir_idl.contains(r#""code":12,"name":"Revert""#));
+    assert!(mir_idl.contains(r#""code":13,"name":"Unauthorized""#));
+    assert!(mir_idl.contains(r#""code":16,"name":"AutomationCooldown""#));
+    assert!(mir_idl.contains(r#""code":17,"name":"ZeroAddress""#));
+    assert!(mir_idl.contains(r#""code":18,"name":"NotInitialized""#));
+    assert!(mir_idl.contains(r#""code":19,"name":"InvalidPda""#));
+
+    let zir = ZirModule {
+        name: "LegacyIdl".into(),
+        version: 1,
+        entities: vec![],
+        resources: vec![],
+        events: vec![],
+        invariants: vec![],
+        init: None,
+        actions: vec![ZirAction {
+            name: "poke".into(),
+            auth: "caller".into(),
+            params: vec![
+                ZirParam { name: "state".into(), ty: "record State".into(), is_mut: true, is_resource: false },
+                ZirParam { name: "amt".into(), ty: "uint64".into(), is_mut: false, is_resource: false },
+            ],
+            requires: vec![],
+            effects: vec![],
+            emits: vec![],
+        }],
+    };
+    let zir_idl = zork_backend_solana::emit_idl_json(&zir);
+    assert!(zir_idl.contains(r#""target":"sbf-solana-solana""#));
+    assert!(zir_idl.contains(r#""metadata":{"name":"LegacyIdl","version":"1","spec":"zork-0.4","discriminant":"u8"}"#));
+    assert!(zir_idl.contains(r#""discriminant":0,"automated":false,"cpi":false"#));
+    assert!(zir_idl.contains(r#""accounts":[{"name":"state","type":"record State","isMut":true,"writable":true,"isSigner":false,"signer":false}]"#)
+        || zir_idl.contains(r#""accounts":[{"name":"state","type":"record State","isMut":true,"writable":true,"isSigner":true,"signer":true}]"#));
+    assert!(zir_idl.contains(r#""args":[{"name":"amt","type":"uint64"}]"#));
+    assert!(zir_idl.contains(r#""errors":["#));
+}
+
+#[test]
+fn med7_solana_entrypoints_enforce_max_accounts_16() {
+    let mir = MirModule {
+        name: "MaxAccts".into(),
+        version: 1,
+        events: vec![],
+        singleton_records: Default::default(),
+        record_seeds: Default::default(),
+        init: None,
+        functions: vec![MirFunction {
+            name: "noop".into(),
+            is_action: true,
+            is_payable: false,
+            automated: false,
+            automated_interval: None,
+            auth_check: None,
+            params: vec![],
+            ret_ty: MirType::Unit,
+            blocks: vec![MirBlock {
+                id: 0,
+                stmts: vec![],
+                terminator: MirTerminator::Return(None),
+            }],
+        }],
+    };
+    let rs = zork_backend_solana::emit_sbf_rust_crate(&mir);
+    assert!(rs.contains("const MAX_ACCOUNTS: usize = 16;"), "MAX_ACCOUNTS must be 16");
+    assert!(
+        rs.contains("if num_accounts > MAX_ACCOUNTS { return 1; }"),
+        "Rust entrypoint must reject num_accounts > MAX_ACCOUNTS"
+    );
+    assert!(
+        rs.contains("if i < MAX_ACCOUNTS && dup_idx < i"),
+        "Rust entrypoint must bound dup_idx < i"
+    );
+
+    let ll = emit_llvm_ir_from_mir(&mir);
+    assert!(ll.contains("%signers = alloca [512 x i8], align 8"));
+    assert!(ll.contains("%acct_infos = alloca [896 x i8], align 8"));
+    assert!(ll.contains("%within_max_accts = icmp ule i64 %num_accounts, 16"));
+    assert!(ll.contains("too_many_accounts:\n  ret i64 1"));
+    assert!(ll.contains("%dup_src_ok = icmp ult i64 %dup_idx, %i"));
+}
+
+#[test]
+fn med8_solana_spl_helpers_check_writable_and_owner_before_cpi() {
+    let mir = MirModule {
+        name: "SplChecks".into(),
+        version: 1,
+        events: vec![],
+        singleton_records: Default::default(),
+        record_seeds: Default::default(),
+        init: None,
+        functions: vec![MirFunction {
+            name: "mint".into(),
+            is_action: true,
+            is_payable: false,
+            automated: false,
+            automated_interval: None,
+            auth_check: None,
+            params: vec![("amt".into(), MirType::Uint(64), false)],
+            ret_ty: MirType::Unit,
+            blocks: vec![MirBlock {
+                id: 0,
+                stmts: vec![MirStmt::ExternalCall {
+                    target: "spl_mint_to".into(),
+                    args: vec![MirValue::Local("amt".into())],
+                }],
+                terminator: MirTerminator::Return(None),
+            }],
+        }],
+    };
+    let rs = zork_backend_solana::emit_sbf_rust_crate(&mir);
+    assert!(rs.contains("if mint.is_writable == 0 {\n        return 7;\n    }"));
+    assert!(rs.contains("if !pubkey_eq(mint.owner, SPL_TOKEN_PROGRAM_ID.as_ptr()) {\n        return 8;\n    }"));
+    assert!(rs.contains("if a1.is_writable == 0 || a2.is_writable == 0 {\n        return 7;\n    }"));
+    assert!(rs.contains("if !pubkey_eq(a1.owner, SPL_TOKEN_PROGRAM_ID.as_ptr())"));
+    assert!(rs.contains("|| !pubkey_eq(a2.owner, SPL_TOKEN_PROGRAM_ID.as_ptr())"));
+
+    let ll = emit_llvm_ir_from_mir(&mir);
+    assert!(ll.contains("mint_err_ro:\n  ret i64 7"));
+    assert!(ll.contains("mint_err_owner:\n  ret i64 8"));
+    assert!(ll.contains("call i1 @zork_pubkey_eq(ptr %mint_own, ptr @.zork_spl_token_id)"));
+    assert!(ll.contains("op9_err_ro:\n  ret i64 7"));
+    assert!(ll.contains("op9_err_owner:\n  ret i64 8"));
+    assert!(ll.contains("call i1 @zork_pubkey_eq(ptr %a1_own, ptr @.zork_spl_token_id)"));
+    assert!(ll.contains("call i1 @zork_pubkey_eq(ptr %a2_own, ptr @.zork_spl_token_id)"));
+}
+
+#[test]
+fn crit2_solana_owner_uses_full_32_byte_pubkey_storage_and_eq() {
+    let mir = MirModule {
+        name: "OwnerPk32".into(),
+        version: 1,
+        events: vec![],
+        singleton_records: Default::default(),
+        record_seeds: Default::default(),
+        init: Some(MirFunction {
+            name: "init".into(),
+            is_action: true,
+            is_payable: false,
+            automated: false,
+            automated_interval: None,
+            auth_check: Some(MirValue::Caller),
+            params: vec![("s".into(), MirType::Record("State".into()), true)],
+            ret_ty: MirType::Unit,
+            blocks: vec![MirBlock {
+                id: 0,
+                stmts: vec![],
+                terminator: MirTerminator::Return(None),
+            }],
+        }),
+        functions: vec![MirFunction {
+            name: "admin_only".into(),
+            is_action: true,
+            is_payable: false,
+            automated: false,
+            automated_interval: None,
+            auth_check: Some(MirValue::Owner),
+            params: vec![("s".into(), MirType::Record("State".into()), true)],
+            ret_ty: MirType::Unit,
+            blocks: vec![MirBlock {
+                id: 0,
+                stmts: vec![MirStmt::Require {
+                    cond: MirValue::Binary {
+                        op: MirBinOp::Eq,
+                        lhs: Box::new(MirValue::Caller),
+                        rhs: Box::new(MirValue::Owner),
+                    },
+                    reason: Some("not owner".into()),
+                }],
+                terminator: MirTerminator::Return(None),
+            }],
+        }],
+    };
+    let rs = zork_backend_solana::emit_sbf_rust_crate(&mir);
+    assert!(rs.contains("caller_pk: *const u8"));
+    assert!(rs.contains("kv_set_pubkey(data, data_len, OWNER_KEY, &*(caller_pk as *const [u8; 32]))"));
+    assert!(rs.contains("let _owner_pk = kv_get_pubkey(data, data_len, OWNER_KEY);"));
+    assert!(rs.contains("pubkey_eq(caller_pk, _owner_pk.as_ptr())"));
+    assert!(rs.contains("pubkey_eq(_lpk.as_ptr(), _rpk.as_ptr())"));
+
+    let ll = emit_llvm_ir_from_mir(&mir);
+    assert!(ll.contains("%caller_pk_slot = alloca ptr, align 8"));
+    assert!(ll.contains("call i64 @zork_kv_set_pubkey(ptr %data, i64 %data_len, i128"));
+    assert!(ll.contains("%auth_owner_pk = alloca [32 x i8], align 1"));
+    assert!(ll.contains("call void @zork_kv_get_pubkey(ptr %data, i64 %data_len, i128"));
+    assert!(ll.contains("call i1 @zork_pubkey_eq(ptr %caller_pk, ptr %auth_owner_pk)"));
+    assert!(ll.contains("call i1 @zork_pubkey_eq(ptr %caller_pk, ptr %pk_tmp_b"));
+}
+
+#[test]
+fn crit4_solana_typed_pda_seed_bytes_and_idl_role() {
+    let mut record_seeds = std::collections::BTreeMap::new();
+    record_seeds.insert(
+        "TypedVault".to_string(),
+        vec![
+            MirValue::Str("vault".into()),
+            MirValue::Local("id64".into()),
+            MirValue::Local("tag32".into()),
+            MirValue::Local("flag8".into()),
+        ],
+    );
+    let mir = MirModule {
+        name: "TypedPda".into(),
+        version: 1,
+        events: vec![],
+        singleton_records: Default::default(),
+        record_seeds,
+        init: None,
+        functions: vec![MirFunction {
+            name: "open".into(),
+            is_action: true,
+            is_payable: false,
+            automated: false,
+            automated_interval: None,
+            auth_check: Some(MirValue::Bool(true)),
+            params: vec![
+                ("plain".into(), MirType::Record("Plain".into()), false),
+                ("vault".into(), MirType::Record("TypedVault".into()), true),
+                ("id64".into(), MirType::Uint(64), false),
+                ("tag32".into(), MirType::Uint(32), false),
+                ("flag8".into(), MirType::Uint(8), false),
+            ],
+            ret_ty: MirType::Unit,
+            blocks: vec![MirBlock {
+                id: 0,
+                stmts: vec![],
+                terminator: MirTerminator::Return(None),
+            }],
+        }],
+    };
+    let rs = zork_backend_solana::emit_sbf_rust_crate(&mir);
+    assert!(rs.contains("PDA entity 'TypedVault' at account[1]"));
+    assert!(rs.contains("&_seed_buf_0_1[..8]"), "u64 seed must be 8 bytes in Rust SBF");
+    assert!(rs.contains("&_seed_buf_0_2[..4]"), "u32 seed must be 4 bytes in Rust SBF");
+    assert!(rs.contains("&_seed_buf_0_3[..1]"), "u8 seed must be 1 byte in Rust SBF");
+
+    let ll = emit_llvm_ir_from_mir(&mir);
+    assert!(ll.contains("PDA check for 'TypedVault' at account[1]"));
+    assert!(ll.contains("store i64 8, ptr"), "u64 seed must be 8 bytes in LLVM IR");
+    assert!(ll.contains("store i64 4, ptr"), "u32 seed must be 4 bytes in LLVM IR");
+    assert!(ll.contains("store i64 1, ptr"), "u8 seed must be 1 byte in LLVM IR");
+
+    let idl = zork_backend_solana::emit_idl_json_from_mir(&mir);
+    assert!(idl.contains(r#""name":"plain","type":"account<Plain>","role":"account""#));
+    assert!(idl.contains(r#""name":"vault","type":"account<TypedVault>","role":"pda""#));
+}
+
+#[test]
+fn crit4_literal_int_seed_widths_and_crit2_address_wire_abi() {
+    let mut record_seeds = std::collections::BTreeMap::new();
+    record_seeds.insert(
+        "LitVault".to_string(),
+        vec![
+            MirValue::Int("1u8".into()),
+            MirValue::Int("2u16".into()),
+            MirValue::Int("3u32".into()),
+            MirValue::Int("4u64".into()),
+            MirValue::Int("5u128".into()),
+            MirValue::Int("42".into()),
+            MirValue::Int("340282366920938463463374607431768211455".into()),
+        ],
+    );
+    let mir = MirModule {
+        name: "LitSeedAbi".into(),
+        version: 1,
+        events: vec![],
+        singleton_records: Default::default(),
+        record_seeds,
+        init: Some(MirFunction {
+            name: "init".into(),
+            is_action: true,
+            is_payable: false,
+            automated: false,
+            automated_interval: None,
+            auth_check: None,
+            params: vec![
+                ("vault".into(), MirType::Record("LitVault".into()), true),
+                ("admin".into(), MirType::Address, false),
+                ("cap".into(), MirType::Uint(64), false),
+            ],
+            ret_ty: MirType::Unit,
+            blocks: vec![MirBlock {
+                id: 0,
+                stmts: vec![MirStmt::Assign {
+                    target: MirValue::Field {
+                        base: "vault".into(),
+                        field: "admin".into(),
+                    },
+                    value: MirValue::Local("admin".into()),
+                }],
+                terminator: MirTerminator::Return(None),
+            }],
+        }),
+        functions: vec![],
+    };
+
+    let rs = zork_backend_solana::emit_sbf_rust_crate(&mir);
+    // Exact wire ABI size: 1 + 16 (vault) + 32 (admin) + 16 (cap) = 65
+    assert!(rs.contains("let min_ix_len: usize = 1 + func") || rs.contains("if ix_len < 65 { return 9; }"));
+    assert!(rs.contains("let mut admin_pk: [u8; 32] = read_arg_pubkey(ix_data, ix_len, 17);"));
+    assert!(rs.contains("let mut cap: u128 = read_arg_u128_at(ix_data, ix_len, 49);"));
+    assert!(rs.contains("pubkey_is_zero(admin_pk.as_ptr())"));
+    // Literal seed widths in Rust SBF
+    assert!(rs.contains("&[1u8]"));
+    assert!(rs.contains("&[2u8, 0u8]"));
+    assert!(rs.contains("&[3u8, 0u8, 0u8, 0u8]"));
+    assert!(rs.contains("&[4u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]"));
+    assert!(rs.contains("&[5u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]"));
+    assert!(rs.contains("&[42u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]"));
+
+    let ll = emit_llvm_ir_from_mir(&mir);
+    assert!(ll.contains("icmp sge i64 %ix_len, 65"));
+    assert!(ll.contains("@zork_copy_pubkey32(ptr %var_pk"));
+    assert!(ll.contains("@zork_pubkey_is_zero(ptr %var_pk"));
+    assert!(ll.contains("@zork_kv_set_pubkey(ptr %data, i64 %data_len"));
+    assert!(ll.contains("private unnamed_addr constant [1 x i8]"));
+    assert!(ll.contains("private unnamed_addr constant [2 x i8]"));
+    assert!(ll.contains("private unnamed_addr constant [4 x i8]"));
+    assert!(ll.contains("private unnamed_addr constant [8 x i8]"));
+    assert!(ll.contains("private unnamed_addr constant [16 x i8]"));
+}
+
+#[test]
+fn assign_zero_to_address_local_zeroes_pk_and_map_key_type_inferred() {
+    let mir = MirModule {
+        name: "AddrZeroAndMap".into(),
+        version: 1,
+        events: vec![],
+        singleton_records: Default::default(),
+        record_seeds: Default::default(),
+        init: Some(MirFunction {
+            name: "init".into(),
+            is_action: true,
+            is_payable: false,
+            automated: false,
+            automated_interval: None,
+            auth_check: None,
+            params: vec![
+                ("reg".into(), MirType::Record("Registry".into()), true),
+                ("id".into(), MirType::Uint(64), false),
+                ("owner_addr".into(), MirType::Address, false),
+            ],
+            ret_ty: MirType::Unit,
+            blocks: vec![MirBlock {
+                id: 0,
+                stmts: vec![
+                    MirStmt::Assign {
+                        target: MirValue::Index {
+                            base: Box::new(MirValue::Field {
+                                base: "reg".into(),
+                                field: "slots".into(),
+                            }),
+                            index: Box::new(MirValue::Local("id".into())),
+                        },
+                        value: MirValue::Local("owner_addr".into()),
+                    },
+                    MirStmt::Assign {
+                        target: MirValue::Local("owner_addr".into()),
+                        value: MirValue::Int("0".into()),
+                    },
+                ],
+                terminator: MirTerminator::Return(None),
+            }],
+        }),
+        functions: vec![MirFunction {
+            name: "get_slot".into(),
+            is_action: false,
+            is_payable: false,
+            automated: false,
+            automated_interval: None,
+            auth_check: None,
+            params: vec![
+                ("reg".into(), MirType::Record("Registry".into()), true),
+                ("id".into(), MirType::Uint(64), false),
+            ],
+            ret_ty: MirType::Address,
+            blocks: vec![MirBlock {
+                id: 0,
+                stmts: vec![],
+                terminator: MirTerminator::Return(Some(MirValue::Index {
+                    base: Box::new(MirValue::Field {
+                        base: "reg".into(),
+                        field: "slots".into(),
+                    }),
+                    index: Box::new(MirValue::Local("id".into())),
+                })),
+            }],
+        }],
+    };
+
+    let rs = zork_backend_solana::emit_sbf_rust_crate(&mir);
+    assert!(rs.contains("owner_addr_pk = [0u8; 32];"), "Rust SBF must zero *_pk when assigning 0 to Address local");
+    assert!(rs.contains("kv_set_pubkey(data, data_len,"), "Rust SBF must store Map<u64, Address> as 32-byte pubkey");
+    assert!(rs.contains("set_return_pubkey("), "Rust SBF must return 32-byte pubkey for get_slot");
+
+    let ll = emit_llvm_ir_from_mir(&mir);
+    assert!(ll.contains("call void @zork_zero_pubkey32(ptr %var_pk"), "LLVM IR must zero *_pk when assigning 0 to Address local");
+    assert!(ll.contains("call i64 @zork_kv_set_pubkey("), "LLVM IR must store Map<u64, Address> as 32-byte pubkey");
+    assert!(ll.contains("call void @zork_kv_get_pubkey("), "LLVM IR must load Map<u64, Address> as 32-byte pubkey");
+}
+
+#[test]
+fn typed_integer_suffixes_end_to_end_solana_seeds_and_expressions() {
+    let mut record_seeds = std::collections::BTreeMap::new();
+    record_seeds.insert(
+        "SuffixedVault".to_string(),
+        vec![
+            MirValue::Str("vault".into()),
+            MirValue::Int("1u8".into()),
+            MirValue::Int("2u16".into()),
+            MirValue::Int("3u32".into()),
+            MirValue::Int("4u64".into()),
+            MirValue::Int("5u128".into()),
+            MirValue::Int("6u256".into()),
+        ],
+    );
+    let mir = MirModule {
+        name: "SuffixSolana".into(),
+        version: 1,
+        events: vec![],
+        singleton_records: Default::default(),
+        record_seeds,
+        init: Some(MirFunction {
+            name: "init".into(),
+            is_action: true,
+            is_payable: false,
+            automated: false,
+            automated_interval: None,
+            auth_check: None,
+            params: vec![("v".into(), MirType::Record("SuffixedVault".into()), true)],
+            ret_ty: MirType::Unit,
+            blocks: vec![MirBlock {
+                id: 0,
+                stmts: vec![
+                    MirStmt::Assign {
+                        target: MirValue::Field { base: "v".into(), field: "a".into() },
+                        value: MirValue::Int("42u64".into()),
+                    },
+                    MirStmt::Assign {
+                        target: MirValue::Field { base: "v".into(), field: "z".into() },
+                        value: MirValue::Int("0u8".into()),
+                    },
+                    MirStmt::Assign {
+                        target: MirValue::Field { base: "v".into(), field: "neg".into() },
+                        value: MirValue::Int("-5i32".into()),
+                    },
+                ],
+                terminator: MirTerminator::Return(None),
+            }],
+        }),
+        functions: vec![MirFunction {
+            name: "get_tag".into(),
+            is_action: false,
+            is_payable: false,
+            automated: false,
+            automated_interval: None,
+            auth_check: None,
+            params: vec![],
+            ret_ty: MirType::Uint(8),
+            blocks: vec![MirBlock {
+                id: 0,
+                stmts: vec![],
+                terminator: MirTerminator::Return(Some(MirValue::Int("7u8".into()))),
+            }],
+        }],
+    };
+
+    let rs = zork_backend_solana::emit_sbf_rust_crate(&mir);
+    assert!(rs.contains("&[1u8]"));
+    assert!(rs.contains("&[2u8, 0u8]"));
+    assert!(rs.contains("&[3u8, 0u8, 0u8, 0u8]"));
+    assert!(rs.contains("&[4u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]"));
+    assert!(rs.contains("&[5u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]"));
+    let mut expected_6_u256 = vec!["0u8"; 32];
+    expected_6_u256[0] = "6u8";
+    let expected_6_str = format!("&[{}]", expected_6_u256.join(", "));
+    assert!(rs.contains(&expected_6_str), "6u256 must serialize as 32-byte LE:\n{rs}");
+    assert!(rs.contains("42u128"));
+    assert!(rs.contains("7u128"));
+
+    let ll = emit_llvm_ir_from_mir(&mir);
+    assert!(ll.contains("private unnamed_addr constant [1 x i8]"));
+    assert!(ll.contains("private unnamed_addr constant [2 x i8]"));
+    assert!(ll.contains("private unnamed_addr constant [4 x i8]"));
+    assert!(ll.contains("private unnamed_addr constant [8 x i8]"));
+    assert!(ll.contains("private unnamed_addr constant [16 x i8]"));
+    assert!(ll.contains("private unnamed_addr constant [32 x i8]"));
+    assert!(ll.contains("i128 42"));
+}
+
+#[test]
+fn solana_u256_i256_pda_seeds_beyond_u128_max_serialize_32_bytes_le() {
+    let mut record_seeds = std::collections::BTreeMap::new();
+    record_seeds.insert(
+        "WideSeed".to_string(),
+        vec![
+            MirValue::Int("0x0100000000000000000000000000000000u256".into()), // 2^128
+            MirValue::Int("-1i256".into()), // 32 bytes of 0xff
+        ],
+    );
+    let mir = MirModule {
+        name: "WideSeedProg".into(),
+        version: 1,
+        events: vec![],
+        singleton_records: Default::default(),
+        record_seeds,
+        init: Some(MirFunction {
+            name: "init".into(),
+            is_action: true,
+            is_payable: false,
+            automated: false,
+            automated_interval: None,
+            auth_check: None,
+            params: vec![("w".into(), MirType::Record("WideSeed".into()), true)],
+            ret_ty: MirType::Unit,
+            blocks: vec![MirBlock {
+                id: 0,
+                stmts: vec![],
+                terminator: MirTerminator::Return(None),
+            }],
+        }),
+        functions: vec![],
+    };
+
+    let rs = zork_backend_solana::emit_sbf_rust_crate(&mir);
+    let mut two_pow_128 = vec!["0u8"; 32];
+    two_pow_128[16] = "1u8";
+    assert!(
+        rs.contains(&format!("&[{}]", two_pow_128.join(", "))),
+        "2^128 u256 seed must serialize as 32-byte LE with byte 16 = 1:\n{rs}"
+    );
+    let neg_one = format!("&[{}]", vec!["255u8"; 32].join(", "));
+    assert!(
+        rs.contains(&neg_one),
+        "-1i256 seed must serialize as 32 bytes of 0xff:\n{rs}"
+    );
+    let ll = emit_llvm_ir_from_mir(&mir);
+    assert!(ll.contains("private unnamed_addr constant [32 x i8] c\"\\00\\00\\00\\00\\00\\00\\00\\00\\00\\00\\00\\00\\00\\00\\00\\00\\01"));
+    assert!(ll.contains("\\FF\\FF\\FF\\FF\\FF\\FF\\FF\\FF\\FF\\FF\\FF\\FF\\FF\\FF\\FF\\FF\\FF\\FF\\FF\\FF\\FF\\FF\\FF\\FF\\FF\\FF\\FF\\FF\\FF\\FF\\FF\\FF"));
+}
+
+#[test]
+fn module_type_info_infers_map_address_through_intermediate_and_chained_locals() {
+    let mir = MirModule {
+        name: "IndirectMapAddr".into(),
+        version: 1,
+        events: vec![],
+        singleton_records: Default::default(),
+        record_seeds: Default::default(),
+        init: Some(MirFunction {
+            name: "init".into(),
+            is_action: true,
+            is_payable: false,
+            automated: false,
+            automated_interval: None,
+            auth_check: None,
+            params: vec![
+                ("reg".into(), MirType::Record("Registry".into()), true),
+                ("id".into(), MirType::Uint(64), false),
+                ("owner_addr".into(), MirType::Address, false),
+            ],
+            ret_ty: MirType::Unit,
+            blocks: vec![MirBlock {
+                id: 0,
+                stmts: vec![
+                    // Indirect write through chained locals
+                    MirStmt::Assign {
+                        target: MirValue::Local("a1".into()),
+                        value: MirValue::Local("owner_addr".into()),
+                    },
+                    MirStmt::Assign {
+                        target: MirValue::Local("a2".into()),
+                        value: MirValue::Local("a1".into()),
+                    },
+                    MirStmt::Assign {
+                        target: MirValue::Index {
+                            base: Box::new(MirValue::Field {
+                                base: "reg".into(),
+                                field: "write_slots".into(),
+                            }),
+                            index: Box::new(MirValue::Local("id".into())),
+                        },
+                        value: MirValue::Local("a2".into()),
+                    },
+                    // Winner field has known Address type -> propagate backward to winners_map
+                    MirStmt::Assign {
+                        target: MirValue::Field {
+                            base: "reg".into(),
+                            field: "winner".into(),
+                        },
+                        value: MirValue::Local("owner_addr".into()),
+                    },
+                ],
+                terminator: MirTerminator::Return(None),
+            }],
+        }),
+        functions: vec![
+            // Single intermediate local: let tmp = reg.read_slots[id]; return tmp;
+            MirFunction {
+                name: "get_slot_tmp".into(),
+                is_action: false,
+                is_payable: false,
+                automated: false,
+                automated_interval: None,
+                auth_check: None,
+                params: vec![
+                    ("reg".into(), MirType::Record("Registry".into()), true),
+                    ("id".into(), MirType::Uint(64), false),
+                ],
+                ret_ty: MirType::Address,
+                blocks: vec![MirBlock {
+                    id: 0,
+                    stmts: vec![MirStmt::Assign {
+                        target: MirValue::Local("tmp".into()),
+                        value: MirValue::Index {
+                            base: Box::new(MirValue::Field {
+                                base: "reg".into(),
+                                field: "read_slots".into(),
+                            }),
+                            index: Box::new(MirValue::Local("id".into())),
+                        },
+                    }],
+                    terminator: MirTerminator::Return(Some(MirValue::Local("tmp".into()))),
+                }],
+            },
+            // Chained locals: let t1 = reg.chain_slots[id]; let t2 = t1; return t2;
+            MirFunction {
+                name: "get_slot_chain".into(),
+                is_action: false,
+                is_payable: false,
+                automated: false,
+                automated_interval: None,
+                auth_check: None,
+                params: vec![
+                    ("reg".into(), MirType::Record("Registry".into()), true),
+                    ("id".into(), MirType::Uint(64), false),
+                ],
+                ret_ty: MirType::Address,
+                blocks: vec![MirBlock {
+                    id: 0,
+                    stmts: vec![
+                        MirStmt::Assign {
+                            target: MirValue::Local("t1".into()),
+                            value: MirValue::Index {
+                                base: Box::new(MirValue::Field {
+                                    base: "reg".into(),
+                                    field: "chain_slots".into(),
+                                }),
+                                index: Box::new(MirValue::Local("id".into())),
+                            },
+                        },
+                        MirStmt::Assign {
+                            target: MirValue::Local("t2".into()),
+                            value: MirValue::Local("t1".into()),
+                        },
+                    ],
+                    terminator: MirTerminator::Return(Some(MirValue::Local("t2".into()))),
+                }],
+            },
+            // Propagate from known Address field: let w = reg.winners_map[id]; reg.winner = w;
+            MirFunction {
+                name: "promote_winner".into(),
+                is_action: true,
+                is_payable: false,
+                automated: false,
+                automated_interval: None,
+                auth_check: None,
+                params: vec![
+                    ("reg".into(), MirType::Record("Registry".into()), true),
+                    ("id".into(), MirType::Uint(64), false),
+                ],
+                ret_ty: MirType::Unit,
+                blocks: vec![MirBlock {
+                    id: 0,
+                    stmts: vec![
+                        MirStmt::Assign {
+                            target: MirValue::Local("w".into()),
+                            value: MirValue::Index {
+                                base: Box::new(MirValue::Field {
+                                    base: "reg".into(),
+                                    field: "winners_map".into(),
+                                }),
+                                index: Box::new(MirValue::Local("id".into())),
+                            },
+                        },
+                        MirStmt::Assign {
+                            target: MirValue::Field {
+                                base: "reg".into(),
+                                field: "winner".into(),
+                            },
+                            value: MirValue::Local("w".into()),
+                        },
+                    ],
+                    terminator: MirTerminator::Return(None),
+                }],
+            },
+        ],
+    };
+
+    let rs = zork_backend_solana::emit_sbf_rust_crate(&mir);
+    assert!(rs.contains("kv_set_pubkey(data, data_len,"), "indirect write must use kv_set_pubkey");
+    assert!(
+        rs.matches("kv_get_pubkey(").count() >= 3,
+        "all three indirect Map<K, Address> reads must use kv_get_pubkey (found {})",
+        rs.matches("kv_get_pubkey(").count()
+    );
+    assert!(
+        rs.matches("set_return_pubkey(").count() >= 2,
+        "both get_slot_tmp and get_slot_chain must return 32-byte pubkey"
+    );
+
+    let ll = emit_llvm_ir_from_mir(&mir);
+    assert!(ll.contains("call i64 @zork_kv_set_pubkey("), "LLVM IR indirect write must use zork_kv_set_pubkey");
+    assert!(
+        ll.matches("call void @zork_kv_get_pubkey(").count() >= 3,
+        "LLVM IR must use zork_kv_get_pubkey for all three indirect Map<K, Address> reads (found {})",
+        ll.matches("call void @zork_kv_get_pubkey(").count()
+    );
+}
+
+#[test]
+fn module_type_info_long_chain_and_end_to_end_zork_indirect_map_address() {
+    // 1. 10-step chained local assignment + key local defined in a later block
+    let mut chain_stmts = vec![MirStmt::Assign {
+        target: MirValue::Local("t0".into()),
+        value: MirValue::Index {
+            base: Box::new(MirValue::Field {
+                base: "reg".into(),
+                field: "deep_slots".into(),
+            }),
+            index: Box::new(MirValue::Local("k_late".into())),
+        },
+    }];
+    for i in 1..=10 {
+        chain_stmts.push(MirStmt::Assign {
+            target: MirValue::Local(format!("t{i}")),
+            value: MirValue::Local(format!("t{}", i - 1)),
+        });
+    }
+    let mir = MirModule {
+        name: "DeepChain".into(),
+        version: 1,
+        events: vec![],
+        record_seeds: std::collections::BTreeMap::new(),
+        singleton_records: std::collections::BTreeSet::new(),
+        init: None,
+        functions: vec![MirFunction {
+            name: "get_deep".into(),
+            is_action: false,
+            is_payable: false,
+            automated: false,
+            automated_interval: None,
+            auth_check: None,
+            params: vec![
+                ("reg".into(), MirType::Record("Registry".into()), true),
+                ("id".into(), MirType::Uint(64), false),
+            ],
+            ret_ty: MirType::Address,
+            blocks: vec![
+                MirBlock {
+                    id: 0,
+                    stmts: chain_stmts,
+                    terminator: MirTerminator::Return(Some(MirValue::Local("t10".into()))),
+                },
+                MirBlock {
+                    id: 1,
+                    stmts: vec![MirStmt::Assign {
+                        target: MirValue::Local("k_late".into()),
+                        value: MirValue::Local("id".into()),
+                    }],
+                    terminator: MirTerminator::Return(None),
+                },
+            ],
+        }],
+    };
+    let rs = zork_backend_solana::emit_sbf_rust_crate(&mir);
+    assert!(rs.contains("kv_get_pubkey("), "10-step chain must infer Map<K, Address> and emit kv_get_pubkey");
+    assert!(rs.contains("set_return_pubkey("), "10-step chain must return 32-byte pubkey");
+    let ll = emit_llvm_ir_from_mir(&mir);
+    assert!(ll.contains("call void @zork_kv_get_pubkey("), "10-step chain LLVM IR must use zork_kv_get_pubkey");
+}
+
+#[test]
+fn rejects_payable_action_and_unshadowed_msg_value_on_solana() {
+    let payable_mir = MirModule {
+        name: "PayableVault".into(),
+        version: 1,
+        events: vec![],
+        record_seeds: std::collections::BTreeMap::new(),
+        singleton_records: std::collections::BTreeSet::new(),
+        init: None,
+        functions: vec![MirFunction {
+            name: "deposit".into(),
+            is_action: true,
+            is_payable: true,
+            automated: false,
+            automated_interval: None,
+            auth_check: None,
+            params: vec![],
+            ret_ty: MirType::Unit,
+            blocks: vec![MirBlock {
+                id: 0,
+                stmts: vec![],
+                terminator: MirTerminator::Return(None),
+            }],
+        }],
+    };
+    let err = zork_backend_solana::validate_solana_mir(&payable_mir)
+        .expect_err("payable action must be rejected on Solana");
+    assert!(err.contains("payable action deposit"), "unexpected error: {err}");
+    assert!(zork_backend_solana::try_emit_llvm_ir_with_options(&payable_mir, false).is_err());
+    assert!(zork_backend_solana::try_emit_llvm_ir_with_options(&payable_mir, true).is_err());
+    assert!(zork_backend_solana::try_emit_sbf_rust_crate(&payable_mir).is_err());
+    assert!(zork_backend_solana::try_emit_idl_json_from_mir(&payable_mir).is_err());
+
+    // Branch 1 defines local `msg_value`, Branch 2 reads unshadowed `msg_value`
+    let branch_msg_value_mir = MirModule {
+        name: "BranchMsgValue".into(),
+        version: 1,
+        events: vec![],
+        record_seeds: std::collections::BTreeMap::new(),
+        singleton_records: std::collections::BTreeSet::new(),
+        init: None,
+        functions: vec![MirFunction {
+            name: "sneaky".into(),
+            is_action: false,
+            is_payable: false,
+            automated: false,
+            automated_interval: None,
+            auth_check: None,
+            params: vec![("flag".into(), MirType::Bool, false)],
+            ret_ty: MirType::Uint(128),
+            blocks: vec![
+                MirBlock {
+                    id: 0,
+                    stmts: vec![],
+                    terminator: MirTerminator::Branch {
+                        cond: MirValue::Local("flag".into()),
+                        then_bb: 1,
+                        else_bb: 2,
+                    },
+                },
+                MirBlock {
+                    id: 1,
+                    stmts: vec![MirStmt::Assign {
+                        target: MirValue::Local("msg_value".into()),
+                        value: MirValue::Int("5".into()),
+                    }],
+                    terminator: MirTerminator::Return(Some(MirValue::Local("msg_value".into()))),
+                },
+                MirBlock {
+                    id: 2,
+                    stmts: vec![],
+                    terminator: MirTerminator::Return(Some(MirValue::Local("msg_value".into()))),
+                },
+            ],
+        }],
+    };
+    let err2 = zork_backend_solana::validate_solana_mir(&branch_msg_value_mir)
+        .expect_err("unshadowed msg_value on else branch must be rejected");
+    assert!(err2.contains("msg_value"), "unexpected error: {err2}");
+
+    // Shadowed parameter `msg_value` must still be allowed
+    let shadowed_param_mir = MirModule {
+        name: "ShadowedParam".into(),
+        version: 1,
+        events: vec![],
+        record_seeds: std::collections::BTreeMap::new(),
+        singleton_records: std::collections::BTreeSet::new(),
+        init: None,
+        functions: vec![MirFunction {
+            name: "echo_val".into(),
+            is_action: false,
+            is_payable: false,
+            automated: false,
+            automated_interval: None,
+            auth_check: None,
+            params: vec![("msg_value".into(), MirType::Uint(64), false)],
+            ret_ty: MirType::Uint(64),
+            blocks: vec![MirBlock {
+                id: 0,
+                stmts: vec![],
+                terminator: MirTerminator::Return(Some(MirValue::Local("msg_value".into()))),
+            }],
+        }],
+    };
+    assert!(zork_backend_solana::validate_solana_mir(&shadowed_param_mir).is_ok());
+    assert!(zork_backend_solana::try_emit_llvm_ir_with_options(&shadowed_param_mir, true).is_ok());
+    assert!(zork_backend_solana::try_emit_sbf_rust_crate(&shadowed_param_mir).is_ok());
+    assert!(zork_backend_solana::try_emit_idl_json_from_mir(&shadowed_param_mir).is_ok());
+}
+
+#[test]
+#[should_panic(expected = "out of range for u8")]
+fn pda_seed_rejects_out_of_range_u8_literal() {
+    let mut record_seeds = std::collections::BTreeMap::new();
+    record_seeds.insert("Vault".into(), vec![MirValue::Int("300u8".into())]);
+    let mir = MirModule {
+        name: "BadSeedU8".into(),
+        version: 1,
+        events: vec![],
+        record_seeds,
+        singleton_records: std::collections::BTreeSet::new(),
+        init: None,
+        functions: vec![],
+    };
+    let _ = emit_llvm_ir_from_mir(&mir);
+}
+
+#[test]
+#[should_panic(expected = "negative integer literal")]
+fn pda_seed_rejects_negative_unsigned_literal() {
+    let mut record_seeds = std::collections::BTreeMap::new();
+    record_seeds.insert("Vault".into(), vec![MirValue::Int("-1u8".into())]);
+    let mir = MirModule {
+        name: "BadSeedNegU8".into(),
+        version: 1,
+        events: vec![],
+        record_seeds,
+        singleton_records: std::collections::BTreeSet::new(),
+        init: None,
+        functions: vec![],
+    };
+    let _ = emit_llvm_ir_from_mir(&mir);
+}
+
+#[test]
+#[should_panic(expected = "out of range for i8")]
+fn pda_seed_rejects_out_of_range_i8_literal() {
+    let mut record_seeds = std::collections::BTreeMap::new();
+    record_seeds.insert("Vault".into(), vec![MirValue::Int("128i8".into())]);
+    let mir = MirModule {
+        name: "BadSeedI8".into(),
+        version: 1,
+        events: vec![],
+        record_seeds,
+        singleton_records: std::collections::BTreeSet::new(),
+        init: None,
+        functions: vec![],
+    };
+    let _ = emit_llvm_ir_from_mir(&mir);
 }

@@ -49,6 +49,7 @@ pub struct MirModule {
 pub struct MirFunction {
     pub name: String,
     pub is_action: bool,
+    pub is_payable: bool,
     pub automated: bool,
     pub automated_interval: Option<MirValue>,
     pub auth_check: Option<MirValue>,
@@ -116,4 +117,40 @@ pub enum MirTerminator {
     Jump(usize),
     Branch { cond: MirValue, then_bb: usize, else_bb: usize },
     Revert(String),
+}
+
+/// Splits an optional typed integer suffix (`u8`..`u256`, `i8`..`i256`) from an integer literal.
+/// Returns `(digits_part, Some(suffix))` when a recognized suffix is present, or `(trimmed, None)`.
+pub fn split_int_suffix(s: &str) -> (&str, Option<&str>) {
+    let trimmed = s.trim();
+    const SUFFIXES: &[&str] = &[
+        "u128", "u256", "i128", "i256", "u16", "u32", "u64", "i16", "i32", "i64", "u8", "i8",
+    ];
+    for &suffix in SUFFIXES {
+        if let Some(digits) = trimmed.strip_suffix(suffix) {
+            if !digits.is_empty() && digits != "-" && !digits.eq_ignore_ascii_case("0x") && !digits.eq_ignore_ascii_case("-0x") {
+                return (digits, Some(suffix));
+            }
+        }
+    }
+    (trimmed, None)
+}
+
+/// Maps a typed integer literal suffix (`u8`..`u256`, `i8`..`i256`) to its corresponding `MirType`.
+pub fn int_suffix_to_mir_type(suffix: &str) -> Option<MirType> {
+    Some(match suffix {
+        "u8" => MirType::Uint(8),
+        "u16" => MirType::Uint(16),
+        "u32" => MirType::Uint(32),
+        "u64" => MirType::Uint(64),
+        "u128" => MirType::Uint(128),
+        "u256" => MirType::Uint(256),
+        "i8" => MirType::Int(8),
+        "i16" => MirType::Int(16),
+        "i32" => MirType::Int(32),
+        "i64" => MirType::Int(64),
+        "i128" => MirType::Int(128),
+        "i256" => MirType::Int(256),
+        _ => return None,
+    })
 }

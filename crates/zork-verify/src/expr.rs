@@ -75,9 +75,13 @@ enum Tok {
 }
 
 pub fn hex_to_decimal_string(raw: &str) -> Option<String> {
-    let hex = raw
+    let (body, suffix) = zork_ir::mir::split_int_suffix(raw);
+    if let Some(suf) = suffix {
+        zork_ir::mir::int_suffix_to_mir_type(suf)?;
+    }
+    let hex = body
         .strip_prefix("0x")
-        .or_else(|| raw.strip_prefix("0X"))?;
+        .or_else(|| body.strip_prefix("0X"))?;
     let clean: String = hex.chars().filter(|&c| c != '_').collect();
     if clean.is_empty() {
         return None;
@@ -260,10 +264,22 @@ fn tokenize(src: &str) -> Option<Vec<Tok>> {
             if b == b'0' && i + 1 < bytes.len() && (bytes[i + 1] == b'x' || bytes[i + 1] == b'X') {
                 let start = i;
                 i += 2;
+                let digits_start = i;
                 while i < bytes.len() && (bytes[i].is_ascii_hexdigit() || bytes[i] == b'_') {
                     i += 1;
                 }
-                let dec = hex_to_decimal_string(&src[start..i])?;
+                let num_end = i;
+                if i < bytes.len() && (bytes[i] == b'u' || bytes[i] == b'i') {
+                    if !src[digits_start..num_end].bytes().any(|c| c.is_ascii_hexdigit()) {
+                        return None;
+                    }
+                    let suffix_start = i;
+                    while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                        i += 1;
+                    }
+                    zork_ir::mir::int_suffix_to_mir_type(&src[suffix_start..i])?;
+                }
+                let dec = hex_to_decimal_string(&src[start..num_end])?;
                 toks.push(Tok::Int(dec));
                 continue;
             }
@@ -275,7 +291,15 @@ fn tokenize(src: &str) -> Option<Vec<Tok>> {
             if i < bytes.len() && bytes[i] == b'.' && i + 1 < bytes.len() && bytes[i + 1].is_ascii_digit() {
                 return None;
             }
-            toks.push(Tok::Int(src[start..i].replace('_', "")));
+            let num_end = i;
+            if i < bytes.len() && (bytes[i] == b'u' || bytes[i] == b'i') {
+                let suffix_start = i;
+                while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                    i += 1;
+                }
+                zork_ir::mir::int_suffix_to_mir_type(&src[suffix_start..i])?;
+            }
+            toks.push(Tok::Int(src[start..num_end].replace('_', "")));
             continue;
         }
         if b.is_ascii_alphabetic() || b == b'_' {

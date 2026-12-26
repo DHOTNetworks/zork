@@ -140,6 +140,7 @@ contract Web3Dao
     config.fee_bps <= 1000
 
   init(config: mut DaoConfig, owner: Address, guardian: Address, governance: Address, timelock: Address, quorum: u128)
+    requires owner != 0
     requires quorum > 0
     does
       config.owner = owner

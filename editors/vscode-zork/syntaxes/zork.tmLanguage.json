@@ -38,7 +38,7 @@
       "patterns": [
         {
           "name": "keyword.control.zork",
-          "match": "\\b(contract|version|upgradeable|import|interface|implements|const|role|struct|enum|singleton|entity|resource|seed|event|error|invariant|init|action|view|helper|let|mut|if|else|match|for|in|return|fail|transfer|mint|burn|create|destroy|from|to|call|and|or|not|old)\\b"
+          "match": "\\b(contract|version|upgradeable|import|interface|implements|const|role|struct|enum|singleton|entity|resource|seed|event|error|invariant|init|payable|action|view|helper|let|mut|if|else|match|for|in|return|fail|transfer|mint|burn|create|destroy|from|to|call|and|or|not|old)\\b"
         }
       ]
     },
@@ -46,7 +46,7 @@
       "patterns": [
         {
           "name": "keyword.other.clause.zork",
-          "match": "\\b(by|anyone|caller|owner|timestamp|indexed|decimals|automated|every|when|requires|ensures|does|emits)\\b"
+          "match": "\\b(by|anyone|caller|owner|timestamp|msg_value|indexed|decimals|automated|every|when|requires|ensures|does|emits)\\b"
         }
       ]
     },

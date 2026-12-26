@@ -41,47 +41,48 @@ ALT3_B32 = "0x" + "00" * 31 + "03"
 FAKE_CFG = "0x" + "ff" * 32
 
 # Exact base slot numbers verified against out/dao_suite/web3dao.yul
-SLOT_CFG_DELAY = 16
-SLOT_CFG_FEE = 17
-SLOT_CFG_SUPPLY = 18
-SLOT_CFG_MCOUNT = 19
-SLOT_CFG_PCOUNT = 20
-SLOT_CFG_PAUSED = 21
-SLOT_MEM_POWER = 22
-SLOT_MEM_ACTIVE = 23
-SLOT_PROP_VOTES = 24
-SLOT_PROP_ETA = 26
-SLOT_PROP_QUEUED = 27
-SLOT_PROP_CANCELED = 28
-SLOT_PROP_EXECUTED = 29
-SLOT_COUNCIL_THRESH = 30
-SLOT_COUNCIL_OWNERS = 31
-SLOT_TX_APPROVALS = 32
-SLOT_TX_EXECUTED = 33
-SLOT_STREAM_INTERVAL = 34
-SLOT_STREAM_LAST_PAID = 35
-SLOT_STREAM_ACTIVE = 36
-SLOT_SCHED_RELEASED = 37
-SLOT_SCHED_INTERVAL = 38
-SLOT_SCHED_LAST_CLAIMED = 39
-SLOT_SCHED_REVOKED = 40
-SLOT_DEAL_RELEASED = 41
-SLOT_DEAL_REFUNDED = 42
-SLOT_CFG_OWNER = 43
-SLOT_CFG_GUARDIAN = 44
-SLOT_CFG_GOV = 45
-SLOT_CFG_TL = 46
-SLOT_CFG_QUORUM = 47
-SLOT_CFG_PENDING = 48
-SLOT_MEM_ACCT = 49
-SLOT_MEM_DELEGATE = 50
-SLOT_TREASURY_AMT = 53
-SLOT_TREASURY_OWNER = 54
-SLOT_PROP_ID = 56
-SLOT_PROP_AMT = 59
-SLOT_DEAL_ARBITER = 75
-SLOT_GRANT_VAULT_AMT = 76
-SLOT_DEAL_AMT = 77
+# (15 distinct record/resource parameter names occupy slots 2..=16)
+SLOT_CFG_DELAY = 17
+SLOT_CFG_FEE = 18
+SLOT_CFG_SUPPLY = 19
+SLOT_CFG_MCOUNT = 20
+SLOT_CFG_PCOUNT = 21
+SLOT_CFG_PAUSED = 22
+SLOT_MEM_POWER = 23
+SLOT_MEM_ACTIVE = 24
+SLOT_PROP_VOTES = 25
+SLOT_PROP_ETA = 27
+SLOT_PROP_QUEUED = 28
+SLOT_PROP_CANCELED = 29
+SLOT_PROP_EXECUTED = 30
+SLOT_COUNCIL_THRESH = 31
+SLOT_COUNCIL_OWNERS = 32
+SLOT_TX_APPROVALS = 33
+SLOT_TX_EXECUTED = 34
+SLOT_STREAM_INTERVAL = 35
+SLOT_STREAM_LAST_PAID = 36
+SLOT_STREAM_ACTIVE = 37
+SLOT_SCHED_RELEASED = 38
+SLOT_SCHED_INTERVAL = 39
+SLOT_SCHED_LAST_CLAIMED = 40
+SLOT_SCHED_REVOKED = 41
+SLOT_DEAL_RELEASED = 42
+SLOT_DEAL_REFUNDED = 43
+SLOT_CFG_OWNER = 44
+SLOT_CFG_GUARDIAN = 45
+SLOT_CFG_GOV = 46
+SLOT_CFG_TL = 47
+SLOT_CFG_QUORUM = 48
+SLOT_CFG_PENDING = 49
+SLOT_MEM_ACCT = 50
+SLOT_MEM_DELEGATE = 51
+SLOT_TREASURY_AMT = 54
+SLOT_TREASURY_OWNER = 55
+SLOT_PROP_ID = 57
+SLOT_PROP_AMT = 60
+SLOT_DEAL_ARBITER = 76
+SLOT_GRANT_VAULT_AMT = 77
+SLOT_DEAL_AMT = 78
 
 
 def run(cmd, check=True):
@@ -401,10 +402,68 @@ def run_suite(label, bytecode_hex):
 
     # 12. Chainlink upkeep parity (checkUpkeep + performUpkeep) & malformed calldata
     ok_chk, chk_out = call_raw(addr, "0x6e04ff0d" + "00" * 32)
-    record("FUNC", "checkUpkeep(bytes) returns 1", ok_chk and chk_out.endswith("1"), f"out={chk_out}")
+    # Chainlink checkUpkeep(bytes) returns ABI-encoded (bool upkeepNeeded, bytes performData) = 4 words (128 bytes) with offset 0x40
+    chk_hex = chk_out[2:] if chk_out.startswith("0x") else chk_out
+    chk_valid_abi = (
+        ok_chk
+        and len(chk_hex) == 256
+        and int(chk_hex[0:64], 16) in (0, 1)
+        and int(chk_hex[64:128], 16) == 0x40
+    )
+    record("FUNC", "checkUpkeep(bytes) returns valid (bool,bytes) ABI", chk_valid_abi, f"len={len(chk_hex)} word1={chk_hex[64:128] if len(chk_hex)>=128 else ''}")
+    # checkUpkeep(bytes checkData) malformed ABI must revert (overflowing offset / length)
+    ok_cd_ovf, _ = call_raw(addr, "0x6e04ff0d" + ("ff" * 32) + ("00" * 32))
+    record("AUTH", "checkUpkeep rejects overflowing checkData offset", not ok_cd_ovf, f"reverted={not ok_cd_ovf}")
+    ok_cd_len, _ = call_raw(addr, "0x6e04ff0d" + f"{32:064x}" + ("ff" * 32))
+    record("AUTH", "checkUpkeep rejects overflowing checkData length", not ok_cd_len, f"reverted={not ok_cd_len}")
+    # checkUpkeep(bytes checkData) with valid 32-byte payload succeeds and returns valid ABI
+    valid_cd = f"{32:064x}{32:064x}{'ab' * 32}"
+    ok_cd_ok, cd_out = call_raw(addr, "0x6e04ff0d" + valid_cd)
+    cd_hex = cd_out[2:] if cd_out.startswith("0x") else cd_out
+    cd_valid = (
+        ok_cd_ok
+        and len(cd_hex) >= 256
+        and int(cd_hex[0:64], 16) in (0, 1)
+        and int(cd_hex[64:128], 16) == 0x40
+    )
+    record("FUNC", "checkUpkeep forwards checkData cleanly", cd_valid, f"len={len(cd_hex)} needed={int(cd_hex[0:64],16) if len(cd_hex)>=64 else -1}")
     sel_perf = run([CAST, "sig", "performUpkeep(bytes)"]).stdout.strip()
-    ok_perf, _, _ = send_raw_tx(addr, sel_perf + "00" * 32, ATTACKER[1])
-    record("BUGFIX", "performUpkeep(bytes) succeeds", ok_perf, f"ok={ok_perf}")
+    sel_pause = run([CAST, "sig", "pause(bytes32)"]).stdout.strip()[2:]
+    # Negative paths for performUpkeep(bytes):
+    # a) non-zero msg.value must revert
+    valid_empty_bytes = f"{32:064x}{4:064x}{sel_pause}{'00'*28}"
+    ok_val, _, _ = send_raw_tx(addr, sel_perf + valid_empty_bytes, ATTACKER[1], value_wei=1)
+    record("AUTH", "performUpkeep rejects non-zero msg.value", not ok_val, f"reverted={not ok_val}")
+    # b) non-automated selector must revert
+    ok_nonsel, _, _ = send_raw_tx(addr, sel_perf + valid_empty_bytes, ATTACKER[1])
+    record("AUTH", "performUpkeep rejects non-automated selector", not ok_nonsel, f"reverted={not ok_nonsel}")
+    # c) truncated / overflowing bytes offset or length must revert
+    ok_rel_ovf, _, _ = send_raw_tx(addr, sel_perf + ("ff" * 32) + ("00" * 32), ATTACKER[1])
+    record("AUTH", "performUpkeep rejects overflowing bytes offset", not ok_rel_ovf, f"reverted={not ok_rel_ovf}")
+    ok_rel_oob, _, _ = send_raw_tx(addr, sel_perf + f"{128:064x}" + ("00" * 32), ATTACKER[1])
+    record("AUTH", "performUpkeep rejects out-of-bounds bytes offset", not ok_rel_oob, f"reverted={not ok_rel_oob}")
+    ok_len_short, _, _ = send_raw_tx(addr, sel_perf + f"{32:064x}{3:064x}{'00'*32}", ATTACKER[1])
+    record("AUTH", "performUpkeep rejects bytes len < 4", not ok_len_short, f"reverted={not ok_len_short}")
+    ok_len_ovf, _, _ = send_raw_tx(addr, sel_perf + f"{32:064x}" + ("ff" * 32) + ("00" * 32), ATTACKER[1])
+    record("AUTH", "performUpkeep rejects overflowing bytes length", not ok_len_ovf, f"reverted={not ok_len_ovf}")
+    ok_len_oob, _, _ = send_raw_tx(addr, sel_perf + f"{32:064x}{100:064x}{'00'*32}", ATTACKER[1])
+    record("AUTH", "performUpkeep rejects out-of-bounds bytes length", not ok_len_oob, f"reverted={not ok_len_oob}")
+    ok_perf_short, _, _ = send_raw_tx(addr, sel_perf + "00" * 16, ATTACKER[1])
+    record("AUTH", "performUpkeep rejects short calldata (<68 bytes)", not ok_perf_short, f"reverted={not ok_perf_short}")
+    ok_perf_zero, _, _ = send_raw_tx(addr, sel_perf + "00" * 32, ATTACKER[1])
+    record("AUTH", "performUpkeep rejects empty/zero bytes payload", not ok_perf_zero, f"reverted={not ok_perf_zero}")
+    # d) Valid automated selector (run_payroll(bytes32,bytes32,bytes32,bytes32)) executes via self-delegatecall
+    # Note: ALT_B32 stream was created above & time warped +3700s (>= 3600s interval), so this MUST succeed!
+    sel_run_pay = run([CAST, "sig", "run_payroll(bytes32,bytes32,bytes32,bytes32)"]).stdout.strip()[2:]
+    pay_calldata_inner = sel_run_pay + enc_args("f(bytes32,bytes32,bytes32,bytes32)", DUMMY_B32, ALT_B32, DUMMY_B32, ALT_B32)[2:]
+    inner_len = len(pay_calldata_inner) // 2
+    padded_inner = pay_calldata_inner.ljust(((inner_len + 31) // 32) * 64, "0")
+    ok_perf_valid, _, _ = send_raw_tx(
+        addr,
+        sel_perf + f"{32:064x}{inner_len:064x}{padded_inner}",
+        ATTACKER[1],
+    )
+    record("BUGFIX", "performUpkeep(bytes) executes run_payroll via delegatecall", ok_perf_valid, f"ok={ok_perf_valid}")
     ok_bad, _ = call_raw(addr, "0xdeadbeef")
     record("AUTH", "unknown selector reverts", not ok_bad, f"reverted={not ok_bad}")
     ok_short, _ = call_raw(addr, "0x12")
@@ -467,7 +526,52 @@ def main():
                 sub_ok += 1
             print(f"  [{'PASS' if passed else 'FAIL':4s}] {name:14s} | native={n_addr} yul={y_addr} revert_bad_sel={not bad_n and not bad_y}")
         print(f"\n  SUMMARY (Standalone Sub-Modules): {sub_ok}/{len(submodules)} deployed & verified on Anvil")
-        if sub_ok != len(submodules) or all_vulns > 0:
+
+        # Live Anvil INT256_MIN % -1 negative test (native .bin + solc Yul, Shanghai & Cancun)
+        print("\n" + "=" * 78)
+        print("SUITE: Live Anvil INT256_MIN % -1 Signed Modulo Overflow Check")
+        print("=" * 78)
+        import tempfile
+        import shutil
+        mod_tmp = tempfile.mkdtemp(prefix="zork_smod_test_")
+        smod_ok = 0
+        smod_total = 0
+        try:
+            zork_src = Path(mod_tmp) / "smod_check.zork"
+            zork_src.write_text(
+                "contract SmodCheck\n"
+                "  version 1\n"
+                "  entity State\n"
+                "    last: i256 = 0\n"
+                "  init(s: mut State)\n"
+                "    does\n"
+                "      s.last = 0\n"
+                "  action do_mod(s: mut State, a: i256, b: i256)\n"
+                "    by anyone\n"
+                "    does\n"
+                "      s.last = a % b\n"
+            )
+            zorkc_bin = ROOT / "target/debug/zorkc"
+            for evm_ver in ("shanghai", "cancun"):
+                out_d = Path(mod_tmp) / evm_ver
+                run([str(zorkc_bin), "build", str(zork_src), "--target", "evm", "--evm-version", evm_ver, "-o", str(out_d)])
+                native_bc = (out_d / "smodcheck.bin").read_text().strip()
+                yul_bc = compile_yul_bin(out_d / "smodcheck.yul")
+                for kind, bc in ((f"native {evm_ver}", native_bc), (f"yul {evm_ver}", yul_bc)):
+                    ctor = enc_args("f(bytes32)", DUMMY_B32)
+                    c_addr, _ = deploy_raw(bc, ctor, DEPLOYER[1])
+                    int256_min = -(1 << 255)
+                    ok_neg, _, _ = send_tx(c_addr, "do_mod(bytes32,int256,int256)", [DUMMY_B32, int256_min, -1], ATTACKER[1])
+                    ok_pos, _, _ = send_tx(c_addr, "do_mod(bytes32,int256,int256)", [DUMMY_B32, -7, 3], ATTACKER[1])
+                    smod_total += 1
+                    passed = bool(c_addr) and (not ok_neg) and ok_pos
+                    if passed:
+                        smod_ok += 1
+                    print(f"  [{'PASS' if passed else 'FAIL':4s}] {kind:16s} | INT256_MIN%-1 reverted={not ok_neg}, -7%3 ok={ok_pos}")
+        finally:
+            shutil.rmtree(mod_tmp, ignore_errors=True)
+        print(f"\n  SUMMARY (INT256_MIN % -1): {smod_ok}/{smod_total} passed")
+        if sub_ok != len(submodules) or smod_ok != smod_total or all_vulns > 0:
             sys.exit(1)
     finally:
         anvil_proc.terminate()

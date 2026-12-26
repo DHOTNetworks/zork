@@ -152,6 +152,7 @@ pub struct InitDecl {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ActionDecl {
     pub name: String,
+    pub is_payable: bool,
     pub params: Vec<Param>,
     pub ret_ty: Option<TypeExpr>,
     pub by: Option<AuthClause>,

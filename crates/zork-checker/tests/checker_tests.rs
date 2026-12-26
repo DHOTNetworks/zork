@@ -992,3 +992,82 @@ contract GoodSingleton
     assert!(mir.singleton_records.contains("Config"));
     assert!(!mir.singleton_records.contains("Vault"));
 }
+
+#[test]
+fn checks_and_lowers_typed_integer_suffixes_in_seeds_and_exprs() {
+    let src = r#"
+contract SuffixedSeeds
+  const MAX_STEPS: u64 = 4u64
+
+  entity TypedVault
+    seed ["vault", 1u8, 2u16, 3u32, 4u64, 5u128, 6u256]
+    val: u64 = 0u64
+    delta: i32 = -5i32
+
+  init(v: mut TypedVault)
+    does
+      v.val = 42u64
+      v.delta = -5i32
+
+  action bump(v: mut TypedVault)
+    by anyone
+    does
+      for i in 4u64
+        v.val = v.val + 1u64
+"#;
+    let prog = parse_source(src).expect("parse ok");
+    check_program(&prog).expect("check ok");
+    let mir = zork_checker::lower_mir::lower_contract_to_mir(&prog.contracts[0]);
+    let seeds = mir.record_seeds.get("TypedVault").expect("TypedVault seeds must exist");
+    use zork_ir::mir::MirValue;
+    assert_eq!(
+        seeds,
+        &vec![
+            MirValue::Str("vault".into()),
+            MirValue::Int("1u8".into()),
+            MirValue::Int("2u16".into()),
+            MirValue::Int("3u32".into()),
+            MirValue::Int("4u64".into()),
+            MirValue::Int("5u128".into()),
+            MirValue::Int("6u256".into()),
+        ]
+    );
+}
+
+#[test]
+fn rejects_out_of_range_typed_integer_literals_e0221() {
+    let invalid_cases = [
+        ("300u8", "u8"),
+        ("0x100u8", "u8"),
+        ("-1u8", "u8"),
+        ("70000u16", "u16"),
+        ("128i8", "i8"),
+        ("-129i8", "i8"),
+    ];
+    for (lit, suffix) in invalid_cases {
+        let src = format!(
+            "contract Oob\n  action f() -> {suffix}\n    by anyone\n    does\n      let x = {lit}\n      return x\n"
+        );
+        let prog = parse_source(&src).unwrap_or_else(|e| panic!("parse failed for {lit}: {e:?}"));
+        let errs = check_program(&prog).expect_err(&format!("expected E0221 for {lit}"));
+        assert!(
+            errs.iter().any(|d| d.code == "E0221"),
+            "expected E0221 for {lit}, got: {errs:?}"
+        );
+    }
+
+    // Valid boundary literals must pass
+    let valid_src = r#"
+contract ValidBounds
+  const U8_MAX: u8 = 255u8
+  const U8_HEX: u8 = 0xffu8
+  const I8_MAX: i8 = 127i8
+  const I8_MIN: i8 = -128i8
+  const I8_MIN_HEX: i8 = -0x80i8
+  const U16_MAX: u16 = 65535u16
+  const U8_ZERO: u8 = 0u8
+  const U256_MAX: u256 = 0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffu256
+"#;
+    let prog = parse_source(valid_src).expect("valid bounds should parse");
+    check_program(&prog).expect("valid bounds should pass checker");
+}

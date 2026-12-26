@@ -88,7 +88,10 @@ def compact_u16(n: int) -> bytes:
         out.append(elem | 0x80)
 
 
-def u128_le(v: int) -> bytes:
+def u128_le(v: int | bytes) -> bytes:
+    if isinstance(v, (bytes, bytearray)):
+        assert len(v) == 32, f"expected 32-byte pubkey, got {len(v)}"
+        return bytes(v)
     return v.to_bytes(16, "little", signed=False)
 
 
@@ -107,7 +110,7 @@ def hash_pubkey_128(pk: bytes) -> int:
     return ((hi << 64) | lo) | 1
 
 
-def encode_ix(disc: int, *args: int) -> bytes:
+def encode_ix(disc: int, *args: int | bytes) -> bytes:
     buf = bytearray([disc])
     for a in args:
         buf.extend(u128_le(a))
@@ -447,13 +450,13 @@ int main(void) {
     rc = call_ep(state, sizeof(state), 1, 0, admin, prog, ix, 1, prog, &ab);
     if (rc != 7 || ab) { fprintf(stderr, "readonly expected 7 got %llu ab=%d\n", (unsigned long long)rc, ab); return 1; }
 
-    // 6. Action before init -> 18 (mint disc 0)
+    // 6. Action before init -> 18 (mint disc 0: 1 + 16 + 16 + 32 + 16 = 81)
     ix[0] = 0;
     put_u128(ix + 1, 1);
     put_u128(ix + 17, 2);
-    put_u128(ix + 33, hash_pk(attacker));
-    put_u128(ix + 49, 100);
-    rc = call_ep(state, sizeof(state), 1, 1, admin, prog, ix, 65, prog, &ab);
+    memcpy(ix + 33, attacker, 32);
+    put_u128(ix + 65, 100);
+    rc = call_ep(state, sizeof(state), 1, 1, admin, prog, ix, 81, prog, &ab);
     if (rc != 18 || ab) { fprintf(stderr, "uninit expected 18 got %llu ab=%d\n", (unsigned long long)rc, ab); return 1; }
 
     // 7. Init with truncated ix_data -> 9
@@ -461,56 +464,56 @@ int main(void) {
     rc = call_ep(state, sizeof(state), 1, 1, admin, prog, ix, 17, prog, &ab);
     if (rc != 9 || ab) { fprintf(stderr, "trunc init expected 9 got %llu ab=%d\n", (unsigned long long)rc, ab); return 1; }
 
-    // 8. Init with zero Address -> 17
+    // 8. Init with zero Address -> 17 (init disc 10: 1 + 16 + 32 + 16 = 65)
     ix[0] = 10;
     put_u128(ix + 1, 1);
-    put_u128(ix + 17, 0);
-    put_u128(ix + 33, 1000);
-    rc = call_ep(state, sizeof(state), 1, 1, admin, prog, ix, 49, prog, &ab);
+    memset(ix + 17, 0, 32);
+    put_u128(ix + 49, 1000);
+    rc = call_ep(state, sizeof(state), 1, 1, admin, prog, ix, 65, prog, &ab);
     if (rc != 17 || ab) { fprintf(stderr, "zero addr init expected 17 got %llu ab=%d\n", (unsigned long long)rc, ab); return 1; }
 
     // 9. Init with missing signer -> 13
     ix[0] = 10;
     put_u128(ix + 1, 1);
-    put_u128(ix + 17, hash_pk(admin));
-    put_u128(ix + 33, 1000);
-    rc = call_ep(state, sizeof(state), 0, 1, admin, prog, ix, 49, prog, &ab);
+    memcpy(ix + 17, admin, 32);
+    put_u128(ix + 49, 1000);
+    rc = call_ep(state, sizeof(state), 0, 1, admin, prog, ix, 65, prog, &ab);
     if (rc != 13 || ab) { fprintf(stderr, "nosig init expected 13 got %llu ab=%d\n", (unsigned long long)rc, ab); return 1; }
 
     // 10. Valid init -> 0
-    rc = call_ep(state, sizeof(state), 1, 1, admin, prog, ix, 49, prog, &ab);
+    rc = call_ep(state, sizeof(state), 1, 1, admin, prog, ix, 65, prog, &ab);
     if (rc != 0 || ab) { fprintf(stderr, "valid init expected 0 got %llu ab=%d\n", (unsigned long long)rc, ab); return 1; }
 
     // 11. Double init -> 5
-    rc = call_ep(state, sizeof(state), 1, 1, admin, prog, ix, 49, prog, &ab);
+    rc = call_ep(state, sizeof(state), 1, 1, admin, prog, ix, 65, prog, &ab);
     if (rc != 5 || ab) { fprintf(stderr, "double init expected 5 got %llu ab=%d\n", (unsigned long long)rc, ab); return 1; }
 
     // 12. Unauthorized mint -> 13
     ix[0] = 0;
     put_u128(ix + 1, 1);
     put_u128(ix + 17, 2);
-    put_u128(ix + 33, hash_pk(attacker));
-    put_u128(ix + 49, 100);
-    rc = call_ep(state, sizeof(state), 1, 1, attacker, prog, ix, 65, prog, &ab);
+    memcpy(ix + 33, attacker, 32);
+    put_u128(ix + 65, 100);
+    rc = call_ep(state, sizeof(state), 1, 1, attacker, prog, ix, 81, prog, &ab);
     if (rc != 13 || ab) { fprintf(stderr, "unauth mint expected 13 got %llu ab=%d\n", (unsigned long long)rc, ab); return 1; }
 
     // 13. Valid mint 400 -> 0
-    put_u128(ix + 49, 400);
-    rc = call_ep(state, sizeof(state), 1, 1, admin, prog, ix, 65, prog, &ab);
+    put_u128(ix + 65, 400);
+    rc = call_ep(state, sizeof(state), 1, 1, admin, prog, ix, 81, prog, &ab);
     if (rc != 0 || ab) { fprintf(stderr, "valid mint expected 0 got %llu ab=%d\n", (unsigned long long)rc, ab); return 1; }
 
     // 14. Over-cap mint 601 -> 10 (requires fail)
-    put_u128(ix + 49, 601);
-    rc = call_ep(state, sizeof(state), 1, 1, admin, prog, ix, 65, prog, &ab);
+    put_u128(ix + 65, 601);
+    rc = call_ep(state, sizeof(state), 1, 1, admin, prog, ix, 81, prog, &ab);
     if (rc != 10 || ab) { fprintf(stderr, "overcap mint expected 10 got %llu ab=%d\n", (unsigned long long)rc, ab); return 1; }
 
     // 15. Tiny 32B KV account exhaustion -> 4 or abort
     memset(tiny, 0, sizeof(tiny));
     ix[0] = 10;
     put_u128(ix + 1, 1);
-    put_u128(ix + 17, hash_pk(admin));
-    put_u128(ix + 33, 1000);
-    rc = call_ep(tiny, sizeof(tiny), 1, 1, admin, prog, ix, 49, prog, &ab);
+    memcpy(ix + 17, admin, 32);
+    put_u128(ix + 49, 1000);
+    rc = call_ep(tiny, sizeof(tiny), 1, 1, admin, prog, ix, 65, prog, &ab);
     if (!(rc == 4 || ab)) { fprintf(stderr, "tiny kv expected 4 or abort got %llu ab=%d\n", (unsigned long long)rc, ab); return 1; }
 
     printf("HOST_HARNESS_PASS: 15/15 adversarial & functional checks passed on ProdToken .ll\n");
@@ -531,8 +534,10 @@ def run_host_harness(ll_path, work_dir):
     print(f"[PASS] {out.strip()}")
 
 
-def deploy_so(so_path, keypair_path):
+def deploy_so(so_path, keypair_path, program_id_kp=None):
     cmd = [SOLANA_CLI, "program", "deploy", so_path, "--url", RPC_URL, "--keypair", keypair_path, "--output", "json"]
+    if program_id_kp is not None:
+        cmd.extend(["--program-id", program_id_kp])
     res = subprocess.check_output(cmd, text=True)
     return b58decode(json.loads(res)["programId"])
 
@@ -544,9 +549,9 @@ def test_prod_token_live(label, prog_pk, discs, payer_sk, admin_sk, user_sk, use
     admin_pk = pubkey_bytes(admin_sk)
     user_pk = pubkey_bytes(user_sk)
     user2_pk = pubkey_bytes(user2_sk)
-    admin_h = hash_pubkey_128(admin_pk)
-    user_h = hash_pubkey_128(user_pk)
-    user2_h = hash_pubkey_128(user2_pk)
+    admin_h = admin_pk
+    user_h = user_pk
+    user2_h = user2_pk
 
     # Action before init -> Custom(18)
     ok, code, _, _ = build_and_send_tx(
@@ -559,7 +564,7 @@ def test_prod_token_live(label, prog_pk, discs, payer_sk, admin_sk, user_sk, use
     # Init zero Address -> Custom(17)
     ok, code, _, _ = build_and_send_tx(
         [payer_sk, admin_sk],
-        [(prog_pk, [(state_pk, False, True), (admin_pk, True, False)], encode_ix(10, 1, 0, 1000))],
+        [(prog_pk, [(state_pk, False, True), (admin_pk, True, False)], encode_ix(10, 1, b"\x00" * 32, 1000))],
         fee_payer=payer_sk,
     )
     assert not ok and code == 17, f"{label}: zero addr expected 17 got {ok}/{code}"
@@ -729,7 +734,7 @@ def test_prod_vault_live(label, prog_pk, discs, payer_sk, admin_sk, user_sk):
     state_pk = pubkey_bytes(state_sk)
     admin_pk = pubkey_bytes(admin_sk)
     user_pk = pubkey_bytes(user_sk)
-    admin_h = hash_pubkey_128(admin_pk)
+    admin_h = admin_pk
 
     # Bad init (fee_bps > 1000) -> Custom(10)
     ok, code, _, _ = build_and_send_tx(
@@ -821,7 +826,7 @@ def test_prod_vault_live(label, prog_pk, discs, payer_sk, admin_sk, user_sk):
     assert ok, f"{label}: unpause failed: {code} {logs}"
 
     # Funded TokenBalance flow: unauth mint -> 13, admin mint 2000 -> deposit 1000 (fee=20, net=980) -> withdraw 480
-    user_h = hash_pubkey_128(user_pk)
+    user_h = user_pk
     ok, code, _, _ = build_and_send_tx(
         [payer_sk, user_sk],
         [(prog_pk, pad_metas(state_pk, user_sk, 2), encode_ix(discs["mint_tokens"], 1, 3, user_h, 2000))],
@@ -870,9 +875,9 @@ def test_prod_escrow_live(label, prog_pk, discs, payer_sk, admin_sk, user_sk, ar
     admin_pk = pubkey_bytes(admin_sk)
     user_pk = pubkey_bytes(user_sk)
     arbiter_pk = pubkey_bytes(arbiter_sk)
-    admin_h = hash_pubkey_128(admin_pk)
-    user_h = hash_pubkey_128(user_pk)
-    arbiter_h = hash_pubkey_128(arbiter_pk)
+    admin_h = admin_pk
+    user_h = user_pk
+    arbiter_h = arbiter_pk
     now = get_cluster_unix_ts()
     deadline = now + 3600
 
@@ -887,7 +892,7 @@ def test_prod_escrow_live(label, prog_pk, discs, payer_sk, admin_sk, user_sk, ar
     # Zero buyer address -> Custom(17)
     ok, code, _, _ = build_and_send_tx(
         [payer_sk, admin_sk],
-        [(prog_pk, [(state_pk, False, True), (admin_pk, True, False)], encode_ix(discs["init"], 1, 0, user_h, arbiter_h, 1000, deadline))],
+        [(prog_pk, [(state_pk, False, True), (admin_pk, True, False)], encode_ix(discs["init"], 1, b"\x00" * 32, user_h, arbiter_h, 1000, deadline))],
         fee_payer=payer_sk,
     )
     assert not ok and code == 17, f"{label}: zero addr init expected 17 got {ok}/{code}"
@@ -1020,9 +1025,9 @@ def test_prod_multisig_live(label, prog_pk, discs, payer_sk, admin_sk, user_sk, 
     admin_pk = pubkey_bytes(admin_sk)
     user_pk = pubkey_bytes(user_sk)
     user2_pk = pubkey_bytes(user2_sk)
-    admin_h = hash_pubkey_128(admin_pk)
-    user_h = hash_pubkey_128(user_pk)
-    user2_h = hash_pubkey_128(user2_pk)
+    admin_h = admin_pk
+    user_h = user_pk
+    user2_h = user2_pk
 
     # Bad init (threshold > owner_count) -> Custom(10)
     ok, code, _, _ = build_and_send_tx(
@@ -1189,7 +1194,7 @@ def test_prod_amm_live(label, prog_pk, discs, payer_sk, admin_sk, user_sk):
     state_pk = pubkey_bytes(state_sk)
     admin_pk = pubkey_bytes(admin_sk)
     user_pk = pubkey_bytes(user_sk)
-    admin_h = hash_pubkey_128(admin_pk)
+    admin_h = admin_pk
 
     # Bad init (fee_bps > 500) -> Custom(10)
     ok, code, _, _ = build_and_send_tx(
@@ -1265,7 +1270,7 @@ def test_prod_amm_live(label, prog_pk, discs, payer_sk, admin_sk, user_sk):
     assert not ok and code == 10, f"{label}: unfunded add_liquidity expected 10 got {ok}/{code}"
 
     # Funded AMM flow: unauth mint -> 13, admin mint A/B -> add_liquidity -> quote -> swap_a_for_b -> swap_b_for_a -> remove_liquidity
-    user_h = hash_pubkey_128(user_pk)
+    user_h = user_pk
     ok, code, _, _ = build_and_send_tx(
         [payer_sk, user_sk],
         [(prog_pk, pad_metas(state_pk, user_sk, 2), encode_ix(discs["mint_tokens"], 1, 2, user_h, 2000))],
@@ -1321,14 +1326,23 @@ def test_prod_amm_live(label, prog_pk, discs, payer_sk, admin_sk, user_sk):
     print(f"[PASS] Live solana-test-validator {label}: 18/18 multi-action, funded transfer & min_accounts checks passed")
 
 
-def test_all_features_live(label, prog_pk, discs, payer_sk, admin_sk, user_sk):
-    state_sk = SigningKey.generate()
-    create_program_account(payer_sk, state_sk, prog_pk, 16384)
-    state_pk = pubkey_bytes(state_sk)
+def test_all_features_live(label, prog_pk, discs, payer_sk, admin_sk, user_sk, pda_state_pk):
+    bogus_sk = SigningKey.generate()
+    create_program_account(payer_sk, bogus_sk, prog_pk, 16384)
+    bogus_pk = pubkey_bytes(bogus_sk)
+    state_pk = pda_state_pk
     admin_pk = pubkey_bytes(admin_sk)
     user_pk = pubkey_bytes(user_sk)
-    admin_h = hash_pubkey_128(admin_pk)
-    user_h = hash_pubkey_128(user_pk)
+    admin_h = admin_pk
+    user_h = user_pk
+
+    # Bogus non-PDA account MUST be rejected with Custom(19) (Config seed ["config", admin])
+    ok_bad, code_bad, _, _ = build_and_send_tx(
+        [payer_sk, admin_sk],
+        [(prog_pk, [(bogus_pk, False, True), (admin_pk, True, False)], encode_ix(discs["init"], 1, admin_h, user_h, 1000))],
+        fee_payer=payer_sk,
+    )
+    assert not ok_bad and code_bad == 19, f"{label}: expected Custom(19) on bogus Config PDA, got ok={ok_bad} code={code_bad}"
 
     # Init(config=1, admin, keeper=user, limit=1000) -> 0
     ok, code, _, logs = build_and_send_tx(
@@ -1495,6 +1509,30 @@ def main():
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )
+        import importlib.util
+        _cpi_spec = importlib.util.spec_from_file_location("cpi_helpers", os.path.join(ROOT, "examples", "solana_cpi", "test_live_cpi.py"))
+        _cpi = importlib.util.module_from_spec(_cpi_spec)
+        _cpi_spec.loader.exec_module(_cpi)
+
+        admin_sk = SigningKey.generate()
+        user_sk = SigningKey.generate()
+        admin_h = pubkey_bytes(admin_sk)
+        af_ll_kp = os.path.join(work_dir, "af_ll_prog.json")
+        af_rs_kp = os.path.join(work_dir, "af_rs_prog.json")
+        for kp in (af_ll_kp, af_rs_kp):
+            subprocess.check_call(
+                [SOLANA_KEYGEN, "new", "--no-bip39-passphrase", "--force", "-o", kp],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+        af_ll_pid = pubkey_bytes(load_keypair_sk(af_ll_kp))
+        af_rs_pid = pubkey_bytes(load_keypair_sk(af_rs_kp))
+        af_ll_pda, _ = _cpi.find_program_address([b"config", admin_h], af_ll_pid)
+        af_rs_pda, _ = _cpi.find_program_address([b"config", admin_h], af_rs_pid)
+        af_ll_pda_json = os.path.join(work_dir, "af_ll_pda.json")
+        af_rs_pda_json = os.path.join(work_dir, "af_rs_pda.json")
+        _cpi.write_pda_account_json(af_ll_pda_json, af_ll_pda, af_ll_pid, space=16384)
+        _cpi.write_pda_account_json(af_rs_pda_json, af_rs_pda, af_rs_pid, space=16384)
+
         validator = subprocess.Popen(
             [
                 SOLANA_VALIDATOR,
@@ -1502,6 +1540,8 @@ def main():
                 "--ledger", ledger_dir,
                 "--rpc-port", str(RPC_PORT),
                 "--faucet-port", str(FAUCET_PORT),
+                "--account", b58encode(af_ll_pda), af_ll_pda_json,
+                "--account", b58encode(af_rs_pda), af_rs_pda_json,
                 "--quiet",
             ],
             stdout=subprocess.DEVNULL,
@@ -1520,20 +1560,19 @@ def main():
         payer_b58 = b58encode(pubkey_bytes(payer_sk))
         subprocess.check_call([SOLANA_CLI, "airdrop", "100", payer_b58, "--url", RPC_URL], stdout=subprocess.DEVNULL)
 
-        admin_sk = SigningKey.generate()
-        user_sk = SigningKey.generate()
-
         # Deploy ALL 7 standalone .ll SBPF v3 .so programs to Agave 4.4.2 validator
         ll_pids = {}
         for name, _, _ in targets:
-            pid_ll = deploy_so(ll_sos[name], payer_kp)
+            pid_kp = af_ll_kp if name == "all_features" else None
+            pid_ll = deploy_so(ll_sos[name], payer_kp, program_id_kp=pid_kp)
             ll_pids[name] = pid_ll
             print(f"[PASS] Deployed {name} (.ll SBPF v3): {b58encode(pid_ll)}")
 
         # Deploy conformance & dao .rs SBF .so to verify Agave 4.4.2 SBPF v3 loader acceptance
         rs_pids = {}
         for name in ("all_features", "dao"):
-            pid_rs = deploy_so(rs_sos[name], payer_kp)
+            pid_kp = af_rs_kp if name == "all_features" else None
+            pid_rs = deploy_so(rs_sos[name], payer_kp, program_id_kp=pid_kp)
             rs_pids[name] = pid_rs
             print(f"[PASS] Deployed {name} (.rs SBPF v3): {b58encode(pid_rs)}")
 
@@ -1541,8 +1580,8 @@ def main():
 
         # Live funded-resource, Clock Custom(16), destroy & dict/array execution on all_features (.ll AND .rs)
         af_discs = load_idl_discs(os.path.join(work_dir, "all_features", f"{stem_of['all_features']}.idl.json"))
-        test_all_features_live("all_features (.ll .so)", ll_pids["all_features"], af_discs, payer_sk, admin_sk, user_sk)
-        test_all_features_live("all_features (.rs .so)", rs_pids["all_features"], af_discs, payer_sk, admin_sk, user_sk)
+        test_all_features_live("all_features (.ll .so)", ll_pids["all_features"], af_discs, payer_sk, admin_sk, user_sk, af_ll_pda)
+        test_all_features_live("all_features (.rs .so)", rs_pids["all_features"], af_discs, payer_sk, admin_sk, user_sk, af_rs_pda)
 
         # Full live functional & adversarial execution on ProdToken (.ll SBPF v3 & .rs SBPF v3)
         tok_discs = load_idl_discs(os.path.join(work_dir, "prod_token", f"{stem_of['prod_token']}.idl.json"))

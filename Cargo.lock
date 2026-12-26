@@ -101,21 +101,21 @@ dependencies = [
 
 [[package]]
 name = "zork-backend-evm"
-version = "0.4.1"
+version = "0.4.5"
 dependencies = [
  "zork-ir",
 ]
 
 [[package]]
 name = "zork-backend-solana"
-version = "0.4.1"
+version = "0.4.5"
 dependencies = [
  "zork-ir",
 ]
 
 [[package]]
 name = "zork-checker"
-version = "0.4.1"
+version = "0.4.5"
 dependencies = [
  "zork-diagnostics",
  "zork-ir",
@@ -124,19 +124,19 @@ dependencies = [
 
 [[package]]
 name = "zork-diagnostics"
-version = "0.4.1"
+version = "0.4.5"
 
 [[package]]
 name = "zork-fmt"
-version = "0.4.1"
+version = "0.4.5"
 
 [[package]]
 name = "zork-ir"
-version = "0.4.1"
+version = "0.4.5"
 
 [[package]]
 name = "zork-lsp"
-version = "0.4.1"
+version = "0.4.5"
 dependencies = [
  "zork-checker",
  "zork-diagnostics",
@@ -145,14 +145,14 @@ dependencies = [
 
 [[package]]
 name = "zork-syntax"
-version = "0.4.1"
+version = "0.4.5"
 dependencies = [
  "zork-diagnostics",
 ]
 
 [[package]]
 name = "zork-verify"
-version = "0.4.1"
+version = "0.4.5"
 dependencies = [
  "zork-checker",
  "zork-ir",
@@ -161,7 +161,7 @@ dependencies = [
 
 [[package]]
 name = "zork-wasm"
-version = "0.4.1"
+version = "0.4.5"
 dependencies = [
  "wasm-bindgen",
  "zork-backend-evm",
@@ -172,7 +172,7 @@ dependencies = [
 
 [[package]]
 name = "zorkc"
-version = "0.4.1"
+version = "0.4.5"
 dependencies = [
  "zork-backend-evm",
  "zork-backend-solana",

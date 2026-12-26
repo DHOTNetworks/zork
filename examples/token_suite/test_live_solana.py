@@ -75,7 +75,10 @@ def compact_u16(n: int) -> bytes:
         out.append(elem | 0x80)
 
 
-def u128_le(v: int) -> bytes:
+def u128_le(v: int | bytes) -> bytes:
+    if isinstance(v, (bytes, bytearray)):
+        assert len(v) == 32, f"expected 32-byte pubkey, got {len(v)}"
+        return bytes(v)
     return v.to_bytes(16, "little", signed=False)
 
 
@@ -296,12 +299,12 @@ def test_fulltoken_live(label, prog_pk, payer_sk, owner_sk, guardian_sk, treasur
     bad_state_pk = pubkey_bytes(bad_state_sk)
     create_program_account(payer_sk, bad_state_sk, b"\x00" * 32, 64)
 
-    owner_id = hash_pubkey_128(pubkey_bytes(owner_sk))
-    guardian_id = hash_pubkey_128(pubkey_bytes(guardian_sk))
-    treasury_id = hash_pubkey_128(pubkey_bytes(treasury_sk))
-    alice_id = hash_pubkey_128(pubkey_bytes(alice_sk))
-    bob_id = hash_pubkey_128(pubkey_bytes(bob_sk))
-    attacker_id = hash_pubkey_128(pubkey_bytes(attacker_sk))
+    owner_id = pubkey_bytes(owner_sk)
+    guardian_id = pubkey_bytes(guardian_sk)
+    treasury_id = pubkey_bytes(treasury_sk)
+    alice_id = pubkey_bytes(alice_sk)
+    bob_id = pubkey_bytes(bob_sk)
+    attacker_id = pubkey_bytes(attacker_sk)
     cfg_id = 0
     ledger_id = 0
     sched_id = 1
@@ -326,7 +329,7 @@ def test_fulltoken_live(label, prog_pk, payer_sk, owner_sk, guardian_sk, treasur
     check("pause before init rejected (Custom(18))", not ok and code == 18, f"got ok={ok} code={code}")
 
     # 3. Init with zero address -> Custom(17)
-    init_zero = u128_le(cfg_id) + u128_le(0) + u128_le(guardian_id) + u128_le(treasury_id) + u128_le(1_000_000)
+    init_zero = u128_le(cfg_id) + (b"\x00" * 32) + u128_le(guardian_id) + u128_le(treasury_id) + u128_le(1_000_000)
     ok, code, _, _ = call_ix("init", init_zero, [owner_sk])
     check("init zero owner rejected (Custom(17))", not ok and code == 17, f"got ok={ok} code={code}")
 
@@ -497,7 +500,7 @@ def test_fulltoken_live(label, prog_pk, payer_sk, owner_sk, guardian_sk, treasur
     ok, code, _, _ = call_ix("delegate_votes", u128_le(cfg_id) + u128_le(ledger_id) + u128_le(bob_id), [alice_sk])
     check("delegate_votes ALICE->BOB succeeds", ok, f"code={code}")
     ok, code, ret, _ = call_ix("get_delegate", u128_le(ledger_id) + u128_le(alice_id), [owner_sk])
-    check("get_delegate(ALICE) == BOB", ok and ret_u128(ret) == bob_id, f"ok={ok} ret={ret_u128(ret)}")
+    check("get_delegate(ALICE) == BOB", ok and ret == bob_id, f"ok={ok} ret_len={len(ret) if ret else None}")
     ok, code, ret, _ = call_ix("get_delegated_amount", u128_le(ledger_id) + u128_le(alice_id), [owner_sk])
     check("get_delegated_amount(ALICE) == 299_000", ok and ret_u128(ret) == 299_000, f"ok={ok} ret={ret_u128(ret)}")
     ok, code, ret, _ = call_ix("get_votes", u128_le(ledger_id) + u128_le(alice_id), [owner_sk])
@@ -673,11 +676,11 @@ def test_standalone_module_live(mod_stem, payer_sk, payer_kp, admin_sk, alice_sk
     create_program_account(payer_sk, state_sk, prog_pk, 16384)
     state_pk = pubkey_bytes(state_sk)
 
-    admin_id = hash_pubkey_128(pubkey_bytes(admin_sk))
-    alice_id = hash_pubkey_128(pubkey_bytes(alice_sk))
-    bob_id = hash_pubkey_128(pubkey_bytes(bob_sk))
-    guard_id = hash_pubkey_128(pubkey_bytes(guardian_sk))
-    treas_id = hash_pubkey_128(pubkey_bytes(treasury_sk))
+    admin_id = pubkey_bytes(admin_sk)
+    alice_id = pubkey_bytes(alice_sk)
+    bob_id = pubkey_bytes(bob_sk)
+    guard_id = pubkey_bytes(guardian_sk)
+    treas_id = pubkey_bytes(treasury_sk)
 
     passed = 0
     failed = 0

@@ -311,6 +311,15 @@ impl Parser {
                 TokenKind::Error => items.push(ContractItem::Error(self.parse_error()?)),
                 TokenKind::Invariant => items.push(ContractItem::Invariant(self.parse_invariant()?)),
                 TokenKind::Init => items.push(ContractItem::Init(self.parse_init()?)),
+                TokenKind::Ident(ref s)
+                    if s == "payable"
+                        && matches!(
+                            self.tokens.get(self.pos + 1).map(|t| &t.kind),
+                            Some(TokenKind::Action)
+                        ) =>
+                {
+                    items.push(ContractItem::Action(self.parse_action()?));
+                }
                 TokenKind::Action => items.push(ContractItem::Action(self.parse_action()?)),
                 TokenKind::View => items.push(ContractItem::View(self.parse_view()?)),
                 TokenKind::Helper => items.push(ContractItem::Helper(self.parse_helper()?)),
@@ -595,7 +604,14 @@ impl Parser {
     }
 
     fn parse_action(&mut self) -> Result<ActionDecl, Diagnostic> {
-        let start = self.expect(TokenKind::Action)?.span;
+        let (is_payable, start) = match &self.peek().kind {
+            TokenKind::Ident(s) if s == "payable" => {
+                let sp = self.bump().span;
+                self.expect(TokenKind::Action)?;
+                (true, sp)
+            }
+            _ => (false, self.expect(TokenKind::Action)?.span),
+        };
         let (name, _) = self.expect_ident()?;
         let params = self.parse_param_list()?;
         let ret_ty = if matches!(self.peek().kind, TokenKind::Arrow) {
@@ -674,6 +690,7 @@ impl Parser {
         }
         Ok(ActionDecl {
             name,
+            is_payable,
             params,
             ret_ty,
             by,

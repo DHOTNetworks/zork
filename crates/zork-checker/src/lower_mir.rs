@@ -301,6 +301,7 @@ pub fn lower_contract_to_mir(contract: &Contract) -> MirModule {
             init_fn = Some(MirFunction {
                 name: "init".into(),
                 is_action: false,
+                is_payable: false,
                 automated: false,
                 automated_interval: None,
                 auth_check: None,
@@ -406,6 +407,7 @@ pub fn lower_contract_to_mir(contract: &Contract) -> MirModule {
             functions.push(MirFunction {
                 name: action.name.clone(),
                 is_action: true,
+                is_payable: action.is_payable,
                 automated: action.automated.is_some(),
                 automated_interval,
                 auth_check,
@@ -451,6 +453,7 @@ pub fn lower_contract_to_mir(contract: &Contract) -> MirModule {
             functions.push(MirFunction {
                 name: view.name.clone(),
                 is_action: false,
+                is_payable: false,
                 automated: false,
                 automated_interval: None,
                 auth_check: None,
@@ -504,6 +507,7 @@ pub fn lower_contract_to_mir(contract: &Contract) -> MirModule {
             init_fn = Some(MirFunction {
                 name: "init".into(),
                 is_action: false,
+                is_payable: false,
                 automated: false,
                 automated_interval: None,
                 auth_check: None,
@@ -767,6 +771,8 @@ fn infer_value_mir_type(val: &MirValue, ctx: &LowerCtx<'_>, scope: &FnScope) -> 
         MirValue::Local(n) => {
             if n == "timestamp" && !scope.shadowed.contains(n) {
                 Some(MirType::Uint(64))
+            } else if n == "msg_value" && !scope.shadowed.contains(n) {
+                Some(MirType::Uint(256))
             } else {
                 scope.local_types.get(n).cloned()
             }
@@ -809,7 +815,16 @@ fn infer_value_mir_type(val: &MirValue, ctx: &LowerCtx<'_>, scope: &FnScope) -> 
         MirValue::Bool(_) => Some(MirType::Bool),
         MirValue::Caller | MirValue::Owner => Some(MirType::Address),
         MirValue::Str(_) => Some(MirType::String),
-        MirValue::Int(s) if s.starts_with('-') => Some(MirType::Int(128)),
+        MirValue::Int(s) => {
+            let (digits, suffix) = zork_ir::mir::split_int_suffix(s);
+            if let Some(ty) = suffix.and_then(zork_ir::mir::int_suffix_to_mir_type) {
+                Some(ty)
+            } else if digits.starts_with('-') {
+                Some(MirType::Int(128))
+            } else {
+                None
+            }
+        }
         _ => None,
     }
 }
@@ -831,6 +846,9 @@ fn infer_expr_mir_type(expr: &Expr, ctx: &LowerCtx<'_>, scope: &FnScope) -> Opti
             }
             if n == "timestamp" {
                 return Some(MirType::Uint(64));
+            }
+            if n == "msg_value" {
+                return Some(MirType::Uint(256));
             }
             scope.local_types.get(n).cloned()
         }
@@ -978,8 +996,9 @@ fn lower_pure_expr(expr: &Expr, ctx: &LowerCtx<'_>, scope: &FnScope, depth: usiz
         {
             let rv = lower_pure_expr(right, ctx, scope, depth);
             if let MirValue::Int(v) = rv {
-                if v == "0" {
-                    MirValue::Int("0".to_string())
+                let (digits, suffix) = zork_ir::mir::split_int_suffix(&v);
+                if digits == "0" {
+                    MirValue::Int(suffix.map_or_else(|| "0".to_string(), |suf| format!("0{suf}")))
                 } else if let Some(rest) = v.strip_prefix('-') {
                     MirValue::Int(rest.to_string())
                 } else {
@@ -1118,8 +1137,9 @@ fn lower_expr_cfg(
                 .unwrap_or(MirType::Int(128));
             let rv = lower_expr_cfg(right, ctx, scope, cfg, depth, None, Some(&target_ty));
             if let MirValue::Int(v) = rv {
-                if v == "0" {
-                    MirValue::Int("0".to_string())
+                let (digits, suffix) = zork_ir::mir::split_int_suffix(&v);
+                if digits == "0" {
+                    MirValue::Int(suffix.map_or_else(|| "0".to_string(), |suf| format!("0{suf}")))
                 } else if let Some(rest) = v.strip_prefix('-') {
                     MirValue::Int(rest.to_string())
                 } else {
@@ -1561,7 +1581,7 @@ fn lower_stmt_cfg(
                 _ => {
                     let iv = lower_expr_cfg(iter, ctx, scope, cfg, depth, None, Some(&MirType::Uint(64)));
                     let bound = match iv {
-                        MirValue::Int(ref s) => s.parse::<u64>().ok().filter(|&n| n <= 64).unwrap_or(0),
+                        MirValue::Int(ref s) => zork_ir::mir::split_int_suffix(s).0.parse::<u64>().ok().filter(|&n| n <= 64).unwrap_or(0),
                         _ => 0,
                     };
                     (bound, Some(MirType::Uint(64)), None)

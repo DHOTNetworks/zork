@@ -2,6 +2,13 @@ use zork_diagnostics::{Diagnostic, Severity, Span};
 
 use crate::token::{lookup_keyword, Token, TokenKind};
 
+fn is_valid_int_suffix(suffix: &str) -> bool {
+    matches!(
+        suffix,
+        "u8" | "u16" | "u32" | "u64" | "u128" | "u256" | "i8" | "i16" | "i32" | "i64" | "i128" | "i256"
+    )
+}
+
 pub fn lex(source: &str) -> Result<Vec<Token>, Diagnostic> {
     let bytes = source.as_bytes();
     let len = bytes.len();
@@ -228,10 +235,38 @@ pub fn lex(source: &str) -> Result<Vec<Token>, Diagnostic> {
                 let start = pos;
                 if b == b'0' && pos + 1 < len && (bytes[pos + 1] == b'x' || bytes[pos + 1] == b'X') {
                     pos += 2;
-                    while pos < len && bytes[pos].is_ascii_hexdigit() {
+                    let digits_start = pos;
+                    while pos < len && (bytes[pos].is_ascii_hexdigit() || bytes[pos] == b'_') {
                         pos += 1;
                     }
-                    tokens.push(Token::new(TokenKind::Hex(source[start..pos].to_string()), start, pos));
+                    let has_hex_digits = source[digits_start..pos].bytes().any(|c| c.is_ascii_hexdigit());
+                    if pos < len && (bytes[pos] == b'u' || bytes[pos] == b'i') {
+                        let suffix_start = pos;
+                        while pos < len && (bytes[pos].is_ascii_alphanumeric() || bytes[pos] == b'_') {
+                            pos += 1;
+                        }
+                        if !has_hex_digits {
+                            return Err(Diagnostic {
+                                severity: Severity::Error,
+                                code: "E0006",
+                                message: format!(
+                                    "invalid hexadecimal literal '{}': missing hex digits before suffix",
+                                    &source[start..pos]
+                                ),
+                                span: Span { start, end: pos },
+                            });
+                        }
+                        let suffix = &source[suffix_start..pos];
+                        if !is_valid_int_suffix(suffix) {
+                            return Err(Diagnostic {
+                                severity: Severity::Error,
+                                code: "E0006",
+                                message: format!("invalid integer literal suffix '{}'", suffix),
+                                span: Span { start: suffix_start, end: pos },
+                            });
+                        }
+                    }
+                    tokens.push(Token::new(TokenKind::Hex(source[start..pos].replace('_', "")), start, pos));
                 } else {
                     let mut is_decimal = false;
                     while pos < len && (bytes[pos].is_ascii_digit() || bytes[pos] == b'_') {
@@ -242,6 +277,21 @@ pub fn lex(source: &str) -> Result<Vec<Token>, Diagnostic> {
                         pos += 1;
                         while pos < len && (bytes[pos].is_ascii_digit() || bytes[pos] == b'_') {
                             pos += 1;
+                        }
+                    }
+                    if !is_decimal && pos < len && (bytes[pos] == b'u' || bytes[pos] == b'i') {
+                        let suffix_start = pos;
+                        while pos < len && (bytes[pos].is_ascii_alphanumeric() || bytes[pos] == b'_') {
+                            pos += 1;
+                        }
+                        let suffix = &source[suffix_start..pos];
+                        if !is_valid_int_suffix(suffix) {
+                            return Err(Diagnostic {
+                                severity: Severity::Error,
+                                code: "E0006",
+                                message: format!("invalid integer literal suffix '{}'", suffix),
+                                span: Span { start: suffix_start, end: pos },
+                            });
                         }
                     }
                     let text = source[start..pos].replace('_', "");
