@@ -1,0 +1,192 @@
+import types
+
+# Supply Chain & Cold-Chain Provenance Suite
+# Style: Keyed multi-instance entities, linear resource lifecycle, multi-signer
+# `by <field>`, typed integer suffixes (u8/u16/u32/u64/u128/i8/i64), String/Bytes,
+# indexed events, branching if/else, multi-file import.
+# Strictly Solana-compatible (no payable / msg_value).
+
+contract SupplyChainLedger
+  version 2
+
+  struct GeoPoint
+    lat_e4: i64 = 0i64
+    lon_e4: i64 = 0i64
+
+  entity Warehouse
+    manager: Address
+    label: String = "ColdHub"
+    tag: Bytes = "WH-01"
+    shipment_count: u32 = 0u32
+    total_units: u64 = 0u64
+    max_humidity_bps: u16 = 6500u16
+    zone_offset: i8 = 0i8
+    paused: Bool = false
+
+  entity Shipment
+    manufacturer: Address
+    carrier: Address
+    receiver: Address
+    status: u8 = 0u8
+    batch_count: u32 = 0u32
+    weight_kg: u64 = 0u64
+    unit_value: u128 = 0u128
+    humidity_bps: u16 = 4500u16
+    zone_offset: i8 = 0i8
+    last_temp_c: i64 = 2i64
+    last_checkpoint_ts: u64 = 0u64
+    sku: String = "COLD-ITEM"
+    manifest_hash: Bytes = "0x00"
+    disputed: Bool = false
+
+  resource CustodySeal
+    owner: Address
+    amount: Amount<u128, decimals: 6>
+
+  event ShipmentRegistered(shipment_id: indexed u64, manufacturer: indexed Address, carrier: indexed Address, batch_count: u32)
+  event CheckpointRecorded(shipment_id: indexed u64, carrier: indexed Address, temp_c: i64, humidity_bps: u16)
+  event ShipmentDelivered(shipment_id: indexed u64, receiver: indexed Address, status: u8)
+  event DisputeOpened(shipment_id: indexed u64, reporter: indexed Address, status: u8)
+  event SealIssued(owner: indexed Address, amount: Amount<u128, decimals: 6>)
+  event SealTransferred(from: indexed Address, to: indexed Address, amount: Amount<u128, decimals: 6>)
+  event SealRetired(owner: indexed Address, amount: Amount<u128, decimals: 6>)
+  event WarehousePaused(manager: indexed Address, paused: Bool)
+
+  invariant units_non_negative
+    wh.total_units >= 0
+
+  invariant batch_non_negative
+    s.batch_count >= 0
+
+  helper compute_shipment_value(units: u128, unit_price: u128) -> u128
+    let total = units * unit_price
+    return total
+
+  init(wh: mut Warehouse, manager: Address, max_humidity_bps: u16)
+    requires manager != 0
+    requires max_humidity_bps > 0
+    does
+      wh.manager = manager
+      wh.max_humidity_bps = max_humidity_bps
+      wh.shipment_count = 0u32
+      wh.total_units = 0u64
+      wh.zone_offset = 0i8
+      wh.paused = false
+
+  view warehouse_label(wh: Warehouse) -> String
+    return wh.label
+
+  view warehouse_tag(wh: Warehouse) -> Bytes
+    return wh.tag
+
+  view shipment_status(s: Shipment) -> u8
+    return s.status
+
+  view shipment_count(wh: Warehouse) -> u32
+    return wh.shipment_count
+
+  view shipment_temp(s: Shipment) -> i64
+    return s.last_temp_c
+
+  view shipment_value(s: Shipment) -> u128
+    return s.unit_value
+
+  view seal_balance(seal: CustodySeal) -> Amount<u128, decimals: 6>
+    return seal.amount
+
+  action register_shipment(wh: mut Warehouse, s: mut Shipment, shipment_id: u64, carrier: Address, receiver: Address, batch_count: u32, weight_kg: u64, unit_value: u128) -> u32
+    by caller
+    requires not wh.paused
+    requires carrier != 0
+    requires receiver != 0
+    requires batch_count > 0
+    requires weight_kg > 0
+    does
+      s.manufacturer = caller
+      s.carrier = carrier
+      s.receiver = receiver
+      s.status = 1u8
+      s.batch_count = batch_count
+      s.weight_kg = weight_kg
+      s.unit_value = unit_value
+      s.disputed = false
+      let next_count = wh.shipment_count + 1u32
+      wh.shipment_count = next_count
+      let next_units = wh.total_units + weight_kg
+      wh.total_units = next_units
+      return next_count
+    ensures wh.shipment_count >= old(wh.shipment_count)
+    emits ShipmentRegistered(shipment_id, caller, carrier, batch_count)
+
+  action log_checkpoint(s: mut Shipment, shipment_id: u64, temp_c: i64, humidity_bps: u16, ts: u64) -> u8
+    by s.carrier
+    requires s.status == 1u8
+    requires ts > 0
+    does
+      s.last_temp_c = temp_c
+      s.humidity_bps = humidity_bps
+      s.last_checkpoint_ts = ts
+      if humidity_bps > 8000u16
+        s.disputed = true
+        s.status = 3u8
+      else
+        s.status = 1u8
+      return s.status
+    emits CheckpointRecorded(shipment_id, caller, temp_c, humidity_bps)
+
+  action confirm_delivery(s: mut Shipment, shipment_id: u64) -> u8
+    by s.receiver
+    requires s.status == 1u8
+    does
+      s.status = 2u8
+      return s.status
+    emits ShipmentDelivered(shipment_id, caller, 2u8)
+
+  action open_dispute(s: mut Shipment, shipment_id: u64) -> u8
+    by s.receiver
+    requires s.status == 1u8
+    does
+      s.disputed = true
+      s.status = 3u8
+      return s.status
+    emits DisputeOpened(shipment_id, caller, 3u8)
+
+  action issue_seal(wh: Warehouse, seal: mut CustodySeal, amount: Amount<u128, decimals: 6>) -> Bool
+    by wh.manager
+    requires not wh.paused
+    requires amount > 0
+    does
+      seal.owner = caller
+      mint amount to seal
+      return true
+    emits SealIssued(caller, amount)
+
+  action transfer_seal(src: mut CustodySeal, dst: mut CustodySeal, amount: Amount<u128, decimals: 6>) -> Bool
+    by src.owner
+    requires amount > 0
+    requires src.amount >= amount
+    does
+      transfer amount from src to dst
+      return true
+    emits SealTransferred(src.owner, dst.owner, amount)
+
+  action retire_seal(wh: Warehouse, seal: mut CustodySeal, amount: Amount<u128, decimals: 6>) -> Bool
+    by wh.manager
+    requires amount > 0
+    requires seal.amount >= amount
+    does
+      burn amount from seal
+      return true
+    emits SealRetired(caller, amount)
+
+  action set_paused(wh: mut Warehouse, paused: Bool) -> Bool
+    by wh.manager
+    does
+      wh.paused = paused
+      return paused
+    emits WarehousePaused(caller, paused)
+
+  action ping_warehouse(wh: Warehouse) -> u32
+    by anyone
+    does
+      return wh.shipment_count

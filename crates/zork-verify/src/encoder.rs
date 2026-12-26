@@ -48,6 +48,7 @@ impl SymState {
 pub struct ScopeIds {
     pub inst_ids: BTreeMap<String, BTreeSet<String>>,
     pub coll_keys: BTreeMap<String, BTreeSet<String>>,
+    pub nested_coll_keys: BTreeMap<String, BTreeSet<Vec<String>>>,
 }
 
 impl ScopeIds {
@@ -75,6 +76,12 @@ impl ScopeIds {
                 .or_default()
                 .extend(vs.iter().cloned());
         }
+        for (k, vs) in &other.nested_coll_keys {
+            self.nested_coll_keys
+                .entry(k.clone())
+                .or_default()
+                .extend(vs.iter().cloned());
+        }
     }
 }
 
@@ -86,6 +93,7 @@ pub struct SmtBuilder {
     owner_sym: Option<String>,
     timestamp_sym: Option<String>,
     pub scope: ScopeIds,
+    coll_expr_origins: BTreeMap<String, (String, Vec<String>)>,
 }
 
 pub type SavedEnv = (
@@ -121,6 +129,7 @@ impl SmtBuilder {
             owner_sym: None,
             timestamp_sym: None,
             scope: ScopeIds::default(),
+            coll_expr_origins: BTreeMap::new(),
         }
     }
 
@@ -192,10 +201,17 @@ impl SmtBuilder {
                     let elem = format!("(select {arr_expr} {id})");
                     if !sv.kind.is_collection() {
                         self.emit_expr_domain_bounds(&elem, &sv.kind);
-                    } else if let Some(keys) = scope.coll_keys.get(&sv.sym) {
-                        for k in keys {
-                            let inner_elem = format!("(select {elem} {k})");
-                            self.emit_collection_leaf_bounds(&inner_elem, &sv.kind);
+                    } else {
+                        if let Some(keys) = scope.coll_keys.get(&sv.sym) {
+                            for k in keys {
+                                let inner_elem = format!("(select {elem} {k})");
+                                self.emit_collection_leaf_bounds(&inner_elem, &sv.kind);
+                            }
+                        }
+                        if let Some(paths) = scope.nested_coll_keys.get(&sv.sym) {
+                            for path in paths {
+                                self.emit_collection_path_bounds(&elem, &sv.kind, path);
+                            }
                         }
                     }
                 }
@@ -204,6 +220,11 @@ impl SmtBuilder {
                     for k in keys {
                         let elem = format!("(select {arr_expr} {k})");
                         self.emit_collection_leaf_bounds(&elem, &sv.kind);
+                    }
+                }
+                if let Some(paths) = scope.nested_coll_keys.get(&sv.sym) {
+                    for path in paths {
+                        self.emit_collection_path_bounds(&arr_expr, &sv.kind, path);
                     }
                 }
             }
@@ -215,6 +236,21 @@ impl SmtBuilder {
             if !elem.is_collection() {
                 self.emit_expr_domain_bounds(elem_expr, elem);
             }
+        }
+    }
+
+    fn emit_collection_path_bounds(&mut self, root_expr: &str, kind: &ValueKind, path: &[String]) {
+        let mut cur_expr = root_expr.to_string();
+        let mut cur_kind = kind;
+        for k in path {
+            cur_expr = format!("(select {cur_expr} {k})");
+            cur_kind = match cur_kind {
+                ValueKind::Array { elem, .. } | ValueKind::Map { val: elem } => elem,
+                _ => return,
+            };
+        }
+        if !cur_kind.is_collection() {
+            self.emit_expr_domain_bounds(&cur_expr, cur_kind);
         }
     }
 
@@ -324,14 +360,37 @@ impl SmtBuilder {
         guards.push(g);
     }
 
-    fn record_collection_key(&mut self, ast: &ExprAst, idx_smt: &str, model: &ContractModel) {
-        if let Some(dotted) = as_dotted_name(ast) {
+    fn record_collection_key(
+        &mut self,
+        base_ast: &ExprAst,
+        base_smt: &str,
+        idx_smt: &str,
+        sel_smt: &str,
+        val_kind: &ValueKind,
+        model: &ContractModel,
+    ) {
+        if let Some((sym, mut path)) = self.coll_expr_origins.get(base_smt).cloned() {
+            path.push(idx_smt.to_string());
+            if !val_kind.is_collection() {
+                self.scope
+                    .nested_coll_keys
+                    .entry(sym.clone())
+                    .or_default()
+                    .insert(path.clone());
+            }
+            self.coll_expr_origins
+                .insert(sel_smt.to_string(), (sym, path));
+            return;
+        }
+        if let Some(dotted) = as_dotted_name(base_ast) {
             if let Some(sym) = model.alias_to_sym.get(&dotted) {
                 self.scope
                     .coll_keys
                     .entry(sym.clone())
                     .or_default()
                     .insert(idx_smt.to_string());
+                self.coll_expr_origins
+                    .insert(sel_smt.to_string(), (sym.clone(), vec![idx_smt.to_string()]));
                 return;
             }
             if let Some((_, field)) = dotted.split_once('.') {
@@ -342,6 +401,10 @@ impl SmtBuilder {
                             .entry(sv.sym.clone())
                             .or_default()
                             .insert(idx_smt.to_string());
+                        self.coll_expr_origins.insert(
+                            sel_smt.to_string(),
+                            (sv.sym.clone(), vec![idx_smt.to_string()]),
+                        );
                     }
                 }
             }
@@ -459,7 +522,6 @@ impl SmtBuilder {
                     self.encode_expr(base, model, state, pre_state, mode, guards, path_cond)?;
                 let (idx_smt, _) =
                     self.encode_expr(index, model, state, pre_state, mode, guards, path_cond)?;
-                self.record_collection_key(base, &idx_smt, model);
                 match base_kind {
                     ValueKind::Array { elem, len } => {
                         if mode == EncodeMode::Effect {
@@ -471,10 +533,14 @@ impl SmtBuilder {
                                 );
                             }
                         }
-                        Some((format!("(select {base_smt} {idx_smt})"), *elem))
+                        let sel = format!("(select {base_smt} {idx_smt})");
+                        self.record_collection_key(base, &base_smt, &idx_smt, &sel, &elem, model);
+                        Some((sel, *elem))
                     }
                     ValueKind::Map { val } => {
-                        Some((format!("(select {base_smt} {idx_smt})"), *val))
+                        let sel = format!("(select {base_smt} {idx_smt})");
+                        self.record_collection_key(base, &base_smt, &idx_smt, &sel, &val, model);
+                        Some((sel, *val))
                     }
                     _ => None,
                 }
@@ -2705,6 +2771,7 @@ pub fn emit_any_action_transition(
             owner_sym: builder.owner_sym.clone(),
             timestamp_sym: builder.timestamp_sym.clone(),
             scope: ScopeIds::default(),
+            coll_expr_origins: BTreeMap::new(),
         };
         if let Some((_, act_post, conds)) =
             execute_action_transition(&mut local_builder, act, idx, model, pre_state)

@@ -1,0 +1,297 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>ZorkLend — Cross-Chain Lending dApp (Built in Zork)</title>
+    <link rel="stylesheet" href="styles.css" />
+    <script src="https://cdn.jsdelivr.net/npm/ethers@6.13.4/dist/ethers.umd.min.js"></script>
+  </head>
+  <body>
+    <div class="bg-glow bg-glow-1"></div>
+    <div class="bg-glow bg-glow-2"></div>
+
+    <header class="topbar">
+      <div class="brand">
+        <div class="logo-mark">Z</div>
+        <div>
+          <div class="brand-name">ZorkLend <span class="badge badge-teal">v0.4.5</span></div>
+          <div class="brand-sub">Cross-Chain Lending · One <code>.zork</code> Source → EVM + Solana</div>
+        </div>
+      </div>
+
+      <div class="topbar-actions">
+        <div class="chain-toggle" role="tablist">
+          <button class="tab-btn active" data-chain="evm">EVM Live</button>
+          <button class="tab-btn" data-chain="solana">Solana IDL</button>
+          <button class="tab-btn" data-chain="source">Zork Source</button>
+        </div>
+
+        <a class="btn btn-outline btn-link" href="https://github.com/DHOTNetworks/zork" target="_blank" rel="noopener">GitHub</a>
+        <button id="btnAnvil" class="btn btn-outline">Local Anvil</button>
+        <button id="btnWallet" class="btn btn-primary">Connect Wallet</button>
+      </div>
+    </header>
+
+    <main class="container">
+      <!-- Hero & Trust Strip -->
+      <section class="hero-card">
+        <div class="hero-copy">
+          <h1>One Contract. <span>EVM &amp; Solana.</span> Formally Verified.</h1>
+          <p>
+            Interact live with <strong>CrossChainLending</strong> compiled from a single Zork file to
+            <strong id="kpiBytecodeSize">3,807 B</strong> of native EVM bytecode and a zero-dependency Solana SBPF v3 program —
+            with <strong>2 invariants proved by Z3</strong>.
+          </p>
+        </div>
+        <div class="hero-badges">
+          <div class="proof-pill">
+            <span class="dot dot-green"></span>
+            <span>Z3 Proved · <strong>2 invariants</strong></span>
+          </div>
+          <div class="proof-pill">
+            <span class="dot dot-violet"></span>
+            <span>Solana · <strong>SBPF v3 + Borsh + 32B Pubkey</strong></span>
+          </div>
+          <div class="proof-pill" id="connectionPill">
+            <span class="dot dot-gray" id="connDot"></span>
+            <span id="connLabel">Not connected</span>
+          </div>
+        </div>
+      </section>
+
+      <!-- EVM View -->
+      <section id="view-evm" class="chain-view active">
+        <!-- Contract Deploy / Attach Bar -->
+        <div class="card deploy-card">
+          <div class="deploy-grid">
+            <div class="field">
+              <label>Deployed Contract Address</label>
+              <div class="input-row">
+                <input id="contractAddr" type="text" placeholder="0x... (deploy new or paste address)" />
+                <button id="btnAttach" class="btn btn-secondary">Attach</button>
+                <button id="btnRefresh" class="btn btn-outline">Refresh</button>
+              </div>
+            </div>
+            <div class="field">
+              <label>Deploy New Market (<code>liquidator</code>, <code>interval</code>, <code>base_rate_bps</code>)</label>
+              <div class="input-row">
+                <input id="initLiquidator" type="text" placeholder="Liquidator 0x..." />
+                <input id="initInterval" type="number" value="30" min="1" class="input-sm" title="Accrual interval (seconds)" />
+                <input id="initRate" type="number" value="300" min="0" class="input-sm" title="Base rate (bps)" />
+                <button id="btnDeploy" class="btn btn-primary">Deploy</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="account-row" id="anvilAccountRow" style="display:none">
+            <span class="muted">Active Anvil Signer:</span>
+            <select id="anvilAccountSelect"></select>
+            <div class="role-legend">
+              <span class="role-chip"><strong>#0</strong> Owner</span>
+              <span class="role-chip role-liq"><strong>#1</strong> Liquidator</span>
+              <span class="role-chip role-bor"><strong>#2</strong> Borrower</span>
+            </div>
+          </div>
+        </div>
+
+        <!-- Protocol Metrics -->
+        <div class="kpi-grid">
+          <div class="card kpi">
+            <div class="kpi-label">Market</div>
+            <div class="kpi-value" id="kpiMarketName">—</div>
+            <div class="kpi-sub" id="kpiMarketTag">tag: —</div>
+          </div>
+          <div class="card kpi">
+            <div class="kpi-label">Total Protocol Debt</div>
+            <div class="kpi-value accent-teal" id="kpiTotalDebt">—</div>
+            <div class="kpi-sub">singleton <code>ProtocolConfig</code> (auto-slotted)</div>
+          </div>
+          <div class="card kpi">
+            <div class="kpi-label">Vault Collateral / Debt</div>
+            <div class="kpi-value" id="kpiVaultStats">— / —</div>
+            <div class="health-wrap">
+              <div class="health-track"><div id="healthBar" class="health-bar" style="width:0%"></div></div>
+              <div class="kpi-sub" id="kpiHealth">ratio: —</div>
+            </div>
+          </div>
+          <div class="card kpi">
+            <div class="kpi-label">CollateralNote Balance</div>
+            <div class="kpi-value accent-violet" id="kpiNoteBal">—</div>
+            <div class="kpi-sub">linear <code>resource</code> · 6 decimals</div>
+          </div>
+        </div>
+
+        <!-- Action Grid -->
+        <div class="panels-grid">
+          <!-- Vault Operations -->
+          <div class="card panel">
+            <div class="panel-head">
+              <h2>Loan Vault</h2>
+              <span class="tag">keyed entity · auto-derived slot</span>
+            </div>
+
+            <div class="form-row">
+              <div class="field">
+                <label>Vault ID (u64)</label>
+                <input id="vaultId" type="number" value="1" min="1" />
+              </div>
+              <div class="field">
+                <label>Tier (u8)</label>
+                <input id="vaultTier" type="number" value="1" min="1" max="255" />
+              </div>
+              <div class="field">
+                <label>Amount</label>
+                <input id="vaultAmount" type="number" value="1000" min="1" />
+              </div>
+            </div>
+
+            <details class="advanced-box">
+              <summary>Advanced: override derived <code>bytes32</code> vault slot</summary>
+              <div class="field" style="margin-top:8px;margin-bottom:0">
+                <input id="vaultSlotOverride" type="text" placeholder="Auto-derived from Vault ID (leave blank)" />
+              </div>
+            </details>
+
+            <div class="btn-grid">
+              <button id="btnOpenVault" class="btn btn-secondary">1. Open Vault</button>
+              <button id="btnPostCollateral" class="btn btn-secondary">2. Post Collateral <span class="btn-hint">borrower</span></button>
+              <button id="btnBorrow" class="btn btn-primary">3. Borrow <span class="btn-hint">borrower</span></button>
+              <button id="btnRepay" class="btn btn-outline">4. Repay <span class="btn-hint">borrower</span></button>
+              <button id="btnLiquidate" class="btn btn-danger">Liquidate <span class="btn-hint">liquidator</span></button>
+              <button id="btnQueryVault" class="btn btn-outline">Read Vault</button>
+            </div>
+          </div>
+
+          <!-- CollateralNote Resource -->
+          <div class="card panel">
+            <div class="panel-head">
+              <h2>CollateralNote</h2>
+              <span class="tag tag-violet">linear <code>resource</code></span>
+            </div>
+
+            <div class="form-row">
+              <div class="field">
+                <label>Source Note #</label>
+                <input id="noteSrcId" type="number" value="1" min="1" />
+              </div>
+              <div class="field">
+                <label>Destination Note #</label>
+                <input id="noteDstId" type="number" value="2" min="1" />
+              </div>
+            </div>
+            <div class="field">
+              <label>Amount (raw units, 6 decimals)</label>
+              <input id="noteAmount" type="number" value="500" min="1" />
+            </div>
+
+            <details class="advanced-box">
+              <summary>Advanced: override derived <code>bytes32</code> note slots</summary>
+              <div class="form-row" style="margin-top:8px">
+                <div class="field" style="margin-bottom:0">
+                  <input id="noteSrcOverride" type="text" placeholder="Auto-derived from Source Note #" />
+                </div>
+                <div class="field" style="margin-bottom:0">
+                  <input id="noteDstOverride" type="text" placeholder="Auto-derived from Dest Note #" />
+                </div>
+              </div>
+            </details>
+
+            <div class="btn-grid">
+              <button id="btnMintNote" class="btn btn-primary">Mint <span class="btn-hint">owner</span></button>
+              <button id="btnTransferNote" class="btn btn-secondary">Transfer <span class="btn-hint">note owner</span></button>
+              <button id="btnBurnNote" class="btn btn-danger">Burn <span class="btn-hint">owner</span></button>
+              <button id="btnReadNote" class="btn btn-outline">Read Balance</button>
+            </div>
+          </div>
+
+          <!-- Automation & Admin -->
+          <div class="card panel panel-wide">
+            <div class="panel-head">
+              <h2>Chainlink Automation &amp; Governance</h2>
+              <span class="tag tag-teal"><code>checkUpkeep(bytes)</code> · <code>by owner</code></span>
+            </div>
+
+            <div class="admin-grid">
+              <div class="field">
+                <label>Accrual Timestamp (<code>ts: u64</code>)</label>
+                <div class="input-row">
+                  <input id="accrueTs" type="number" />
+                  <button id="btnAccrue" class="btn btn-secondary">Accrue Interest</button>
+                  <button id="btnCheckUpkeep" class="btn btn-outline">checkUpkeep</button>
+                </div>
+              </div>
+              <div class="field">
+                <label>Protocol Controls (requires <code>owner</code>)</label>
+                <div class="input-row">
+                  <button id="btnPause" class="btn btn-danger">Pause</button>
+                  <button id="btnUnpause" class="btn btn-primary">Resume</button>
+                  <span class="status-badge" id="upkeepStatus">upkeep: —</span>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Solana IDL View -->
+      <section id="view-solana" class="chain-view">
+        <div class="card panel">
+          <div class="panel-head">
+            <h2>Solana Anchor-Compatible IDL &amp; Borsh Instruction Builder</h2>
+            <span class="tag tag-violet">SBPF v3 · 32B Pubkey · Borsh</span>
+          </div>
+          <p class="muted">
+            The exact same <code>lending.zork</code> contract compiles to both native <strong>LLVM SBPF v3</strong> (<code>.so</code>)
+            and zero-dependency <strong><code>no_std</code> Rust SBF</strong> crates — with full 32-byte Pubkey wire ABI and Borsh <code>String</code>/<code>Bytes</code>.
+          </p>
+
+          <div class="sol-grid">
+            <div>
+              <h3>Instructions</h3>
+              <div id="solIxList" class="ix-list"></div>
+            </div>
+            <div>
+              <h3>Instruction Payload (Hex)</h3>
+              <div id="solIxDetail" class="ix-detail muted">Select an instruction to inspect accounts, args, and wire bytes.</div>
+              <pre id="solPayloadHex" class="code-box">Select an instruction...</pre>
+              <h3>Program Error Table</h3>
+              <div id="solErrorList" class="err-chips"></div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Source View -->
+      <section id="view-source" class="chain-view">
+        <div class="card panel">
+          <div class="panel-head">
+            <h2><code>lending.zork</code></h2>
+            <span class="tag tag-teal">Single source → EVM + Solana + Z3</span>
+          </div>
+          <pre id="zorkSourceBox" class="code-box source-box"></pre>
+        </div>
+      </section>
+
+      <!-- Console -->
+      <section class="card console-card">
+        <div class="panel-head">
+          <h3>Activity &amp; Transaction Console</h3>
+          <button id="btnClearLog" class="btn btn-sm btn-outline">Clear</button>
+        </div>
+        <div id="consoleLog" class="console-log">
+          <div class="log-entry info">Ready. Click <strong>Local Anvil</strong> (auto-connects to <code>127.0.0.1:8545</code>) or <strong>Connect Wallet</strong> (MetaMask) to deploy and interact live — or explore the <strong>Solana IDL</strong> and <strong>Zork Source</strong> tabs right away.</div>
+        </div>
+      </section>
+    </main>
+
+    <footer class="footer">
+      Built with <a href="https://github.com/DHOTNetworks/zork" target="_blank" rel="noopener">Zork</a> ·
+      <a href="https://github.com/DHOTNetworks/zork-starter-lending" target="_blank" rel="noopener">Use This Template</a> ·
+      Install CLI: <code>cargo install zorkc</code>
+    </footer>
+
+    <script src="artifacts.js"></script>
+    <script src="app.js"></script>
+  </body>
+</html>

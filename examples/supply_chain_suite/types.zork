@@ -1,0 +1,19 @@
+# Shared types and constants for the Supply Chain Suite.
+
+contract SupplyChainTypes
+  version 1
+
+  const MAX_TEMP_TOLERANCE: u16 = 250u16
+  const DEFAULT_ZONE_OFFSET: i8 = 0i8
+  const STATUS_CREATED: u8 = 0u8
+  const STATUS_IN_TRANSIT: u8 = 1u8
+  const STATUS_DELIVERED: u8 = 2u8
+  const STATUS_DISPUTED: u8 = 3u8
+
+  struct GeoPoint
+    lat_e4: i64 = 0i64
+    lon_e4: i64 = 0i64
+
+  error InvalidStatus("invalid shipment status transition")
+  error UnauthorizedParty("caller is not authorized for this shipment")
+  error ZeroQuantity("quantity must be greater than zero")

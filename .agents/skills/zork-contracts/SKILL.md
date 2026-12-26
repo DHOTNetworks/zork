@@ -3,12 +3,12 @@ name: zork-contracts
 description: Write, check, Z3-verify, compile, deploy, and audit smart contracts in the Zork language for both EVM (Yul/solc bytecode) and Solana (SBF/LLVM IR). Use whenever the user asks to create, edit, test, or review a .zork contract.
 ---
 
-# Zork Smart Contract Language — Complete Agent Reference (v0.4.1)
+# Zork Smart Contract Language — Complete Agent Reference (v0.4.5)
 
 Zork is a flat, 2-space-indented, declarative, safety-first smart contract language that replaces Solidity (EVM) and Anchor/Rust (Solana). Every contract compiles through a single typed Control-Flow MIR (`MirModule`) to:
 
-- **EVM**: Pure-Rust Shanghai/Cancun/Osaka bytecode assembler (`.bin`, zero `solc` dependency, optional EIP-1153 `TLOAD`/`TSTORE` guard) + strict auditable Yul (`.yul`) + Ethereum Keccak-256 `.abi.json` (with MetaMask-ready `singleton entity`, `indexed` event topics, and dynamic `String`/`Bytes` returns).
-- **Solana**: `sbf-solana-solana` LLVM IR (`.ll`) + `.idl.json` + native SBPF v3 `no_std` Rust crate (`.rs`) and `--emit-sbf` `.so` binary with `seed [...]` PDA support and `sol_invoke_signed_c` CPI helpers.
+- **EVM**: Pure-Rust Shanghai/Cancun/Osaka bytecode assembler (`.bin`, zero `solc` dependency, optional EIP-1153 `TLOAD`/`TSTORE` guard, gas opts) + strict auditable Yul (`.yul`) + Ethereum Keccak-256 `.abi.json` (MetaMask-ready `singleton entity`, explicit `payable` + `msg_value`, real `ExternalCall` `CALL`/`STATICCALL`, `indexed` event topics, dynamic `String`/`Bytes` storage/returns/events, and Chainlink `checkUpkeep(bytes checkData)` / `performUpkeep(bytes)`).
+- **Solana**: `sbf-solana-solana` LLVM IR (`.ll`) + Anchor-compatible `.idl.json` (exact error codes `1`–`19`) + native SBPF v3 `no_std` Rust crate (`.rs`) and `--emit-sbf` `.so` binary with **32-byte native `Pubkey` wire ABI**, **Anchor/Borsh `String`/`Bytes`** (length-prefixed 16-byte KV chunks + `u32 LE` wire format), `Map<_, String>`/`Map<_, Bytes>` inference, typed `seed [...]` PDA support (including 32-byte LE `u256`/`i256`), `MAX_ACCOUNTS = 16`, and `sol_invoke_signed_c` CPI helpers with pre-CPI owner/writable guards.
 
 > Quick syntax lookup: see [`CHEATSHEET.md`](../../CHEATSHEET.md).
 
@@ -38,10 +38,10 @@ Zork is a flat, 2-space-indented, declarative, safety-first smart contract langu
 4. **Strings** use double quotes `"` with escapes `\n`, `\"`, `\\`. Unterminated strings raise `E0004`.
 5. **Comments** start with `#` and run to end of line (full-line or inline).
 6. **Numeric literals**:
-   - Decimal integers with optional `_` separators: `1_000_000`, `172800`, `0`
+   - Decimal integers with optional `_` separators and optional typed suffixes (`u8`/`u16`/`u32`/`u64`/`u128`/`u256`, `i8`/`i16`/`i32`/`i64`/`i128`/`i256`): `1_000_000`, `1u8`, `42u64`, `0xffu8`, `-5i32`, `0`
    - Fixed-point decimals: `1.5`, `0.001`
-   - Hex literals: `0x...` / `0X...`
-   - Note: unary `-` is **not** parsed; write non-negative expressions.
+   - Hex literals: `0x...` / `0X...` (empty hex before suffix like `0xu8` raises `E0006`)
+   - Out-of-range or negative-unsigned typed literals raise `E0221`.
 7. **Keywords**: `contract`, `version`, `upgradeable`, `import`, `interface`, `implements`, `const`, `role`, `struct`, `enum`, `singleton`, `entity`, `resource`, `seed`, `event`, `indexed`, `error`, `invariant`, `init`, `action`, `view`, `helper`, `by`, `anyone`, `caller`, `owner`, `requires`, `automated`, `every`, `when`, `ensures`, `does`, `emits`, `else`, `fail`, `let`, `mut`, `if`, `match`, `for`, `in`, `return`, `transfer`, `mint`, `burn`, `create`, `destroy`, `from`, `to`, `call`, `and`, `or`, `not`, `true`, `false`, `old`.
 8. **Contextual identifiers**: `caller`, `owner`, `from`, `to`, `mint`, `transfer`, `burn`, and `by` may also be used as field/parameter/variable/event-param names (`expect_ident`).
 
@@ -182,6 +182,7 @@ return                        # or `return expr`
 | `E0209` | Checker | Privilege escalation: `mint`, `burn`, or `destroy` on a `by anyone` action | Restrict `by` to an authority (e.g. `by supply.authority`, `by owner`, `by caller`) |
 | `E0210` | Checker (warning, opt-in) | Unguarded zero-amount `transfer` (or `transfer`/`transferFrom` action). Silent by default; enabled via `--warn-zero-transfer` | Add `requires amount > 0` (or keep silent for EIP-20 zero-value transfers) |
 | `E0220` | Checker | Duplicate parameters of the same `singleton entity` in one function | Pass each `singleton entity` at most once per function |
+| `E0221` | Checker | Out-of-range or negative-unsigned typed integer literal (`300u8`, `-1u8`, `128i8`) | Use a literal within the suffix's bit-width bounds |
 | `E0309` | Checker | Event declares more than 3 `indexed` parameters | Keep at most 3 `indexed` parameters per event |
 
 ---
@@ -233,6 +234,8 @@ AI agents must account for what the v0.4.1 compiler **actually lowers and checks
 | `std::dao` | `StdDao` | Roles: `Guardian`, `Governance`<br>`resource TokenBalance`, `entity Config`, `entity Proposal` | `vote(config: Config, proposal: mut Proposal, weight: u128)` (`by caller`)<br>`execute_proposal(config: Config, proposal: mut Proposal, treasury: mut TokenBalance, dest: mut TokenBalance)` (`by config.governance`) |
 | `std::autopay` | `StdAutoPay` | `resource TokenBalance`, `entity Subscription { payer, payee, amount, interval = 2592000, last_paid = 0, active = true }` | `charge(sub: mut Subscription, from_vault: mut TokenBalance, to_vault: mut TokenBalance)` (`by anyone`, `automated every sub.interval when sub.active`) |
 | `std::math` | `StdMath` | `entity MathState { result: u128 = 0 }`<br>Event: `MathComputed(op: String, result: u128)` | `helper apply_bps(amount: u128, bps: u128) -> u128`<br>`checked_add`, `checked_sub`, `checked_mul`, `checked_div` (`(state: mut MathState, a: u128, b: u128) -> u128`, `by anyone`, use `let r = a <op> b`) |
+| `std::erc20` | `StdErc20` | `singleton entity TokenConfig`, `singleton entity TokenLedger` | MetaMask-ready EIP-20: `name`, `symbol`, `decimals`, `totalSupply`, `balanceOf`, `allowance`, `transfer`, `approve`, `transferFrom`, `mint`, `burn` (`by caller`) |
+| `std::solana` | `StdSolana` | Typed CPI wrappers (`by owner`) | `system_create_account`, `spl_initialize_mint`, `spl_mint_to`, `spl_transfer`, `spl_burn`, `require_owner` |
 | `std::escrow` | `StdEscrow` | `resource Deposit { owner, amount: Amount<u128, decimals: 6> }`<br>`entity Deal { buyer, seller, amount, released: Bool = false }` | `release(deal: mut Deal, escrow_vault: mut Deposit, seller_vault: mut Deposit)` (`by deal.buyer`) |
 | `std::vesting` | `StdVesting` | `resource TokenBalance`, `entity VestingSchedule { beneficiary, total_amount, released = 0, cliff_ts, interval = 2592000, last_claimed = 0 }` | `release(schedule: mut VestingSchedule, source: mut TokenBalance, dest: mut TokenBalance, amount)` (`by anyone`, `automated every schedule.interval when schedule.total_amount > schedule.released`) |
 | `std::multisig` | `StdMultisig` | `resource TokenBalance`, `entity MultisigConfig { threshold: u64, owner_count: u64 }`, `entity TxProposal { id: u64, amount, approvals: u64 = 0, executed: Bool = false }` | `approve(proposal: mut TxProposal)` (`by caller`)<br>`execute(config: MultisigConfig, proposal: mut TxProposal, vault: mut TokenBalance, dest: mut TokenBalance)` (`by caller`) |
@@ -265,7 +268,10 @@ AI agents must account for what the v0.4.1 compiler **actually lowers and checks
 ## 9. CLI Workflow (Always Run After Writing a Contract)
 
 ```bash
-# 1. Static type & Web3 safety checks (E0001-E0209, E0220, E0309) + imported std modules
+# 0. Scaffold a new project with std/{math,token,erc20,solana}.zork + CI
+cargo run -q -p zorkc -- init my-project
+
+# 1. Static type & Web3 safety checks (E0001-E0209, E0220, E0221, E0309) + imported std modules
 cargo run -q -p zorkc -- check path/to/contract.zork
 
 # 1b. Optional: enable opt-in E0210 warning for unguarded zero-amount transfers

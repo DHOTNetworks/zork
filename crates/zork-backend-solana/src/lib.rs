@@ -8,6 +8,8 @@ const INIT_KEY: u128 = 0x5a4f_524b_494e_4954_5a4f_524b_494e_4955; // "ZORKINITZO
 const OWNER_KEY: u128 = 0x5a4f_524b_4f57_4e53_5a4f_524b_4f57_4e53; // "ZORKOWNSZORKOWNS" | 1
 const CALLER_KEY_SEED: u128 = 0x4341_4c4c_4552_0001_4341_4c4c_4552_0001;
 const PUBKEY_HI_TAG: u128 = 0x5055_4232_5055_4232_5055_4232_5055_4233; // "PUB2PUB2PUB2PUB2" | 1
+const BYTES_CHUNK_TAG: u128 = 0x4259_5445_4348_554e_4b5f_5441_4730_3031; // "BYTECHUNK_TAG001" | 1
+const MAX_BYTES_LEN: usize = 256;
 
 /// Parse a decimal or hex integer literal (optionally negative for signed types) into 32-byte LE.
 /// Enforces exact `u256` (`0..=2^256-1`) or two's-complement `i256` (`-2^255..=2^255-1`) range.
@@ -487,6 +489,127 @@ fn format_byte_slice_rs(bytes: &[u8]) -> String {
     format!("&[{}]", items.join(", "))
 }
 
+fn is_bytes_type(ty: &MirType) -> bool {
+    matches!(ty, MirType::String | MirType::Bytes)
+}
+
+fn func_has_dynamic_params(func: &MirFunction) -> bool {
+    func.params.iter().any(|(_, ty, _)| is_bytes_type(ty))
+}
+
+fn mir_value_mentions_bytes(val: &MirValue, ty_info: &FunctionTypeInfo<'_>) -> bool {
+    if ty_info.is_bytes_val(val) {
+        return true;
+    }
+    match val {
+        MirValue::Index { base, index } => {
+            mir_value_mentions_bytes(base, ty_info) || mir_value_mentions_bytes(index, ty_info)
+        }
+        MirValue::Not(inner) => mir_value_mentions_bytes(inner, ty_info),
+        MirValue::Binary { lhs, rhs, .. } => {
+            mir_value_mentions_bytes(lhs, ty_info) || mir_value_mentions_bytes(rhs, ty_info)
+        }
+        MirValue::MapLiteral(entries) => entries.iter().any(|(k, v)| {
+            mir_value_mentions_bytes(k, ty_info) || mir_value_mentions_bytes(v, ty_info)
+        }),
+        _ => false,
+    }
+}
+
+fn func_has_bytes_ops(func: &MirFunction, ty_info: &FunctionTypeInfo<'_>) -> bool {
+    if is_bytes_type(&func.ret_ty) || func_has_dynamic_params(func) {
+        return true;
+    }
+    if ty_info.var_types.values().any(is_bytes_type) {
+        return true;
+    }
+    for bb in &func.blocks {
+        for stmt in &bb.stmts {
+            match stmt {
+                MirStmt::Require { cond, .. } => {
+                    if mir_value_mentions_bytes(cond, ty_info) {
+                        return true;
+                    }
+                }
+                MirStmt::Assign { target, value } => {
+                    if mir_value_mentions_bytes(target, ty_info) || mir_value_mentions_bytes(value, ty_info) {
+                        return true;
+                    }
+                }
+                MirStmt::CheckedBinOp { lhs, rhs, ty, .. }
+                    if is_bytes_type(ty)
+                        || mir_value_mentions_bytes(lhs, ty_info)
+                        || mir_value_mentions_bytes(rhs, ty_info) =>
+                {
+                    return true;
+                }
+                _ => {}
+            }
+        }
+        match &bb.terminator {
+            MirTerminator::Return(Some(v)) | MirTerminator::Branch { cond: v, .. }
+                if mir_value_mentions_bytes(v, ty_info) =>
+            {
+                return true;
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+fn collect_str_lits_from_val(val: &MirValue, map: &mut BTreeMap<String, (String, usize)>) {
+    match val {
+        MirValue::Str(s) => {
+            if !map.contains_key(s) {
+                let id = map.len();
+                map.insert(s.clone(), (format!("@.zstr_{id}"), s.len()));
+            }
+        }
+        MirValue::Index { base, index } => {
+            collect_str_lits_from_val(base, map);
+            collect_str_lits_from_val(index, map);
+        }
+        MirValue::Not(inner) => collect_str_lits_from_val(inner, map),
+        MirValue::Binary { lhs, rhs, .. } => {
+            collect_str_lits_from_val(lhs, map);
+            collect_str_lits_from_val(rhs, map);
+        }
+        MirValue::MapLiteral(entries) => {
+            for (k, v) in entries {
+                collect_str_lits_from_val(k, map);
+                collect_str_lits_from_val(v, map);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_str_lits_from_func(func: &MirFunction, map: &mut BTreeMap<String, (String, usize)>) {
+    for bb in &func.blocks {
+        for stmt in &bb.stmts {
+            match stmt {
+                MirStmt::Require { cond, .. } => collect_str_lits_from_val(cond, map),
+                MirStmt::Assign { target, value } => {
+                    collect_str_lits_from_val(target, map);
+                    collect_str_lits_from_val(value, map);
+                }
+                MirStmt::CheckedBinOp { lhs, rhs, .. } => {
+                    collect_str_lits_from_val(lhs, map);
+                    collect_str_lits_from_val(rhs, map);
+                }
+                _ => {}
+            }
+        }
+        match &bb.terminator {
+            MirTerminator::Return(Some(v)) | MirTerminator::Branch { cond: v, .. } => {
+                collect_str_lits_from_val(v, map);
+            }
+            _ => {}
+        }
+    }
+}
+
 fn func_has_external_call(func: &MirFunction) -> bool {
     func.blocks
         .iter()
@@ -578,8 +701,10 @@ fn build_record_param_map(func: &MirFunction) -> BTreeMap<String, String> {
     map
 }
 
-fn propagate_expected_address(
+#[allow(clippy::too_many_arguments)]
+fn propagate_expected_map_value(
     val: &MirValue,
+    expected_val_ty: &MirType,
     local_defs: &BTreeMap<String, Vec<MirValue>>,
     rec_map: &BTreeMap<String, String>,
     var_types: &BTreeMap<String, MirType>,
@@ -602,7 +727,7 @@ fn propagate_expected_address(
                         key,
                         MirType::Map {
                             key: Box::new(key_ty),
-                            value: Box::new(MirType::Address),
+                            value: Box::new(expected_val_ty.clone()),
                         },
                     );
                     return true;
@@ -614,8 +739,9 @@ fn propagate_expected_address(
             let mut changed = false;
             if let Some(defs) = local_defs.get(n) {
                 for def in defs {
-                    changed |= propagate_expected_address(
+                    changed |= propagate_expected_map_value(
                         def,
+                        expected_val_ty,
                         local_defs,
                         rec_map,
                         var_types,
@@ -709,18 +835,21 @@ impl ModuleTypeInfo {
                                                         e.insert(t);
                                                         changed = true;
                                                     }
-                                                } else if matches!(field_types.get(&key), Some(MirType::Address)) {
-                                                    let mut visited = BTreeSet::new();
-                                                    if propagate_expected_address(
-                                                        value,
-                                                        &local_defs,
-                                                        &rec_map,
-                                                        &var_types,
-                                                        &mut field_types,
-                                                        &mut visited,
-                                                        allow_default_key,
-                                                    ) {
-                                                        changed = true;
+                                                } else if let Some(exp_ty) = field_types.get(&key).cloned() {
+                                                    if matches!(exp_ty, MirType::Address | MirType::String | MirType::Bytes) {
+                                                        let mut visited = BTreeSet::new();
+                                                        if propagate_expected_map_value(
+                                                            value,
+                                                            &exp_ty,
+                                                            &local_defs,
+                                                            &rec_map,
+                                                            &var_types,
+                                                            &mut field_types,
+                                                            &mut visited,
+                                                            allow_default_key,
+                                                        ) {
+                                                            changed = true;
+                                                        }
                                                     }
                                                 }
                                             }
@@ -729,7 +858,9 @@ impl ModuleTypeInfo {
                                                     let rec = rec_map.get(rbase).cloned().unwrap_or_else(|| rbase.clone());
                                                     let key = (rec, field.clone());
                                                     if let Some(t) = vty {
-                                                        if matches!(t, MirType::Address) && !field_types.contains_key(&key) {
+                                                        if matches!(t, MirType::Address | MirType::String | MirType::Bytes)
+                                                            && !field_types.contains_key(&key)
+                                                        {
                                                             let key_ty = match infer_val_type_with(index, &rec_map, &var_types, &field_types, true) {
                                                                 Some(kt) => Some(kt),
                                                                 None if allow_default_key => Some(MirType::Uint(128)),
@@ -740,24 +871,27 @@ impl ModuleTypeInfo {
                                                                     key,
                                                                     MirType::Map {
                                                                         key: Box::new(kt),
-                                                                        value: Box::new(MirType::Address),
+                                                                        value: Box::new(t),
                                                                     },
                                                                 );
                                                                 changed = true;
                                                             }
                                                         }
-                                                    } else if matches!(field_types.get(&key), Some(MirType::Map { value, .. }) if matches!(value.as_ref(), MirType::Address)) {
-                                                        let mut visited = BTreeSet::new();
-                                                        if propagate_expected_address(
-                                                            value,
-                                                            &local_defs,
-                                                            &rec_map,
-                                                            &var_types,
-                                                            &mut field_types,
-                                                            &mut visited,
-                                                            allow_default_key,
-                                                        ) {
-                                                            changed = true;
+                                                    } else if let Some(MirType::Map { value: val_ty, .. }) = field_types.get(&key).cloned() {
+                                                        if matches!(val_ty.as_ref(), MirType::Address | MirType::String | MirType::Bytes) {
+                                                            let mut visited = BTreeSet::new();
+                                                            if propagate_expected_map_value(
+                                                                value,
+                                                                val_ty.as_ref(),
+                                                                &local_defs,
+                                                                &rec_map,
+                                                                &var_types,
+                                                                &mut field_types,
+                                                                &mut visited,
+                                                                allow_default_key,
+                                                            ) {
+                                                                changed = true;
+                                                            }
                                                         }
                                                     }
                                                 }
@@ -782,11 +916,12 @@ impl ModuleTypeInfo {
                                     _ => {}
                                 }
                             }
-                            if matches!(func.ret_ty, MirType::Address) {
+                            if matches!(func.ret_ty, MirType::Address | MirType::String | MirType::Bytes) {
                                 if let MirTerminator::Return(Some(ret_val)) = &bb.terminator {
                                     let mut visited = BTreeSet::new();
-                                    if propagate_expected_address(
+                                    if propagate_expected_map_value(
                                         ret_val,
+                                        &func.ret_ty,
                                         &local_defs,
                                         &rec_map,
                                         &var_types,
@@ -897,6 +1032,10 @@ impl<'a> FunctionTypeInfo<'a> {
 
     fn is_address_val(&self, val: &MirValue) -> bool {
         matches!(self.infer_val_type(val), Some(MirType::Address))
+    }
+
+    fn is_bytes_val(&self, val: &MirValue) -> bool {
+        matches!(self.infer_val_type(val), Some(MirType::String | MirType::Bytes))
     }
 
     fn resource_op_bits(&self, target: &MirValue, amount: &MirValue) -> Option<u16> {
@@ -1087,6 +1226,53 @@ fn emit_rust_pubkey_expr(
     }
 }
 
+fn emit_rust_bytes_parts(
+    val: &MirValue,
+    record_types: &BTreeMap<String, String>,
+    locals: &BTreeSet<String>,
+    ty_info: &FunctionTypeInfo<'_>,
+    buf_name: &str,
+    len_name: &str,
+) -> Option<(String, String, String)> {
+    match val {
+        MirValue::Str(s) => {
+            let bytes = s.as_bytes();
+            let slice = format_byte_slice_rs(bytes);
+            Some((
+                String::new(),
+                format!("({slice}).as_ptr()"),
+                format!("{}usize", bytes.len()),
+            ))
+        }
+        MirValue::Local(name) => {
+            if locals.contains(name) && matches!(ty_info.var_types.get(name), Some(MirType::String | MirType::Bytes)) {
+                let ident = sanitize_ident(name);
+                Some((
+                    String::new(),
+                    format!("{ident}_buf.as_ptr()"),
+                    format!("{ident}_len"),
+                ))
+            } else if ty_info.is_bytes_val(val) {
+                let key = const_hash_key_128(&format!("local.{name}"));
+                let setup = format!(
+                    "let mut {buf_name} = [0u8; MAX_BYTES_LEN]; let {len_name} = kv_get_bytes(data, data_len, 0x{key:032x}u128, &mut {buf_name}); "
+                );
+                Some((setup, format!("{buf_name}.as_ptr()"), len_name.to_string()))
+            } else {
+                None
+            }
+        }
+        MirValue::Field { .. } | MirValue::Index { .. } if ty_info.is_bytes_val(val) => {
+            let key = emit_rust_key_expr(val, record_types, locals, Some(ty_info));
+            let setup = format!(
+                "let mut {buf_name} = [0u8; MAX_BYTES_LEN]; let {len_name} = kv_get_bytes(data, data_len, {key}, &mut {buf_name}); "
+            );
+            Some((setup, format!("{buf_name}.as_ptr()"), len_name.to_string()))
+        }
+        _ => None,
+    }
+}
+
 fn emit_rust_value_raw(
     val: &MirValue,
     record_types: &BTreeMap<String, String>,
@@ -1126,6 +1312,17 @@ fn emit_rust_value_raw(
         MirValue::Binary { op, lhs, rhs } => {
             if let (Some(ti), MirBinOp::Eq | MirBinOp::NotEq) = (ty_info, op) {
                 let eq_res = if matches!(op, MirBinOp::Eq) { ("1u128", "0u128") } else { ("0u128", "1u128") };
+                if ti.is_bytes_val(lhs) || ti.is_bytes_val(rhs) {
+                    if let (Some((ls, lp, ll)), Some((rs, rp, rl))) = (
+                        emit_rust_bytes_parts(lhs, record_types, locals, ti, "_lb", "_ll"),
+                        emit_rust_bytes_parts(rhs, record_types, locals, ti, "_rb", "_rl"),
+                    ) {
+                        return format!(
+                            "({{ {ls}{rs}if bytes_eq({lp}, {ll}, {rp}, {rl}) {{ {} }} else {{ {} }} }})",
+                            eq_res.0, eq_res.1
+                        );
+                    }
+                }
                 if let (Some(lpk), Some(rpk)) = (
                     emit_rust_pubkey_expr(lhs, record_types, locals, ti),
                     emit_rust_pubkey_expr(rhs, record_types, locals, ti),
@@ -1227,7 +1424,18 @@ fn emit_rust_stmt(
             } else if let MirValue::Local(name) = target {
                 let ident = sanitize_ident(name);
                 if locals.contains(name) {
-                    if matches!(ty_info.var_types.get(name), Some(MirType::Address)) {
+                    if matches!(ty_info.var_types.get(name), Some(MirType::String | MirType::Bytes)) {
+                        if let Some((setup, ptr_expr, len_expr)) =
+                            emit_rust_bytes_parts(value, record_types, locals, ty_info, "_sb", "_sl")
+                        {
+                            out.push_str(&format!(
+                                "                {{ {setup}let _src_p = {ptr_expr}; let _src_l = {len_expr}; if _src_l > MAX_BYTES_LEN {{ return 9; }} let mut _bi = 0usize; while _bi < _src_l {{ {ident}_buf[_bi] = *_src_p.add(_bi); _bi += 1; }} {ident}_len = _src_l; {ident} = _src_l as u128; }}\n"
+                            ));
+                        } else {
+                            let ve = emit_rust_value(value, record_types, locals, ty_info);
+                            out.push_str(&format!("                {ident} = {ve};\n"));
+                        }
+                    } else if matches!(ty_info.var_types.get(name), Some(MirType::Address)) {
                         if let Some(pk_expr) = emit_rust_pubkey_expr(value, record_types, locals, ty_info) {
                             out.push_str(&format!(
                                 "                {ident}_pk = {pk_expr};\n\
@@ -1248,7 +1456,20 @@ fn emit_rust_stmt(
                     }
                 } else {
                     let key = const_hash_key_128(&format!("local.{name}"));
-                    if ty_info.is_address_val(target) {
+                    if ty_info.is_bytes_val(target) {
+                        if let Some((setup, ptr_expr, len_expr)) =
+                            emit_rust_bytes_parts(value, record_types, locals, ty_info, "_sb", "_sl")
+                        {
+                            out.push_str(&format!(
+                                "                {{ {setup}let _rc = kv_set_bytes(data, data_len, 0x{key:032x}u128, {ptr_expr}, {len_expr}); if _rc != 0 {{ return _rc; }} }}\n"
+                            ));
+                        } else {
+                            let ve = emit_rust_value(value, record_types, locals, ty_info);
+                            out.push_str(&format!(
+                                "                {{ let _rc = kv_set(data, data_len, 0x{key:032x}u128, {ve}); if _rc != 0 {{ return _rc; }} }}\n"
+                            ));
+                        }
+                    } else if ty_info.is_address_val(target) {
                         if let Some(pk_expr) = emit_rust_pubkey_expr(value, record_types, locals, ty_info) {
                             out.push_str(&format!(
                                 "                {{ let _pk = {pk_expr}; let _rc = kv_set_pubkey(data, data_len, 0x{key:032x}u128, &_pk); if _rc != 0 {{ return _rc; }} }}\n"
@@ -1272,7 +1493,20 @@ fn emit_rust_stmt(
                 }
             } else {
                 let key = emit_rust_key_expr(target, record_types, locals, Some(ty_info));
-                if ty_info.is_address_val(target) {
+                if ty_info.is_bytes_val(target) {
+                    if let Some((setup, ptr_expr, len_expr)) =
+                        emit_rust_bytes_parts(value, record_types, locals, ty_info, "_sb", "_sl")
+                    {
+                        out.push_str(&format!(
+                            "                {{ {setup}let _rc = kv_set_bytes(data, data_len, {key}, {ptr_expr}, {len_expr}); if _rc != 0 {{ return _rc; }} }}\n"
+                        ));
+                    } else {
+                        let ve = emit_rust_value(value, record_types, locals, ty_info);
+                        out.push_str(&format!(
+                            "                {{ let _rc = kv_set(data, data_len, {key}, {ve}); if _rc != 0 {{ return _rc; }} }}\n"
+                        ));
+                    }
+                } else if ty_info.is_address_val(target) {
                     if let Some(pk_expr) = emit_rust_pubkey_expr(value, record_types, locals, ty_info) {
                         out.push_str(&format!(
                             "                {{ let _pk = {pk_expr}; let _rc = kv_set_pubkey(data, data_len, {key}, &_pk); if _rc != 0 {{ return _rc; }} }}\n"
@@ -1346,7 +1580,28 @@ fn emit_rust_stmt(
                         let eq_res = if matches!(op, MirBinOp::Eq) { ("1u128", "0u128") } else { ("0u128", "1u128") };
                         let is_zero_rhs = matches!(rhs, MirValue::Int(s) if parse_u128_lit(s) == 0);
                         let is_zero_lhs = matches!(lhs, MirValue::Int(s) if parse_u128_lit(s) == 0);
-                        if let (Some(lpk), Some(rpk)) = (
+                        if ty_info.is_bytes_val(lhs) || ty_info.is_bytes_val(rhs) {
+                            if let (Some((ls, lp, ll)), Some((rs, rp, rl))) = (
+                                emit_rust_bytes_parts(lhs, record_types, locals, ty_info, "_lb", "_ll"),
+                                emit_rust_bytes_parts(rhs, record_types, locals, ty_info, "_rb", "_rl"),
+                            ) {
+                                if ls.is_empty() && rs.is_empty() {
+                                    format!(
+                                        "if bytes_eq({lp}, {ll}, {rp}, {rl}) {{ {} }} else {{ {} }}",
+                                        eq_res.0, eq_res.1
+                                    )
+                                } else {
+                                    format!(
+                                        "{{ {ls}{rs}if bytes_eq({lp}, {ll}, {rp}, {rl}) {{ {} }} else {{ {} }} }}",
+                                        eq_res.0, eq_res.1
+                                    )
+                                }
+                            } else if matches!(op, MirBinOp::Eq) {
+                                format!("if ({l}) == ({r}) {{ 1u128 }} else {{ 0u128 }}")
+                            } else {
+                                format!("if ({l}) != ({r}) {{ 1u128 }} else {{ 0u128 }}")
+                            }
+                        } else if let (Some(lpk), Some(rpk)) = (
                             emit_rust_pubkey_expr(lhs, record_types, locals, ty_info),
                             emit_rust_pubkey_expr(rhs, record_types, locals, ty_info),
                         ) {
@@ -1604,45 +1859,98 @@ fn emit_rust_function(
     ));
 
     // Strict instruction length bounds check (no silent zero-padding on truncated ix_data)
-    // Wire ABI: discriminant (1 byte), then params (Address = 32 bytes raw pubkey, others = 16 bytes LE u128).
-    let min_ix_len: usize = 1 + func.params.iter().map(|(_, ty, _)| param_wire_size(ty)).sum::<usize>();
-    out.push_str(&format!("    if ix_len < {min_ix_len} {{ return 9; }}\n"));
-
-    // Bind function parameters from instruction_data[1..]
-    // before auth checks so expressions like `by config.owner` can read record ID params.
+    // Wire ABI: discriminant (1 byte), then params:
+    //   Address = 32 bytes raw pubkey
+    //   String / Bytes = Borsh u32 LE length + raw bytes (max MAX_BYTES_LEN)
+    //   scalars = 16 bytes LE u128
     let param_names: BTreeSet<String> = func.params.iter().map(|(n, _, _)| n.clone()).collect();
-    let mut param_off: usize = 1;
-    for (name, pty, _) in &func.params {
-        let ident = sanitize_ident(name);
-        if matches!(pty, MirType::Address) {
-            out.push_str(&format!(
-                "    let mut {ident}_pk: [u8; 32] = read_arg_pubkey(ix_data, ix_len, {param_off});\n\
-                 \x20   let mut {ident}: u128 = hash_pubkey({ident}_pk.as_ptr());\n"
-            ));
-            if is_init {
-                out.push_str(&format!("    if pubkey_is_zero({ident}_pk.as_ptr()) {{ return 17; }}\n"));
-            }
-        } else {
-            out.push_str(&format!(
-                "    let mut {ident}: u128 = read_arg_u128_at(ix_data, ix_len, {param_off});\n"
-            ));
+    if func_has_dynamic_params(func) {
+        out.push_str("    let mut _ix_off: usize = 1;\n");
+        out.push_str("    if ix_len < 1 { return 9; }\n");
+        for (name, pty, _) in &func.params {
+            let ident = sanitize_ident(name);
             match pty {
-                MirType::Bool => {
-                    out.push_str(&format!("    if {ident} > 1 {{ return 9; }}\n"));
-                }
-                MirType::Uint(bits) | MirType::Amount { bits, .. } if *bits > 0 && *bits < 128 => {
-                    out.push_str(&format!("    if ({ident} >> {bits}) != 0 {{ return 9; }}\n"));
-                }
-                MirType::Int(bits) if *bits > 0 && *bits < 128 => {
-                    let (min_v, max_v) = signed_bounds(*bits);
+                MirType::Address => {
                     out.push_str(&format!(
-                        "    if ({ident} as i128) < {min_v}i128 || ({ident} as i128) > {max_v}i128 {{ return 9; }}\n"
+                        "    let _arg_end = match _ix_off.checked_add(32) {{ Some(v) if v <= ix_len => v, _ => return 9 }};\n\
+                         \x20   let mut {ident}_pk: [u8; 32] = read_arg_pubkey(ix_data, ix_len, _ix_off);\n\
+                         \x20   let mut {ident}: u128 = hash_pubkey({ident}_pk.as_ptr());\n\
+                         \x20   _ix_off = _arg_end;\n"
+                    ));
+                    if is_init {
+                        out.push_str(&format!("    if pubkey_is_zero({ident}_pk.as_ptr()) {{ return 17; }}\n"));
+                    }
+                }
+                MirType::String | MirType::Bytes => {
+                    out.push_str(&format!(
+                        "    let mut {ident}_buf: [u8; MAX_BYTES_LEN] = [0u8; MAX_BYTES_LEN];\n\
+                         \x20   let mut {ident}_len: usize = match read_arg_bytes(ix_data, ix_len, &mut _ix_off, &mut {ident}_buf) {{ Ok(n) => n, Err(e) => return e }};\n\
+                         \x20   let mut {ident}: u128 = {ident}_len as u128;\n"
                     ));
                 }
-                _ => {}
+                _ => {
+                    out.push_str(&format!(
+                        "    let _arg_end = match _ix_off.checked_add(16) {{ Some(v) if v <= ix_len => v, _ => return 9 }};\n\
+                         \x20   let mut {ident}: u128 = read_arg_u128_at(ix_data, ix_len, _ix_off);\n\
+                         \x20   _ix_off = _arg_end;\n"
+                    ));
+                    match pty {
+                        MirType::Bool => {
+                            out.push_str(&format!("    if {ident} > 1 {{ return 9; }}\n"));
+                        }
+                        MirType::Uint(bits) | MirType::Amount { bits, .. } if *bits > 0 && *bits < 128 => {
+                            out.push_str(&format!("    if ({ident} >> {bits}) != 0 {{ return 9; }}\n"));
+                        }
+                        MirType::Int(bits) if *bits > 0 && *bits < 128 => {
+                            let (min_v, max_v) = signed_bounds(*bits);
+                            out.push_str(&format!(
+                                "    if ({ident} as i128) < {min_v}i128 || ({ident} as i128) > {max_v}i128 {{ return 9; }}\n"
+                            ));
+                        }
+                        _ => {}
+                    }
+                }
             }
         }
-        param_off += param_wire_size(pty);
+    } else {
+        let min_ix_len: usize = 1 + func.params.iter().map(|(_, ty, _)| param_wire_size(ty)).sum::<usize>();
+        out.push_str(&format!("    if ix_len < {min_ix_len} {{ return 9; }}\n"));
+
+        // Bind function parameters from instruction_data[1..]
+        // before auth checks so expressions like `by config.owner` can read record ID params.
+        let mut param_off: usize = 1;
+        for (name, pty, _) in &func.params {
+            let ident = sanitize_ident(name);
+            if matches!(pty, MirType::Address) {
+                out.push_str(&format!(
+                    "    let mut {ident}_pk: [u8; 32] = read_arg_pubkey(ix_data, ix_len, {param_off});\n\
+                     \x20   let mut {ident}: u128 = hash_pubkey({ident}_pk.as_ptr());\n"
+                ));
+                if is_init {
+                    out.push_str(&format!("    if pubkey_is_zero({ident}_pk.as_ptr()) {{ return 17; }}\n"));
+                }
+            } else {
+                out.push_str(&format!(
+                    "    let mut {ident}: u128 = read_arg_u128_at(ix_data, ix_len, {param_off});\n"
+                ));
+                match pty {
+                    MirType::Bool => {
+                        out.push_str(&format!("    if {ident} > 1 {{ return 9; }}\n"));
+                    }
+                    MirType::Uint(bits) | MirType::Amount { bits, .. } if *bits > 0 && *bits < 128 => {
+                        out.push_str(&format!("    if ({ident} >> {bits}) != 0 {{ return 9; }}\n"));
+                    }
+                    MirType::Int(bits) if *bits > 0 && *bits < 128 => {
+                        let (min_v, max_v) = signed_bounds(*bits);
+                        out.push_str(&format!(
+                            "    if ({ident} as i128) < {min_v}i128 || ({ident} as i128) > {max_v}i128 {{ return 9; }}\n"
+                        ));
+                    }
+                    _ => {}
+                }
+            }
+            param_off += param_wire_size(pty);
+        }
     }
 
     // Runtime multi-PDA & dynamic seed validation via sol_try_find_program_address
@@ -1798,6 +2106,12 @@ fn emit_rust_function(
             if matches!(ty_info.var_types.get(name), Some(MirType::Address)) {
                 out.push_str(&format!("    let mut {ident}_pk: [u8; 32] = [0u8; 32];\n"));
             }
+            if matches!(ty_info.var_types.get(name), Some(MirType::String | MirType::Bytes)) {
+                out.push_str(&format!(
+                    "    let mut {ident}_buf: [u8; MAX_BYTES_LEN] = [0u8; MAX_BYTES_LEN];\n\
+                     \x20   let mut {ident}_len: usize = 0;\n"
+                ));
+            }
         }
     }
 
@@ -1821,7 +2135,28 @@ fn emit_rust_function(
         }
         match &bb.terminator {
             MirTerminator::Return(Some(val)) => {
-                if let Some(pk_expr) = emit_rust_pubkey_expr(val, &record_types, &locals, &ty_info)
+                if is_bytes_type(&func.ret_ty) || ty_info.is_bytes_val(val) {
+                    if let Some((setup, ptr_expr, len_expr)) =
+                        emit_rust_bytes_parts(val, &record_types, &locals, &ty_info, "_ret_b", "_ret_l")
+                    {
+                        out.push_str(&format!("                {setup}\n"));
+                        if is_init {
+                            out.push_str("                { let _rc = kv_set(data, data_len, INIT_KEY, 1u128); if _rc != 0 { return _rc; } }\n");
+                        }
+                        out.push_str(&format!(
+                            "                set_return_bytes({ptr_expr}, {len_expr});\n"
+                        ));
+                        out.push_str("                return 0;\n");
+                    } else {
+                        let ve = emit_rust_value(val, &record_types, &locals, &ty_info);
+                        out.push_str(&format!("                let _ret = {ve};\n"));
+                        if is_init {
+                            out.push_str("                { let _rc = kv_set(data, data_len, INIT_KEY, 1u128); if _rc != 0 { return _rc; } }\n");
+                        }
+                        out.push_str("                set_return_u128(_ret);\n");
+                        out.push_str("                return 0;\n");
+                    }
+                } else if let Some(pk_expr) = emit_rust_pubkey_expr(val, &record_types, &locals, &ty_info)
                     .filter(|_| matches!(func.ret_ty, MirType::Address) || ty_info.is_address_val(val))
                 {
                     out.push_str(&format!("                let _ret_pk = {pk_expr};\n"));
@@ -1885,10 +2220,15 @@ struct LlvmLowerCtx {
     field_types: BTreeMap<(String, String), MirType>,
     local_slots: BTreeMap<String, String>,
     local_pk_slots: BTreeMap<String, String>,
+    local_bytes_slots: BTreeMap<String, (String, String)>,
     event_globals: BTreeMap<String, (String, usize)>,
+    str_globals: BTreeMap<String, (String, usize)>,
     pda_seed_globals: Vec<(String, usize)>,
     ret_slot: Option<String>,
     ret_pk_slot: Option<String>,
+    ret_bytes_slot: Option<String>,
+    bytes_tmp_a: Option<String>,
+    bytes_tmp_b: Option<String>,
     pk_tmp_a: Option<String>,
     pk_tmp_b: Option<String>,
     pk_auth_slot: Option<String>,
@@ -1909,10 +2249,15 @@ impl LlvmLowerCtx {
             field_types: mod_info.field_types.clone(),
             local_slots: BTreeMap::new(),
             local_pk_slots: BTreeMap::new(),
+            local_bytes_slots: BTreeMap::new(),
             event_globals: BTreeMap::new(),
+            str_globals: BTreeMap::new(),
             pda_seed_globals: Vec::new(),
             ret_slot: None,
             ret_pk_slot: None,
+            ret_bytes_slot: None,
+            bytes_tmp_a: None,
+            bytes_tmp_b: None,
             pk_tmp_a: None,
             pk_tmp_b: None,
             pk_auth_slot: None,
@@ -1937,6 +2282,47 @@ impl LlvmLowerCtx {
             infer_val_type_with(val, &self.record_types, &self.var_types, &self.field_types, false),
             Some(MirType::Address)
         )
+    }
+
+    fn is_bytes_val(&self, val: &MirValue) -> bool {
+        matches!(
+            infer_val_type_with(val, &self.record_types, &self.var_types, &self.field_types, false),
+            Some(MirType::String | MirType::Bytes)
+        )
+    }
+
+    fn lower_bytes_val(&mut self, out: &mut String, val: &MirValue, scratch: &str) -> Option<(String, String)> {
+        match val {
+            MirValue::Str(s) => {
+                let (sym, len) = self.str_globals.get(s)?.clone();
+                Some((sym, format!("{len}")))
+            }
+            MirValue::Local(name) => {
+                if let Some((buf_slot, len_slot)) = self.local_bytes_slots.get(name).cloned() {
+                    let lv = self.fresh("blen");
+                    out.push_str(&format!("  {lv} = load i64, ptr {len_slot}, align 1\n"));
+                    Some((buf_slot, lv))
+                } else if self.is_bytes_val(val) {
+                    let key = self.lower_key(out, val);
+                    let lv = self.fresh("blen");
+                    out.push_str(&format!(
+                        "  {lv} = call i64 @zork_kv_get_bytes(ptr %data, i64 %data_len, i128 {key}, ptr {scratch}, i64 {MAX_BYTES_LEN})\n"
+                    ));
+                    Some((scratch.to_string(), lv))
+                } else {
+                    None
+                }
+            }
+            MirValue::Field { .. } | MirValue::Index { .. } if self.is_bytes_val(val) => {
+                let key = self.lower_key(out, val);
+                let lv = self.fresh("blen");
+                out.push_str(&format!(
+                    "  {lv} = call i64 @zork_kv_get_bytes(ptr %data, i64 %data_len, i128 {key}, ptr {scratch}, i64 {MAX_BYTES_LEN})\n"
+                ));
+                Some((scratch.to_string(), lv))
+            }
+            _ => None,
+        }
     }
 
     fn resource_op_bits(&self, target: &MirValue, amount: &MirValue) -> Option<u16> {
@@ -2113,6 +2499,32 @@ impl LlvmLowerCtx {
             }
             MirValue::Binary { op, lhs, rhs } => {
                 if matches!(op, MirBinOp::Eq | MirBinOp::NotEq) {
+                    if (self.is_bytes_val(lhs) || self.is_bytes_val(rhs))
+                        && self.bytes_tmp_a.is_some()
+                        && self.bytes_tmp_b.is_some()
+                    {
+                        let ba = self.bytes_tmp_a.clone().unwrap();
+                        let bb = self.bytes_tmp_b.clone().unwrap();
+                        if let (Some((lp, ll)), Some((rp, rl))) = (
+                            self.lower_bytes_val(out, lhs, &ba),
+                            self.lower_bytes_val(out, rhs, &bb),
+                        ) {
+                            let eq = self.fresh("by_eq");
+                            out.push_str(&format!(
+                                "  {eq} = call i1 @zork_bytes_eq(ptr {lp}, i64 {ll}, ptr {rp}, i64 {rl})\n"
+                            ));
+                            let res1 = if matches!(op, MirBinOp::Eq) {
+                                eq
+                            } else {
+                                let ne = self.fresh("by_ne");
+                                out.push_str(&format!("  {ne} = xor i1 {eq}, 1\n"));
+                                ne
+                            };
+                            let dst = self.fresh("bin");
+                            out.push_str(&format!("  {dst} = zext i1 {res1} to i128\n"));
+                            return dst;
+                        }
+                    }
                     if let (Some(ta), Some(tb)) = (self.pk_tmp_a.clone(), self.pk_tmp_b.clone()) {
                         let is_zero_rhs = matches!(rhs.as_ref(), MirValue::Int(s) if parse_u128_lit(s) == 0);
                         let is_zero_lhs = matches!(lhs.as_ref(), MirValue::Int(s) if parse_u128_lit(s) == 0);
@@ -2304,7 +2716,22 @@ impl LlvmLowerCtx {
                     }
                 } else if let MirValue::Local(name) = target {
                     if let Some(slot) = self.local_slots.get(name).cloned() {
-                        if let (Some(pk_slot), Some(ta)) = (self.local_pk_slots.get(name).cloned(), self.pk_tmp_a.clone()) {
+                        if let (Some((bslot, lslot)), Some(ba)) =
+                            (self.local_bytes_slots.get(name).cloned(), self.bytes_tmp_a.clone())
+                        {
+                            if let Some((src_ptr, src_len)) = self.lower_bytes_val(out, value, &ba) {
+                                out.push_str(&format!(
+                                    "  call void @zork_copy_bytes(ptr {bslot}, ptr {src_ptr}, i64 {src_len})\n"
+                                ));
+                                out.push_str(&format!("  store i64 {src_len}, ptr {lslot}, align 1\n"));
+                                let lz = self.fresh("blen_z");
+                                out.push_str(&format!("  {lz} = zext i64 {src_len} to i128\n"));
+                                out.push_str(&format!("  store i128 {lz}, ptr {slot}, align 1\n"));
+                            } else {
+                                let vv = self.lower_val(out, value);
+                                out.push_str(&format!("  store i128 {vv}, ptr {slot}, align 1\n"));
+                            }
+                        } else if let (Some(pk_slot), Some(ta)) = (self.local_pk_slots.get(name).cloned(), self.pk_tmp_a.clone()) {
                             if let Some(src_ptr) = self.lower_pubkey_ptr(out, value, &ta) {
                                 out.push_str(&format!("  call void @zork_copy_pubkey32(ptr {pk_slot}, ptr {src_ptr})\n"));
                                 let h = self.fresh("pk_h");
@@ -2320,6 +2747,33 @@ impl LlvmLowerCtx {
                         } else {
                             let vv = self.lower_val(out, value);
                             out.push_str(&format!("  store i128 {vv}, ptr {slot}, align 1\n"));
+                        }
+                    } else if self.is_bytes_val(target) {
+                        if let Some(ba) = self.bytes_tmp_a.clone() {
+                            if let Some((src_ptr, src_len)) = self.lower_bytes_val(out, value, &ba) {
+                                let key = self.lower_key(out, target);
+                                let rc = self.fresh("rc");
+                                out.push_str(&format!(
+                                    "  {rc} = call i64 @zork_kv_set_bytes(ptr %data, i64 %data_len, i128 {key}, ptr {src_ptr}, i64 {src_len})\n"
+                                ));
+                                self.check_rc(out, &rc);
+                            } else {
+                                let vv = self.lower_val(out, value);
+                                let key = self.lower_key(out, target);
+                                let rc = self.fresh("rc");
+                                out.push_str(&format!(
+                                    "  {rc} = call i64 @zork_kv_set(ptr %data, i64 %data_len, i128 {key}, i128 {vv})\n"
+                                ));
+                                self.check_rc(out, &rc);
+                            }
+                        } else {
+                            let vv = self.lower_val(out, value);
+                            let key = self.lower_key(out, target);
+                            let rc = self.fresh("rc");
+                            out.push_str(&format!(
+                                "  {rc} = call i64 @zork_kv_set(ptr %data, i64 %data_len, i128 {key}, i128 {vv})\n"
+                            ));
+                            self.check_rc(out, &rc);
                         }
                     } else if self.is_address_val(target) {
                         if let Some(ta) = self.pk_tmp_a.clone() {
@@ -2347,6 +2801,33 @@ impl LlvmLowerCtx {
                                 ));
                                 self.check_rc(out, &rc);
                             }
+                        } else {
+                            let vv = self.lower_val(out, value);
+                            let key = self.lower_key(out, target);
+                            let rc = self.fresh("rc");
+                            out.push_str(&format!(
+                                "  {rc} = call i64 @zork_kv_set(ptr %data, i64 %data_len, i128 {key}, i128 {vv})\n"
+                            ));
+                            self.check_rc(out, &rc);
+                        }
+                    } else {
+                        let vv = self.lower_val(out, value);
+                        let key = self.lower_key(out, target);
+                        let rc = self.fresh("rc");
+                        out.push_str(&format!(
+                            "  {rc} = call i64 @zork_kv_set(ptr %data, i64 %data_len, i128 {key}, i128 {vv})\n"
+                        ));
+                        self.check_rc(out, &rc);
+                    }
+                } else if self.is_bytes_val(target) {
+                    if let Some(ba) = self.bytes_tmp_a.clone() {
+                        if let Some((src_ptr, src_len)) = self.lower_bytes_val(out, value, &ba) {
+                            let key = self.lower_key(out, target);
+                            let rc = self.fresh("rc");
+                            out.push_str(&format!(
+                                "  {rc} = call i64 @zork_kv_set_bytes(ptr %data, i64 %data_len, i128 {key}, ptr {src_ptr}, i64 {src_len})\n"
+                            ));
+                            self.check_rc(out, &rc);
                         } else {
                             let vv = self.lower_val(out, value);
                             let key = self.lower_key(out, target);
@@ -2503,6 +2984,32 @@ impl LlvmLowerCtx {
                     MirBinOp::Eq | MirBinOp::NotEq | MirBinOp::Lt | MirBinOp::LtEq | MirBinOp::Gt | MirBinOp::GtEq => {
                         let mut handled_pk = false;
                         if matches!(op, MirBinOp::Eq | MirBinOp::NotEq) {
+                            if (self.is_bytes_val(lhs) || self.is_bytes_val(rhs))
+                                && self.bytes_tmp_a.is_some()
+                                && self.bytes_tmp_b.is_some()
+                            {
+                                let ba = self.bytes_tmp_a.clone().unwrap();
+                                let bb = self.bytes_tmp_b.clone().unwrap();
+                                if let (Some((lp, ll)), Some((rp, rl))) = (
+                                    self.lower_bytes_val(out, lhs, &ba),
+                                    self.lower_bytes_val(out, rhs, &bb),
+                                ) {
+                                    let eq = self.fresh("by_eq");
+                                    out.push_str(&format!(
+                                        "  {eq} = call i1 @zork_bytes_eq(ptr {lp}, i64 {ll}, ptr {rp}, i64 {rl})\n"
+                                    ));
+                                    let res1 = if matches!(op, MirBinOp::Eq) {
+                                        eq
+                                    } else {
+                                        let ne = self.fresh("by_ne");
+                                        out.push_str(&format!("  {ne} = xor i1 {eq}, 1\n"));
+                                        ne
+                                    };
+                                    out.push_str(&format!("  {res} = zext i1 {res1} to i128\n"));
+                                    handled_pk = true;
+                                }
+                            }
+                            if !handled_pk {
                             if let (Some(ta), Some(tb)) = (self.pk_tmp_a.clone(), self.pk_tmp_b.clone()) {
                                 let is_zero_rhs = matches!(rhs, MirValue::Int(s) if parse_u128_lit(s) == 0);
                                 let is_zero_lhs = matches!(lhs, MirValue::Int(s) if parse_u128_lit(s) == 0);
@@ -2552,6 +3059,7 @@ impl LlvmLowerCtx {
                                         handled_pk = true;
                                     }
                                 }
+                            }
                             }
                         }
                         if !handled_pk {
@@ -2930,6 +3438,26 @@ impl LlvmLowerCtx {
                 self.ret_pk_slot = Some(pslot);
             }
         }
+        let ti = FunctionTypeInfo {
+            record_types: &self.record_types,
+            var_types: self.var_types.clone(),
+            field_types: &self.field_types,
+        };
+        let needs_bytes = func_has_bytes_ops(func, &ti);
+        if needs_bytes {
+            let ba = self.fresh("bytes_tmp_a");
+            let bb = self.fresh("bytes_tmp_b");
+            let rb = self.fresh("ret_bytes_slot");
+            out.push_str(&format!("  {ba} = alloca [{MAX_BYTES_LEN} x i8], align 1\n"));
+            out.push_str(&format!("  {bb} = alloca [{MAX_BYTES_LEN} x i8], align 1\n"));
+            out.push_str(&format!("  {rb} = alloca [{} x i8], align 1\n", MAX_BYTES_LEN + 4));
+            if func_has_dynamic_params(func) {
+                out.push_str("  %ix_off_slot = alloca i64, align 1\n");
+            }
+            self.bytes_tmp_a = Some(ba);
+            self.bytes_tmp_b = Some(bb);
+            self.ret_bytes_slot = Some(rb);
+        }
         let pk_a = self.fresh("pk_tmp_a");
         let pk_b = self.fresh("pk_tmp_b");
         let pk_auth = self.fresh("pk_auth_slot");
@@ -2954,13 +3482,136 @@ impl LlvmLowerCtx {
                 let pk_slot = self.fresh("var_pk");
                 out.push_str(&format!("  {pk_slot} = alloca [32 x i8], align 1\n"));
                 out.push_str(&format!("  call void @zork_zero_pubkey32(ptr {pk_slot})\n"));
-                self.local_pk_slots.insert(name, pk_slot);
+                self.local_pk_slots.insert(name.clone(), pk_slot);
+            }
+            if matches!(self.var_types.get(&name), Some(MirType::String | MirType::Bytes)) {
+                let buf_slot = self.fresh("var_bytes");
+                let len_slot = self.fresh("var_blen");
+                out.push_str(&format!("  {buf_slot} = alloca [{MAX_BYTES_LEN} x i8], align 1\n"));
+                out.push_str(&format!("  {len_slot} = alloca i64, align 1\n"));
+                out.push_str(&format!("  store i64 0, ptr {len_slot}, align 1\n"));
+                self.local_bytes_slots.insert(name, (buf_slot, len_slot));
             }
         }
     }
 
     fn decode_params(&mut self, out: &mut String, func: &MirFunction, tag: &str) {
         if func.params.is_empty() {
+            return;
+        }
+        if func_has_dynamic_params(func) {
+            let ok0 = self.fresh("ix_ok0");
+            let ok0_lbl = format!("ix_pass0_{tag}");
+            let fail0_lbl = format!("ix_err0_{tag}");
+            out.push_str(&format!("  {ok0} = icmp sge i64 %ix_len, 1\n"));
+            out.push_str(&format!("  br i1 {ok0}, label %{ok0_lbl}, label %{fail0_lbl}\n"));
+            out.push_str(&format!("{fail0_lbl}:\n  ret i64 9\n"));
+            out.push_str(&format!("{ok0_lbl}:\n"));
+            let off_slot = "%ix_off_slot".to_string();
+            out.push_str(&format!("  store i64 1, ptr {off_slot}, align 1\n"));
+            for (name, pty, _) in &func.params {
+                match pty {
+                    MirType::String | MirType::Bytes => {
+                        let (bslot, lslot) = self
+                            .local_bytes_slots
+                            .get(name)
+                            .cloned()
+                            .expect("bytes local slot missing");
+                        let rc = self.fresh("brc");
+                        out.push_str(&format!(
+                            "  {rc} = call i64 @zork_read_arg_bytes(ptr %ix_data, i64 %ix_len, ptr {off_slot}, ptr {bslot}, ptr {lslot})\n"
+                        ));
+                        self.check_rc(out, &rc);
+                        if let Some(slot) = self.local_slots.get(name).cloned() {
+                            let lv = self.fresh("blen_v");
+                            let lz = self.fresh("blen_z");
+                            out.push_str(&format!("  {lv} = load i64, ptr {lslot}, align 1\n"));
+                            out.push_str(&format!("  {lz} = zext i64 {lv} to i128\n"));
+                            out.push_str(&format!("  store i128 {lz}, ptr {slot}, align 1\n"));
+                        }
+                    }
+                    MirType::Address => {
+                        let cur = self.fresh("cur_off");
+                        let end = self.fresh("end_off");
+                        let ov_pair = self.fresh("off_ov");
+                        let ov = self.fresh("off_ovf");
+                        let inb = self.fresh("off_inb");
+                        let bad = self.fresh("off_bad");
+                        let aok = format!("daddr_ok_{}", self.tmp_counter);
+                        let afail = format!("daddr_err_{}", self.tmp_counter);
+                        self.tmp_counter += 1;
+                        out.push_str(&format!("  {cur} = load i64, ptr {off_slot}, align 1\n"));
+                        out.push_str(&format!("  {ov_pair} = call {{ i64, i1 }} @llvm.uadd.with.overflow.i64(i64 {cur}, i64 32)\n"));
+                        out.push_str(&format!("  {end} = extractvalue {{ i64, i1 }} {ov_pair}, 0\n"));
+                        out.push_str(&format!("  {ov} = extractvalue {{ i64, i1 }} {ov_pair}, 1\n"));
+                        out.push_str(&format!("  {inb} = icmp ugt i64 {end}, %ix_len\n"));
+                        out.push_str(&format!("  {bad} = or i1 {ov}, {inb}\n"));
+                        out.push_str(&format!("  br i1 {bad}, label %{afail}, label %{aok}\n"));
+                        out.push_str(&format!("{afail}:\n  ret i64 9\n"));
+                        out.push_str(&format!("{aok}:\n"));
+                        let aptr = self.fresh("arg_ptr");
+                        out.push_str(&format!("  {aptr} = getelementptr i8, ptr %ix_data, i64 {cur}\n"));
+                        out.push_str(&format!("  store i64 {end}, ptr {off_slot}, align 1\n"));
+                        if let Some(slot) = self.local_slots.get(name).cloned() {
+                            let pk_slot = self.local_pk_slots.get(name).cloned().expect("address pk slot missing");
+                            out.push_str(&format!("  call void @zork_copy_pubkey32(ptr {pk_slot}, ptr {aptr})\n"));
+                            if self.is_init {
+                                let is_z = self.fresh("addr_z");
+                                let zok = format!("addr_ok_{}", self.tmp_counter);
+                                let zfail = format!("addr_zero_{}", self.tmp_counter);
+                                self.tmp_counter += 1;
+                                out.push_str(&format!("  {is_z} = call i1 @zork_pubkey_is_zero(ptr {pk_slot})\n"));
+                                out.push_str(&format!("  br i1 {is_z}, label %{zfail}, label %{zok}\n"));
+                                out.push_str(&format!("{zfail}:\n  ret i64 17\n"));
+                                out.push_str(&format!("{zok}:\n"));
+                            }
+                            let ph = self.fresh("addr_h");
+                            out.push_str(&format!("  {ph} = call i128 @zork_hash_pubkey(ptr {pk_slot})\n"));
+                            out.push_str(&format!("  store i128 {ph}, ptr {slot}, align 1\n"));
+                        }
+                    }
+                    _ => {
+                        let cur = self.fresh("cur_off");
+                        let end = self.fresh("end_off");
+                        let ov_pair = self.fresh("off_ov");
+                        let ov = self.fresh("off_ovf");
+                        let inb = self.fresh("off_inb");
+                        let bad = self.fresh("off_bad");
+                        let aok = format!("dsc_ok_{}", self.tmp_counter);
+                        let afail = format!("dsc_err_{}", self.tmp_counter);
+                        self.tmp_counter += 1;
+                        out.push_str(&format!("  {cur} = load i64, ptr {off_slot}, align 1\n"));
+                        out.push_str(&format!("  {ov_pair} = call {{ i64, i1 }} @llvm.uadd.with.overflow.i64(i64 {cur}, i64 16)\n"));
+                        out.push_str(&format!("  {end} = extractvalue {{ i64, i1 }} {ov_pair}, 0\n"));
+                        out.push_str(&format!("  {ov} = extractvalue {{ i64, i1 }} {ov_pair}, 1\n"));
+                        out.push_str(&format!("  {inb} = icmp ugt i64 {end}, %ix_len\n"));
+                        out.push_str(&format!("  {bad} = or i1 {ov}, {inb}\n"));
+                        out.push_str(&format!("  br i1 {bad}, label %{afail}, label %{aok}\n"));
+                        out.push_str(&format!("{afail}:\n  ret i64 9\n"));
+                        out.push_str(&format!("{aok}:\n"));
+                        let aptr = self.fresh("arg_ptr");
+                        out.push_str(&format!("  {aptr} = getelementptr i8, ptr %ix_data, i64 {cur}\n"));
+                        out.push_str(&format!("  store i64 {end}, ptr {off_slot}, align 1\n"));
+                        if let Some(slot) = self.local_slots.get(name).cloned() {
+                            let aval = self.fresh("arg_val");
+                            out.push_str(&format!("  {aval} = load i128, ptr {aptr}, align 1\n"));
+                            match pty {
+                                MirType::Bool => {
+                                    self.emit_unsigned_range_check(out, &aval, 1, 9);
+                                }
+                                MirType::Uint(bits) | MirType::Amount { bits, .. } if *bits > 0 && *bits < 128 => {
+                                    self.emit_unsigned_range_check(out, &aval, *bits, 9);
+                                }
+                                MirType::Int(bits) if *bits > 0 && *bits < 128 => {
+                                    self.emit_signed_range_check(out, &aval, *bits, 9);
+                                }
+                                _ => {}
+                            }
+                            out.push_str(&format!("  store i128 {aval}, ptr {slot}, align 1\n"));
+                        }
+                    }
+                }
+            }
             return;
         }
         let min_ix_len: usize = 1 + func.params.iter().map(|(_, ty, _)| param_wire_size(ty)).sum::<usize>();
@@ -3019,6 +3670,38 @@ impl LlvmLowerCtx {
     fn lower_terminator(&mut self, out: &mut String, term: &MirTerminator) {
         match term {
             MirTerminator::Return(Some(val)) => {
+                if is_bytes_type(&self.ret_ty) || self.is_bytes_val(val) {
+                    if let (Some(rbslot), Some(ba)) = (self.ret_bytes_slot.clone(), self.bytes_tmp_a.clone()) {
+                        if let Some((src_ptr, src_len)) = self.lower_bytes_val(out, val, &ba) {
+                            if self.is_init {
+                                let irc = self.fresh("init_rc");
+                                out.push_str(&format!(
+                                    "  {irc} = call i64 @zork_kv_set(ptr %data, i64 %data_len, i128 {INIT_KEY}, i128 1)\n"
+                                ));
+                                self.check_rc(out, &irc);
+                            }
+                            let tot = self.fresh("ret_tot");
+                            let len32 = self.fresh("ret_l32");
+                            let pay_ptr = self.fresh("ret_pay");
+                            out.push_str(&format!("  {len32} = trunc i64 {src_len} to i32\n"));
+                            out.push_str(&format!("  store i32 {len32}, ptr {rbslot}, align 1\n"));
+                            out.push_str(&format!("  {pay_ptr} = getelementptr i8, ptr {rbslot}, i64 4\n"));
+                            out.push_str(&format!(
+                                "  call void @zork_copy_bytes(ptr {pay_ptr}, ptr {src_ptr}, i64 {src_len})\n"
+                            ));
+                            out.push_str(&format!("  {tot} = add i64 {src_len}, 4\n"));
+                            if self.sbf_v3_syscalls {
+                                out.push_str(&format!(
+                                    "  call void inttoptr (i64 {SYSCALL_SOL_SET_RETURN_DATA} to ptr)(ptr {rbslot}, i64 {tot})\n"
+                                ));
+                            } else {
+                                out.push_str(&format!("  call void @sol_set_return_data(ptr {rbslot}, i64 {tot})\n"));
+                            }
+                            out.push_str("  ret i64 0\n");
+                            return;
+                        }
+                    }
+                }
                 if matches!(self.ret_ty, MirType::Address) || self.is_address_val(val) {
                     if let (Some(pslot), Some(ta)) = (self.ret_pk_slot.clone(), self.pk_tmp_a.clone()) {
                         if let Some(src_ptr) = self.lower_pubkey_ptr(out, val, &ta) {
@@ -3345,6 +4028,7 @@ pub fn emit_llvm_ir_with_options(mir: &MirModule, sbf_v3_syscalls: bool) -> Stri
         out.push_str("declare i64 @sol_sha256(ptr, i64, ptr) nounwind\n");
         out.push_str("declare void @abort() noreturn nounwind\n");
     }
+    out.push_str("declare { i64, i1 } @llvm.uadd.with.overflow.i64(i64, i64) nounwind\n");
     out.push_str("declare { i128, i1 } @llvm.uadd.with.overflow.i128(i128, i128) nounwind\n");
     out.push_str("declare { i128, i1 } @llvm.usub.with.overflow.i128(i128, i128) nounwind\n");
     out.push_str("declare { i128, i1 } @llvm.sadd.with.overflow.i128(i128, i128) nounwind\n");
@@ -3971,6 +4655,180 @@ entry:
   ret i128 %h
 }
 
+define internal void @zork_copy_bytes(ptr %dst, ptr %src, i64 %len) nounwind {
+entry:
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %entry ], [ %next, %body ]
+  %cond = icmp ult i64 %i, %len
+  br i1 %cond, label %body, label %done
+body:
+  %sp = getelementptr i8, ptr %src, i64 %i
+  %dp = getelementptr i8, ptr %dst, i64 %i
+  %b = load i8, ptr %sp, align 1
+  store i8 %b, ptr %dp, align 1
+  %next = add i64 %i, 1
+  br label %loop
+done:
+  ret void
+}
+
+define internal i1 @zork_bytes_eq(ptr %a, i64 %a_len, ptr %b, i64 %b_len) nounwind {
+entry:
+  %same_len = icmp eq i64 %a_len, %b_len
+  br i1 %same_len, label %loop, label %no
+loop:
+  %i = phi i64 [ 0, %entry ], [ %next, %cmp_step ]
+  %cond = icmp ult i64 %i, %a_len
+  br i1 %cond, label %body, label %yes
+body:
+  %ap = getelementptr i8, ptr %a, i64 %i
+  %bp = getelementptr i8, ptr %b, i64 %i
+  %ab = load i8, ptr %ap, align 1
+  %bb = load i8, ptr %bp, align 1
+  %eq = icmp eq i8 %ab, %bb
+  br i1 %eq, label %cmp_step, label %no
+cmp_step:
+  %next = add i64 %i, 1
+  br label %loop
+yes:
+  ret i1 1
+no:
+  ret i1 0
+}
+
+define internal i64 @zork_read_arg_bytes(ptr %ix_data, i64 %ix_len, ptr %off_ptr, ptr %out_buf, ptr %out_len_ptr) nounwind {
+entry:
+  %off = load i64, ptr %off_ptr, align 1
+  %p1 = call { i64, i1 } @llvm.uadd.with.overflow.i64(i64 %off, i64 4)
+  %after_len = extractvalue { i64, i1 } %p1, 0
+  %ov1 = extractvalue { i64, i1 } %p1, 1
+  %oob1 = icmp ugt i64 %after_len, %ix_len
+  %bad1 = or i1 %ov1, %oob1
+  br i1 %bad1, label %err, label %read_len
+read_len:
+  %lptr = getelementptr i8, ptr %ix_data, i64 %off
+  %len32 = load i32, ptr %lptr, align 1
+  %len = zext i32 %len32 to i64
+  %too_big = icmp ugt i64 %len, __MAX_BYTES_LEN__
+  br i1 %too_big, label %err, label %check_end
+check_end:
+  %p2 = call { i64, i1 } @llvm.uadd.with.overflow.i64(i64 %after_len, i64 %len)
+  %end = extractvalue { i64, i1 } %p2, 0
+  %ov2 = extractvalue { i64, i1 } %p2, 1
+  %oob2 = icmp ugt i64 %end, %ix_len
+  %bad2 = or i1 %ov2, %oob2
+  br i1 %bad2, label %err, label %copy
+copy:
+  %src = getelementptr i8, ptr %ix_data, i64 %after_len
+  call void @zork_copy_bytes(ptr %out_buf, ptr %src, i64 %len)
+  store i64 %end, ptr %off_ptr, align 1
+  store i64 %len, ptr %out_len_ptr, align 1
+  ret i64 0
+err:
+  ret i64 9
+}
+
+define internal i64 @zork_kv_set_bytes(ptr %data, i64 %data_len, i128 %key, ptr %src, i64 %len) nounwind {
+entry:
+  %chunk = alloca i128, align 1
+  %too_big = icmp ugt i64 %len, __MAX_BYTES_LEN__
+  br i1 %too_big, label %err9, label %start
+err9:
+  ret i64 9
+start:
+  %old_raw = call i128 @zork_kv_get(ptr %data, i64 %data_len, i128 %key)
+  %old_gt = icmp ugt i128 %old_raw, __MAX_BYTES_LEN__
+  %old_trunc = trunc i128 %old_raw to i64
+  %old_len = select i1 %old_gt, i64 __MAX_BYTES_LEN__, i64 %old_trunc
+  %old_p15 = add i64 %old_len, 15
+  %old_chunks = udiv i64 %old_p15, 16
+  %new_p15 = add i64 %len, 15
+  %new_chunks = udiv i64 %new_p15, 16
+  %len128 = zext i64 %len to i128
+  %rc_len = call i64 @zork_kv_set(ptr %data, i64 %data_len, i128 %key, i128 %len128)
+  %ok_len = icmp eq i64 %rc_len, 0
+  br i1 %ok_len, label %prep_base, label %fail_len
+fail_len:
+  ret i64 %rc_len
+prep_base:
+  %base_ck = call i128 @zork_hash_combine(i128 %key, i128 __BYTES_CHUNK_TAG__)
+  br label %wloop
+wloop:
+  %ci = phi i64 [ 0, %prep_base ], [ %ci_next, %wstep ]
+  %wcond = icmp ult i64 %ci, %new_chunks
+  br i1 %wcond, label %wbody, label %cloop
+wbody:
+  store i128 0, ptr %chunk, align 1
+  %cstart = mul i64 %ci, 16
+  %crem = sub i64 %len, %cstart
+  %rem_lt = icmp ult i64 %crem, 16
+  %take = select i1 %rem_lt, i64 %crem, i64 16
+  %csrc = getelementptr i8, ptr %src, i64 %cstart
+  call void @zork_copy_bytes(ptr %chunk, ptr %csrc, i64 %take)
+  %cval = load i128, ptr %chunk, align 1
+  %ci128 = zext i64 %ci to i128
+  %ck = call i128 @zork_hash_combine(i128 %base_ck, i128 %ci128)
+  %rc_w = call i64 @zork_kv_set(ptr %data, i64 %data_len, i128 %ck, i128 %cval)
+  %ok_w = icmp eq i64 %rc_w, 0
+  br i1 %ok_w, label %wstep, label %fail_w
+fail_w:
+  ret i64 %rc_w
+wstep:
+  %ci_next = add i64 %ci, 1
+  br label %wloop
+cloop:
+  %zi = phi i64 [ %ci, %wloop ], [ %zi_next, %zstep ]
+  %zcond = icmp ult i64 %zi, %old_chunks
+  br i1 %zcond, label %zbody, label %done
+zbody:
+  %zi128 = zext i64 %zi to i128
+  %zck = call i128 @zork_hash_combine(i128 %base_ck, i128 %zi128)
+  %rc_z = call i64 @zork_kv_set(ptr %data, i64 %data_len, i128 %zck, i128 0)
+  %ok_z = icmp eq i64 %rc_z, 0
+  br i1 %ok_z, label %zstep, label %fail_z
+fail_z:
+  ret i64 %rc_z
+zstep:
+  %zi_next = add i64 %zi, 1
+  br label %cloop
+done:
+  ret i64 0
+}
+
+define internal i64 @zork_kv_get_bytes(ptr %data, i64 %data_len, i128 %key, ptr %out, i64 %max_len) nounwind {
+entry:
+  %chunk = alloca i128, align 1
+  %len_raw = call i128 @zork_kv_get(ptr %data, i64 %data_len, i128 %key)
+  %max128 = zext i64 %max_len to i128
+  %len_gt = icmp ugt i128 %len_raw, %max128
+  %len_trunc = trunc i128 %len_raw to i64
+  %len = select i1 %len_gt, i64 %max_len, i64 %len_trunc
+  %len_p15 = add i64 %len, 15
+  %nchunks = udiv i64 %len_p15, 16
+  %base_ck = call i128 @zork_hash_combine(i128 %key, i128 __BYTES_CHUNK_TAG__)
+  br label %rloop
+rloop:
+  %ci = phi i64 [ 0, %entry ], [ %ci_next, %rbody ]
+  %rcond = icmp ult i64 %ci, %nchunks
+  br i1 %rcond, label %rbody, label %done
+rbody:
+  %ci128 = zext i64 %ci to i128
+  %ck = call i128 @zork_hash_combine(i128 %base_ck, i128 %ci128)
+  %cval = call i128 @zork_kv_get(ptr %data, i64 %data_len, i128 %ck)
+  store i128 %cval, ptr %chunk, align 1
+  %cstart = mul i64 %ci, 16
+  %crem = sub i64 %len, %cstart
+  %rem_lt = icmp ult i64 %crem, 16
+  %take = select i1 %rem_lt, i64 %crem, i64 16
+  %cdst = getelementptr i8, ptr %out, i64 %cstart
+  call void @zork_copy_bytes(ptr %cdst, ptr %chunk, i64 %take)
+  %ci_next = add i64 %ci, 1
+  br label %rloop
+done:
+  ret i64 %len
+}
+
 define internal i64 @zork_require_owner(ptr %acct_infos, i64 %num_accounts, i64 %acct_idx, i64 %prog_idx) nounwind {
 entry:
   %a_ok = icmp ult i64 %acct_idx, %num_accounts
@@ -4326,7 +5184,12 @@ entry:
 
 "#;
     let pubkey_hi_tag_str = PUBKEY_HI_TAG.to_string();
-    let helpers_tagged = runtime_helpers.replace("__PUBKEY_HI_TAG__", &pubkey_hi_tag_str);
+    let bytes_chunk_tag_str = BYTES_CHUNK_TAG.to_string();
+    let max_bytes_len_str = MAX_BYTES_LEN.to_string();
+    let helpers_tagged = runtime_helpers
+        .replace("__PUBKEY_HI_TAG__", &pubkey_hi_tag_str)
+        .replace("__BYTES_CHUNK_TAG__", &bytes_chunk_tag_str)
+        .replace("__MAX_BYTES_LEN__", &max_bytes_len_str);
     if sbf_v3_syscalls {
         let v3_helpers = helpers_tagged
             .replace(
@@ -4372,6 +5235,24 @@ entry:
         out.push_str(&format!("{sym} = private unnamed_addr constant [{len} x i8] c\"{name}\", align 1\n"));
     }
     if !event_globals.is_empty() {
+        out.push('\n');
+    }
+
+    // Emit global byte constants for String/Bytes literals
+    let mut str_globals: BTreeMap<String, (String, usize)> = BTreeMap::new();
+    if let Some(init) = &mir.init {
+        collect_str_lits_from_func(init, &mut str_globals);
+    }
+    for func in &mir.functions {
+        collect_str_lits_from_func(func, &mut str_globals);
+    }
+    for (lit, (sym, len)) in &str_globals {
+        let esc: String = lit.as_bytes().iter().map(|b| format!("\\{b:02X}")).collect();
+        out.push_str(&format!(
+            "{sym} = private unnamed_addr constant [{len} x i8] c\"{esc}\", align 1\n"
+        ));
+    }
+    if !str_globals.is_empty() {
         out.push('\n');
     }
 
@@ -4535,6 +5416,7 @@ entry:
         ));
         let mut ctx = LlvmLowerCtx::new(init, &mod_info, true, sbf_v3_syscalls);
         ctx.event_globals = event_globals.clone();
+        ctx.str_globals = str_globals.clone();
         ctx.pda_seed_globals = pda_seed_globals.clone();
         ctx.prepare_slots(&mut out, init);
         let init_pda_checks = resolve_func_pda_checks(mir, init);
@@ -4606,6 +5488,7 @@ entry:
 
         let mut ctx = LlvmLowerCtx::new(func, &mod_info, false, sbf_v3_syscalls);
         ctx.event_globals = event_globals.clone();
+        ctx.str_globals = str_globals.clone();
         ctx.pda_seed_globals = pda_seed_globals.clone();
         ctx.prepare_slots(&mut out, func);
         let fn_pda_checks = resolve_func_pda_checks(mir, func);
@@ -5068,6 +5951,8 @@ const KV_SLOT_BYTES: usize = 32; // (key: u128, val: u128)
 const INIT_KEY: u128 = 0x5a4f_524b_494e_4954_5a4f_524b_494e_4955; // "ZORKINITZORKINIT" | 1
 const OWNER_KEY: u128 = 0x5a4f_524b_4f57_4e53_5a4f_524b_4f57_4e53; // "ZORKOWNSZORKOWNS" | 1
 const PUBKEY_HI_TAG: u128 = 0x5055_4232_5055_4232_5055_4232_5055_4233; // "PUB2PUB2PUB2PUB2" | 1
+const BYTES_CHUNK_TAG: u128 = 0x4259_5445_4348_554e_4b5f_5441_4730_3031; // "BYTECHUNK_TAG001" | 1
+const MAX_BYTES_LEN: usize = 256;
 const SYSTEM_PROGRAM_ID: [u8; 32] = [0u8; 32];
 const SPL_TOKEN_PROGRAM_ID: [u8; 32] = [
     6, 221, 246, 225, 215, 101, 161, 147, 217, 203, 225, 70, 206, 235, 121, 172,
@@ -5202,6 +6087,166 @@ unsafe fn kv_set_pubkey(data: *mut u8, data_len: usize, key: u128, pk: &[u8; 32]
 unsafe fn kv_get_pubkey_hash(data: *mut u8, data_len: usize, key: u128) -> u128 {
     let pk = kv_get_pubkey(data, data_len, key);
     hash_pubkey(pk.as_ptr())
+}
+
+#[allow(dead_code)]
+#[inline(always)]
+unsafe fn bytes_eq(a: *const u8, a_len: usize, b: *const u8, b_len: usize) -> bool {
+    if a_len != b_len {
+        return false;
+    }
+    let mut i = 0usize;
+    while i < a_len {
+        if *a.add(i) != *b.add(i) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+#[allow(dead_code)]
+#[inline(always)]
+unsafe fn read_arg_bytes(
+    ix_data: *const u8,
+    ix_len: usize,
+    off: &mut usize,
+    out: &mut [u8; MAX_BYTES_LEN],
+) -> Result<usize, u64> {
+    let after_len = match (*off).checked_add(4) {
+        Some(v) if v <= ix_len => v,
+        _ => return Err(9),
+    };
+    let len_u32 = core::ptr::read_unaligned(ix_data.add(*off) as *const u32);
+    let len = len_u32 as usize;
+    if len > MAX_BYTES_LEN {
+        return Err(9);
+    }
+    let end = match after_len.checked_add(len) {
+        Some(v) if v <= ix_len => v,
+        _ => return Err(9),
+    };
+    let mut i = 0usize;
+    while i < len {
+        out[i] = *ix_data.add(after_len + i);
+        i += 1;
+    }
+    *off = end;
+    Ok(len)
+}
+
+#[allow(dead_code)]
+#[inline(always)]
+unsafe fn kv_set_bytes(
+    data: *mut u8,
+    data_len: usize,
+    key: u128,
+    ptr: *const u8,
+    len: usize,
+) -> u64 {
+    if len > MAX_BYTES_LEN {
+        return 9;
+    }
+    let old_len_raw = kv_get(data, data_len, key);
+    let old_len = if old_len_raw > (MAX_BYTES_LEN as u128) {
+        MAX_BYTES_LEN
+    } else {
+        old_len_raw as usize
+    };
+    let old_chunks = (old_len + 15) / 16;
+    let new_chunks = (len + 15) / 16;
+    let rc_len = kv_set(data, data_len, key, len as u128);
+    if rc_len != 0 {
+        return rc_len;
+    }
+    let base_ck = hash_combine_128(key, BYTES_CHUNK_TAG);
+    let mut ci = 0usize;
+    while ci < new_chunks {
+        let mut chunk = [0u8; 16];
+        let start = ci * 16;
+        let rem = len - start;
+        let take = if rem < 16 { rem } else { 16 };
+        let mut j = 0usize;
+        while j < take {
+            chunk[j] = *ptr.add(start + j);
+            j += 1;
+        }
+        let ck = hash_combine_128(base_ck, ci as u128);
+        let rc = kv_set(data, data_len, ck, u128::from_le_bytes(chunk));
+        if rc != 0 {
+            return rc;
+        }
+        ci += 1;
+    }
+    while ci < old_chunks {
+        let ck = hash_combine_128(base_ck, ci as u128);
+        let rc = kv_set(data, data_len, ck, 0u128);
+        if rc != 0 {
+            return rc;
+        }
+        ci += 1;
+    }
+    0
+}
+
+#[allow(dead_code)]
+#[inline(always)]
+unsafe fn kv_get_bytes(
+    data: *mut u8,
+    data_len: usize,
+    key: u128,
+    out: &mut [u8; MAX_BYTES_LEN],
+) -> usize {
+    let len_raw = kv_get(data, data_len, key);
+    let len = if len_raw > (MAX_BYTES_LEN as u128) {
+        MAX_BYTES_LEN
+    } else {
+        len_raw as usize
+    };
+    let num_chunks = (len + 15) / 16;
+    let base_ck = hash_combine_128(key, BYTES_CHUNK_TAG);
+    let mut ci = 0usize;
+    while ci < num_chunks {
+        let ck = hash_combine_128(base_ck, ci as u128);
+        let chunk = kv_get(data, data_len, ck).to_le_bytes();
+        let start = ci * 16;
+        let rem = len - start;
+        let take = if rem < 16 { rem } else { 16 };
+        let mut j = 0usize;
+        while j < take {
+            out[start + j] = chunk[j];
+            j += 1;
+        }
+        ci += 1;
+    }
+    len
+}
+
+#[allow(dead_code)]
+#[inline(always)]
+unsafe fn set_return_bytes(ptr: *const u8, len: usize) {
+    let n = if len > MAX_BYTES_LEN { MAX_BYTES_LEN } else { len };
+    let mut buf = [0u8; MAX_BYTES_LEN + 4];
+    let lb = (n as u32).to_le_bytes();
+    buf[0] = lb[0];
+    buf[1] = lb[1];
+    buf[2] = lb[2];
+    buf[3] = lb[3];
+    let mut i = 0usize;
+    while i < n {
+        buf[4 + i] = *ptr.add(i);
+        i += 1;
+    }
+    #[cfg(target_os = "solana")]
+    {
+        let f: extern "C" fn(*const u8, u64) =
+            core::mem::transmute(SYSCALL_SOL_SET_RETURN_DATA);
+        f(buf.as_ptr(), (4 + n) as u64);
+    }
+    #[cfg(not(target_os = "solana"))]
+    {
+        let _ = buf;
+    }
 }
 
 #[allow(dead_code)]

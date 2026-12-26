@@ -2399,6 +2399,157 @@ fn solana_u256_i256_pda_seeds_beyond_u128_max_serialize_32_bytes_le() {
 }
 
 #[test]
+fn module_type_info_infers_map_string_and_map_bytes_for_borsh_kv() {
+    let mir = MirModule {
+        name: "MapDynBorsh".into(),
+        version: 1,
+        events: vec![],
+        singleton_records: Default::default(),
+        record_seeds: Default::default(),
+        init: Some(MirFunction {
+            name: "init".into(),
+            is_action: true,
+            is_payable: false,
+            automated: false,
+            automated_interval: None,
+            auth_check: None,
+            params: vec![("s".into(), MirType::Record("Store".into()), true)],
+            ret_ty: MirType::Unit,
+            blocks: vec![MirBlock {
+                id: 0,
+                stmts: vec![MirStmt::Assign {
+                    target: MirValue::Index {
+                        base: Box::new(MirValue::Field {
+                            base: "s".into(),
+                            field: "labels".into(),
+                        }),
+                        index: Box::new(MirValue::Int("1u64".into())),
+                    },
+                    value: MirValue::Str("init-one".into()),
+                }],
+                terminator: MirTerminator::Return(None),
+            }],
+        }),
+        functions: vec![
+            MirFunction {
+                name: "set_label".into(),
+                is_action: true,
+                is_payable: false,
+                automated: false,
+                automated_interval: None,
+                auth_check: None,
+                params: vec![
+                    ("s".into(), MirType::Record("Store".into()), true),
+                    ("k".into(), MirType::Uint(64), false),
+                    ("val".into(), MirType::String, false),
+                ],
+                ret_ty: MirType::Unit,
+                blocks: vec![MirBlock {
+                    id: 0,
+                    stmts: vec![MirStmt::Assign {
+                        target: MirValue::Index {
+                            base: Box::new(MirValue::Field {
+                                base: "s".into(),
+                                field: "labels".into(),
+                            }),
+                            index: Box::new(MirValue::Local("k".into())),
+                        },
+                        value: MirValue::Local("val".into()),
+                    }],
+                    terminator: MirTerminator::Return(None),
+                }],
+            },
+            MirFunction {
+                name: "get_label".into(),
+                is_action: false,
+                is_payable: false,
+                automated: false,
+                automated_interval: None,
+                auth_check: None,
+                params: vec![
+                    ("s".into(), MirType::Record("Store".into()), false),
+                    ("k".into(), MirType::Uint(64), false),
+                ],
+                ret_ty: MirType::String,
+                blocks: vec![MirBlock {
+                    id: 0,
+                    stmts: vec![],
+                    terminator: MirTerminator::Return(Some(MirValue::Index {
+                        base: Box::new(MirValue::Field {
+                            base: "s".into(),
+                            field: "labels".into(),
+                        }),
+                        index: Box::new(MirValue::Local("k".into())),
+                    })),
+                }],
+            },
+            MirFunction {
+                name: "set_blob".into(),
+                is_action: true,
+                is_payable: false,
+                automated: false,
+                automated_interval: None,
+                auth_check: None,
+                params: vec![
+                    ("s".into(), MirType::Record("Store".into()), true),
+                    ("who".into(), MirType::Address, false),
+                    ("data".into(), MirType::Bytes, false),
+                ],
+                ret_ty: MirType::Unit,
+                blocks: vec![MirBlock {
+                    id: 0,
+                    stmts: vec![MirStmt::Assign {
+                        target: MirValue::Index {
+                            base: Box::new(MirValue::Field {
+                                base: "s".into(),
+                                field: "blobs".into(),
+                            }),
+                            index: Box::new(MirValue::Local("who".into())),
+                        },
+                        value: MirValue::Local("data".into()),
+                    }],
+                    terminator: MirTerminator::Return(None),
+                }],
+            },
+            MirFunction {
+                name: "get_blob".into(),
+                is_action: false,
+                is_payable: false,
+                automated: false,
+                automated_interval: None,
+                auth_check: None,
+                params: vec![
+                    ("s".into(), MirType::Record("Store".into()), false),
+                    ("who".into(), MirType::Address, false),
+                ],
+                ret_ty: MirType::Bytes,
+                blocks: vec![MirBlock {
+                    id: 0,
+                    stmts: vec![],
+                    terminator: MirTerminator::Return(Some(MirValue::Index {
+                        base: Box::new(MirValue::Field {
+                            base: "s".into(),
+                            field: "blobs".into(),
+                        }),
+                        index: Box::new(MirValue::Local("who".into())),
+                    })),
+                }],
+            },
+        ],
+    };
+
+    let rs = zork_backend_solana::emit_sbf_rust_crate(&mir);
+    assert!(rs.contains("kv_set_bytes("), "RS must store Map<_, String/Bytes> via kv_set_bytes");
+    assert!(rs.contains("kv_get_bytes("), "RS must read Map<_, String/Bytes> via kv_get_bytes");
+    assert!(rs.contains("set_return_bytes("), "RS must return Map<_, String/Bytes> via set_return_bytes");
+
+    let ll = emit_llvm_ir_from_mir(&mir);
+    assert!(ll.contains("@zork_kv_set_bytes("), "LL must store Map<_, String/Bytes> via @zork_kv_set_bytes");
+    assert!(ll.contains("@zork_kv_get_bytes("), "LL must read Map<_, String/Bytes> via @zork_kv_get_bytes");
+    assert!(ll.contains("@sol_set_return_data("), "LL must return Map<_, String/Bytes> via @sol_set_return_data");
+}
+
+#[test]
 fn module_type_info_infers_map_address_through_intermediate_and_chained_locals() {
     let mir = MirModule {
         name: "IndirectMapAddr".into(),
@@ -2798,4 +2949,317 @@ fn pda_seed_rejects_out_of_range_i8_literal() {
         functions: vec![],
     };
     let _ = emit_llvm_ir_from_mir(&mir);
+}
+
+#[test]
+fn borsh_string_bytes_full_parity_rs_and_ll() {
+    let mir = MirModule {
+        name: "BorshStrings".into(),
+        version: 1,
+        events: vec![],
+        record_seeds: std::collections::BTreeMap::new(),
+        singleton_records: std::collections::BTreeSet::new(),
+        init: None,
+        functions: vec![
+            MirFunction {
+                name: "set_label".into(),
+                is_action: true,
+                is_payable: false,
+                automated: false,
+                automated_interval: None,
+                auth_check: Some(MirValue::Bool(true)),
+                params: vec![("s".into(), MirType::String, false)],
+                ret_ty: MirType::String,
+                blocks: vec![MirBlock {
+                    id: 0,
+                    stmts: vec![MirStmt::Assign {
+                        target: MirValue::Field {
+                            base: "state".into(),
+                            field: "label".into(),
+                        },
+                        value: MirValue::Local("s".into()),
+                    }],
+                    terminator: MirTerminator::Return(Some(MirValue::Field {
+                        base: "state".into(),
+                        field: "label".into(),
+                    })),
+                }],
+            },
+            MirFunction {
+                name: "copy_label".into(),
+                is_action: true,
+                is_payable: false,
+                automated: false,
+                automated_interval: None,
+                auth_check: Some(MirValue::Bool(true)),
+                params: vec![],
+                ret_ty: MirType::String,
+                blocks: vec![MirBlock {
+                    id: 0,
+                    stmts: vec![MirStmt::Assign {
+                        target: MirValue::Field {
+                            base: "state".into(),
+                            field: "backup".into(),
+                        },
+                        value: MirValue::Field {
+                            base: "state".into(),
+                            field: "label".into(),
+                        },
+                    }],
+                    terminator: MirTerminator::Return(Some(MirValue::Field {
+                        base: "state".into(),
+                        field: "backup".into(),
+                    })),
+                }],
+            },
+            MirFunction {
+                name: "label_eq".into(),
+                is_action: false,
+                is_payable: false,
+                automated: false,
+                automated_interval: None,
+                auth_check: None,
+                params: vec![("expected".into(), MirType::String, false)],
+                ret_ty: MirType::Bool,
+                blocks: vec![MirBlock {
+                    id: 0,
+                    stmts: vec![],
+                    terminator: MirTerminator::Return(Some(MirValue::Binary {
+                        op: MirBinOp::Eq,
+                        lhs: Box::new(MirValue::Field {
+                            base: "state".into(),
+                            field: "label".into(),
+                        }),
+                        rhs: Box::new(MirValue::Local("expected".into())),
+                    })),
+                }],
+            },
+            MirFunction {
+                name: "literal_str".into(),
+                is_action: false,
+                is_payable: false,
+                automated: false,
+                automated_interval: None,
+                auth_check: None,
+                params: vec![],
+                ret_ty: MirType::String,
+                blocks: vec![MirBlock {
+                    id: 0,
+                    stmts: vec![],
+                    terminator: MirTerminator::Return(Some(MirValue::Str("ColdHub".into()))),
+                }],
+            },
+            MirFunction {
+                name: "set_raw".into(),
+                is_action: true,
+                is_payable: false,
+                automated: false,
+                automated_interval: None,
+                auth_check: Some(MirValue::Bool(true)),
+                params: vec![("b".into(), MirType::Bytes, false)],
+                ret_ty: MirType::Bytes,
+                blocks: vec![MirBlock {
+                    id: 0,
+                    stmts: vec![MirStmt::Assign {
+                        target: MirValue::Field {
+                            base: "state".into(),
+                            field: "tag".into(),
+                        },
+                        value: MirValue::Local("b".into()),
+                    }],
+                    terminator: MirTerminator::Return(Some(MirValue::Field {
+                        base: "state".into(),
+                        field: "tag".into(),
+                    })),
+                }],
+            },
+        ],
+    };
+
+    // Infer field types by checking emitted Rust & LLVM IR
+    let rs = zork_backend_solana::emit_sbf_rust_crate(&mir);
+    let ll = zork_backend_solana::emit_llvm_ir_sbf_v3_from_mir(&mir);
+
+    // Rust backend structural checks
+    assert!(rs.contains("const BYTES_CHUNK_TAG: u128"), "missing BYTES_CHUNK_TAG in rs");
+    assert!(rs.contains("const MAX_BYTES_LEN: usize = 256;"), "missing MAX_BYTES_LEN in rs");
+    assert!(rs.contains("unsafe fn read_arg_bytes("), "missing read_arg_bytes in rs");
+    assert!(rs.contains("unsafe fn kv_set_bytes("), "missing kv_set_bytes in rs");
+    assert!(rs.contains("unsafe fn kv_get_bytes("), "missing kv_get_bytes in rs");
+    assert!(rs.contains("unsafe fn set_return_bytes("), "missing set_return_bytes in rs");
+    assert!(rs.contains("unsafe fn bytes_eq("), "missing bytes_eq in rs");
+    assert!(rs.contains("while ci < old_chunks"), "missing trailing chunk clear loop in rs");
+    assert!(rs.contains("set_return_bytes("), "literal/field return must use set_return_bytes in rs");
+
+    // LLVM IR backend structural checks
+    assert!(ll.contains("define internal i64 @zork_read_arg_bytes("), "missing @zork_read_arg_bytes in ll");
+    assert!(ll.contains("define internal i64 @zork_kv_set_bytes("), "missing @zork_kv_set_bytes in ll");
+    assert!(ll.contains("define internal i64 @zork_kv_get_bytes("), "missing @zork_kv_get_bytes in ll");
+    assert!(ll.contains("define internal i1 @zork_bytes_eq("), "missing @zork_bytes_eq in ll");
+    assert!(ll.contains("call i64 @zork_read_arg_bytes("), "missing dynamic arg decode call in ll");
+    assert!(ll.contains("@.zstr_0 = private unnamed_addr constant [7 x i8]"), "missing ColdHub global in ll");
+    assert!(ll.contains("declare { i64, i1 } @llvm.uadd.with.overflow.i64"), "missing uadd.i64 overflow decl in ll");
+
+    // Real SBF llc compilation check for the dynamic String/Bytes module
+    let llc = std::path::PathBuf::from(
+        std::env::var("HOME").unwrap_or_default(),
+    )
+    .join(".cache/solana/v1.57/platform-tools/llvm/bin/llc");
+    if llc.exists() {
+        let ll_path = std::env::temp_dir().join("zork_borsh_strings_test.ll");
+        let obj_path = std::env::temp_dir().join("zork_borsh_strings_test.o");
+        std::fs::write(&ll_path, &ll).expect("write temp ll");
+        let llc_out = std::process::Command::new(&llc)
+            .args(["-march=sbf", "-mcpu=v3", "-filetype=obj"])
+            .arg(&ll_path)
+            .arg("-o")
+            .arg(&obj_path)
+            .output()
+            .expect("run llc");
+        let _ = std::fs::remove_file(&ll_path);
+        let _ = std::fs::remove_file(&obj_path);
+        assert!(
+            llc_out.status.success(),
+            "SBF llc failed on Borsh string/bytes LLVM IR:\n{}",
+            String::from_utf8_lossy(&llc_out.stderr)
+        );
+    }
+
+    // Host execution test of the exact emitted Rust KV chunk / Borsh decode / shrink-clear logic
+    // Extract everything between `const NON_DUP_MARKER` and `fn panic` + run assertions in a test binary
+    let tmp_dir = std::env::temp_dir().join(format!("zork_borsh_rs_exec_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let harness_rs = tmp_dir.join("test_borsh.rs");
+    let harness_bin = tmp_dir.join("test_borsh");
+    let start_idx = rs.find("const NON_DUP_MARKER").unwrap();
+    let end_idx = rs.find("fn entrypoint(").unwrap();
+    let mut snippet = rs[start_idx..end_idx].to_string();
+    // Strip the #[panic_handler] function for host std binary
+    if let Some(ph) = snippet.find("#[cfg(target_os = \"solana\")]\n#[panic_handler]") {
+        let after = snippet[ph..].find("}\n}\n").map(|i| ph + i + 4).unwrap_or(ph);
+        snippet.replace_range(ph..after, "");
+    }
+    let test_src = format!(
+        r#"
+#![allow(unused_variables, unused_mut, unused_assignments, dead_code, unused_parens, improper_ctypes_definitions)]
+{snippet}
+
+fn encode_borsh(s: &[u8]) -> Vec<u8> {{
+    let mut v = Vec::new();
+    v.extend_from_slice(&(s.len() as u32).to_le_bytes());
+    v.extend_from_slice(s);
+    v
+}}
+
+fn main() {{
+    unsafe {{
+        let mut kv = vec![0u8; 32 * 256];
+        let data = kv.as_mut_ptr();
+        let data_len = kv.len();
+        let key_a = 0x1111_2222_3333_4444_5555_6666_7777_8889u128;
+        let key_b = 0xaaaa_bbbb_cccc_dddd_eeee_ffff_0000_1111u128;
+        let base_a = hash_combine_128(key_a, BYTES_CHUNK_TAG);
+
+        // 1. Empty string
+        assert_eq!(kv_set_bytes(data, data_len, key_a, b"".as_ptr(), 0), 0);
+        let mut out = [0u8; MAX_BYTES_LEN];
+        assert_eq!(kv_get_bytes(data, data_len, key_a, &mut out), 0);
+        assert_eq!(kv_get(data, data_len, key_a), 0);
+
+        // 2. Short string (< 16B)
+        let short_s = b"ColdHub";
+        assert_eq!(kv_set_bytes(data, data_len, key_a, short_s.as_ptr(), short_s.len()), 0);
+        let n = kv_get_bytes(data, data_len, key_a, &mut out);
+        assert_eq!(&out[..n], short_s);
+        assert!(bytes_eq(out.as_ptr(), n, short_s.as_ptr(), short_s.len()));
+        assert!(!bytes_eq(out.as_ptr(), n, b"ColdHu".as_ptr(), 6));
+
+        // 3. Multi-chunk string (> 32B -> 3 chunks)
+        let long_s = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789!@#$%^";
+        assert!(long_s.len() > 32);
+        assert_eq!(kv_set_bytes(data, data_len, key_a, long_s.as_ptr(), long_s.len()), 0);
+        let n = kv_get_bytes(data, data_len, key_a, &mut out);
+        assert_eq!(&out[..n], long_s);
+        assert_ne!(kv_get(data, data_len, hash_combine_128(base_a, 0)), 0);
+        assert_ne!(kv_get(data, data_len, hash_combine_128(base_a, 1)), 0);
+        assert_ne!(kv_get(data, data_len, hash_combine_128(base_a, 2)), 0);
+
+        // 4. Field-to-field copy (key_a -> key_b)
+        let mut copy_buf = [0u8; MAX_BYTES_LEN];
+        let cn = kv_get_bytes(data, data_len, key_a, &mut copy_buf);
+        assert_eq!(kv_set_bytes(data, data_len, key_b, copy_buf.as_ptr(), cn), 0);
+        let mut out_b = [0u8; MAX_BYTES_LEN];
+        let nb = kv_get_bytes(data, data_len, key_b, &mut out_b);
+        assert_eq!(&out_b[..nb], long_s);
+
+        // 5. Shrink/overwrite clears trailing chunks (42B -> 5B)
+        let tiny_s = b"WH-01";
+        assert_eq!(kv_set_bytes(data, data_len, key_a, tiny_s.as_ptr(), tiny_s.len()), 0);
+        let n = kv_get_bytes(data, data_len, key_a, &mut out);
+        assert_eq!(&out[..n], tiny_s);
+        assert_eq!(kv_get(data, data_len, hash_combine_128(base_a, 1)), 0, "chunk 1 must be cleared on shrink");
+        assert_eq!(kv_get(data, data_len, hash_combine_128(base_a, 2)), 0, "chunk 2 must be cleared on shrink");
+
+        // 6. Shrink to empty clears chunk 0
+        assert_eq!(kv_set_bytes(data, data_len, key_a, b"".as_ptr(), 0), 0);
+        assert_eq!(kv_get(data, data_len, key_a), 0);
+        assert_eq!(kv_get(data, data_len, hash_combine_128(base_a, 0)), 0, "chunk 0 must be cleared on empty overwrite");
+
+        // 7. Dynamic arg decode: valid + error 9 bounds checks
+        let mut ix = vec![0u8];
+        ix.extend_from_slice(&encode_borsh(b"hi"));
+        ix.extend_from_slice(&encode_borsh(long_s));
+        let mut off = 1usize;
+        let mut dbuf = [0u8; MAX_BYTES_LEN];
+        assert_eq!(read_arg_bytes(ix.as_ptr(), ix.len(), &mut off, &mut dbuf), Ok(2));
+        assert_eq!(&dbuf[..2], b"hi");
+        assert_eq!(read_arg_bytes(ix.as_ptr(), ix.len(), &mut off, &mut dbuf), Ok(long_s.len()));
+        assert_eq!(&dbuf[..long_s.len()], long_s);
+        assert_eq!(off, ix.len());
+
+        // Truncated length header -> Err(9)
+        let trunc_hdr = vec![0u8, 1u8, 0u8];
+        let mut off = 1usize;
+        assert_eq!(read_arg_bytes(trunc_hdr.as_ptr(), trunc_hdr.len(), &mut off, &mut dbuf), Err(9));
+
+        // Truncated payload -> Err(9)
+        let trunc_pay = vec![0u8, 10u8, 0u8, 0u8, 0u8, b'a', b'b'];
+        let mut off = 1usize;
+        assert_eq!(read_arg_bytes(trunc_pay.as_ptr(), trunc_pay.len(), &mut off, &mut dbuf), Err(9));
+
+        // Length > MAX_BYTES_LEN -> Err(9)
+        let too_long = vec![0u8, 0x01u8, 0x01u8, 0x00u8, 0x00u8]; // 257
+        let mut off = 1usize;
+        assert_eq!(read_arg_bytes(too_long.as_ptr(), too_long.len(), &mut off, &mut dbuf), Err(9));
+
+        // u32::MAX overflow attempt -> Err(9)
+        let ov = vec![0u8, 0xffu8, 0xffu8, 0xffu8, 0xffu8];
+        let mut off = 1usize;
+        assert_eq!(read_arg_bytes(ov.as_ptr(), ov.len(), &mut off, &mut dbuf), Err(9));
+    }}
+    println!("BORSH_OK");
+}}
+"#
+    );
+    std::fs::write(&harness_rs, test_src).unwrap();
+    let rustc_out = std::process::Command::new("rustc")
+        .arg(&harness_rs)
+        .arg("-o")
+        .arg(&harness_bin)
+        .output()
+        .expect("run rustc");
+    assert!(
+        rustc_out.status.success(),
+        "rustc failed on Borsh harness:\n{}",
+        String::from_utf8_lossy(&rustc_out.stderr)
+    );
+    let run_out = std::process::Command::new(&harness_bin).output().expect("run harness");
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    assert!(
+        run_out.status.success() && String::from_utf8_lossy(&run_out.stdout).contains("BORSH_OK"),
+        "Borsh host execution failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&run_out.stdout),
+        String::from_utf8_lossy(&run_out.stderr)
+    );
 }

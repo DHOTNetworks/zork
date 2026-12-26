@@ -1,0 +1,209 @@
+# Hybrid Cross-Chain Lending Protocol Suite
+# Style: Singleton config with nested Dicts + keyed LoanVault entities +
+# CollateralNote linear resource + struct + automated accrual + multi-signer auth
+# (`by owner`, `by vault.borrower`, `by config.liquidator`, `by anyone`) + if/else
+# + typed integer suffixes + String/Bytes + indexed events.
+# Strictly Solana-compatible (no payable / msg_value).
+
+contract CrossChainLending
+  version 2
+
+  struct RateParams
+    base_bps: u16 = 300u16
+    slope_bps: u16 = 800u16
+    ltv_pct: u8 = 75u8
+
+  singleton entity ProtocolConfig
+    market_name: String = "ZorkLend"
+    market_tag: Bytes = "ZL-USD"
+    liquidator: Address
+    base_rate_bps: u16 = 300u16
+    accrual_interval: u64 = 30u64
+    active: Bool = true
+    total_collateral: u128 = 0u128
+    total_debt: u128 = 0u128
+    accrual_ticks: u64 = 0u64
+    collateral_ledger: Dict<Address, Dict<u64, u128>>
+    debt_ledger: Dict<Address, Dict<u64, u128>>
+
+  entity LoanVault
+    borrower: Address
+    collateral: u128 = 0u128
+    principal: u128 = 0u128
+    rate_bps: u16 = 300u16
+    tier: u8 = 1u8
+    last_accrued: u64 = 0u64
+    liquidated: Bool = false
+
+  resource CollateralNote
+    owner: Address
+    amount: Amount<u128, decimals: 6>
+
+  event VaultOpened(vault_id: indexed u64, borrower: indexed Address, tier: u8)
+  event CollateralPosted(vault_id: indexed u64, borrower: indexed Address, amount: u128)
+  event LoanDrawn(vault_id: indexed u64, borrower: indexed Address, amount: u128)
+  event LoanRepaid(vault_id: indexed u64, borrower: indexed Address, amount: u128)
+  event VaultLiquidated(vault_id: indexed u64, liquidator: indexed Address, seized: u128)
+  event InterestAccrued(tick: indexed u64, ts: u64)
+  event NoteMinted(owner: indexed Address, amount: Amount<u128, decimals: 6>)
+  event NoteTransferred(from: indexed Address, to: indexed Address, amount: Amount<u128, decimals: 6>)
+  event NoteBurned(owner: indexed Address, amount: Amount<u128, decimals: 6>)
+
+  invariant debt_non_negative
+    cfg.total_debt >= 0
+
+  invariant collateral_non_negative
+    cfg.total_collateral >= 0
+
+  helper calc_interest(principal: u128, rate_bps: u128) -> u128
+    let prod = principal * rate_bps
+    let interest = prod / 10000
+    return interest
+
+  init(cfg: mut ProtocolConfig, liquidator: Address, accrual_interval: u64, base_rate_bps: u16)
+    requires liquidator != 0
+    requires accrual_interval > 0
+    does
+      cfg.liquidator = liquidator
+      cfg.accrual_interval = accrual_interval
+      cfg.base_rate_bps = base_rate_bps
+      cfg.active = true
+      cfg.total_collateral = 0u128
+      cfg.total_debt = 0u128
+      cfg.accrual_ticks = 0u64
+
+  view get_market_name(cfg: ProtocolConfig) -> String
+    return cfg.market_name
+
+  view get_market_tag(cfg: ProtocolConfig) -> Bytes
+    return cfg.market_tag
+
+  view get_collateral(cfg: ProtocolConfig, user: Address, vault_id: u64) -> u128
+    return cfg.collateral_ledger[user][vault_id]
+
+  view get_debt(cfg: ProtocolConfig, user: Address, vault_id: u64) -> u128
+    return cfg.debt_ledger[user][vault_id]
+
+  view get_total_debt(cfg: ProtocolConfig) -> u128
+    return cfg.total_debt
+
+  view note_balance(note: CollateralNote) -> Amount<u128, decimals: 6>
+    return note.amount
+
+  action open_vault(cfg: ProtocolConfig, vault: mut LoanVault, vault_id: u64, tier: u8) -> u8
+    by caller
+    requires cfg.active
+    requires tier > 0
+    does
+      vault.borrower = caller
+      vault.collateral = 0u128
+      vault.principal = 0u128
+      vault.rate_bps = cfg.base_rate_bps
+      vault.tier = tier
+      vault.liquidated = false
+      return tier
+    emits VaultOpened(vault_id, caller, tier)
+
+  action post_collateral(cfg: mut ProtocolConfig, vault: mut LoanVault, vault_id: u64, amount: u128) -> u128
+    by vault.borrower
+    requires cfg.active
+    requires amount > 0
+    does
+      let next_col = vault.collateral + amount
+      vault.collateral = next_col
+      cfg.collateral_ledger[caller][vault_id] = next_col
+      let next_total = cfg.total_collateral + amount
+      cfg.total_collateral = next_total
+      return next_col
+    ensures cfg.total_collateral >= old(cfg.total_collateral)
+    emits CollateralPosted(vault_id, caller, amount)
+
+  action borrow(cfg: mut ProtocolConfig, vault: mut LoanVault, vault_id: u64, amount: u128) -> u128
+    by vault.borrower
+    requires cfg.active
+    requires amount > 0
+    requires vault.collateral >= amount
+    does
+      let next_debt = vault.principal + amount
+      vault.principal = next_debt
+      cfg.debt_ledger[caller][vault_id] = next_debt
+      let next_total_debt = cfg.total_debt + amount
+      cfg.total_debt = next_total_debt
+      return next_debt
+    emits LoanDrawn(vault_id, caller, amount)
+
+  action repay(cfg: mut ProtocolConfig, vault: mut LoanVault, vault_id: u64, amount: u128) -> u128
+    by vault.borrower
+    requires amount > 0
+    requires vault.principal >= amount
+    does
+      let next_debt = vault.principal - amount
+      vault.principal = next_debt
+      cfg.debt_ledger[caller][vault_id] = next_debt
+      let next_total_debt = cfg.total_debt - amount
+      cfg.total_debt = next_total_debt
+      return next_debt
+    emits LoanRepaid(vault_id, caller, amount)
+
+  action liquidate(cfg: mut ProtocolConfig, vault: mut LoanVault, vault_id: u64) -> u128
+    by cfg.liquidator
+    requires cfg.active
+    requires vault.principal > 0
+    does
+      let mut seized = 0u128
+      if vault.collateral > vault.principal
+        seized = vault.principal
+      else
+        seized = vault.collateral
+      vault.liquidated = true
+      let next_col = vault.collateral - seized
+      vault.collateral = next_col
+      let rem_debt = cfg.total_debt - vault.principal
+      cfg.total_debt = rem_debt
+      vault.principal = 0u128
+      return seized
+    emits VaultLiquidated(vault_id, caller, seized)
+
+  action accrue_interest(cfg: mut ProtocolConfig, ts: u64) -> u64
+    by anyone
+    automated every cfg.accrual_interval when cfg.active
+    requires cfg.active
+    does
+      let next_tick = cfg.accrual_ticks + 1u64
+      cfg.accrual_ticks = next_tick
+      return next_tick
+    emits InterestAccrued(next_tick, ts)
+
+  action mint_note(cfg: ProtocolConfig, note: mut CollateralNote, amount: Amount<u128, decimals: 6>) -> Bool
+    by owner
+    requires cfg.active
+    requires amount > 0
+    does
+      note.owner = caller
+      mint amount to note
+      return true
+    emits NoteMinted(caller, amount)
+
+  action transfer_note(src: mut CollateralNote, dst: mut CollateralNote, amount: Amount<u128, decimals: 6>) -> Bool
+    by src.owner
+    requires amount > 0
+    requires src.amount >= amount
+    does
+      transfer amount from src to dst
+      return true
+    emits NoteTransferred(src.owner, dst.owner, amount)
+
+  action burn_note(cfg: ProtocolConfig, note: mut CollateralNote, amount: Amount<u128, decimals: 6>) -> Bool
+    by owner
+    requires amount > 0
+    requires note.amount >= amount
+    does
+      burn amount from note
+      return true
+    emits NoteBurned(caller, amount)
+
+  action set_active(cfg: mut ProtocolConfig, active: Bool) -> Bool
+    by owner
+    does
+      cfg.active = active
+      return active

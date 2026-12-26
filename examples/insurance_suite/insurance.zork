@@ -1,0 +1,160 @@
+import policies
+
+# Parametric Insurance Pool Suite
+# Style: Singleton entity + nested Dict<Address, Dict<u64, u128>> + Chainlink-style
+# `automated` checkUpkeep/performUpkeep with checkData + resource mint/burn/transfer
+# + `by owner` / `by caller` / `by anyone` + branching if/else + String/Bytes.
+# Strictly Solana-compatible (no payable / msg_value).
+
+contract ParametricInsurance
+  version 2
+
+  struct PolicyTerms
+    coverage: u128 = 0u128
+    deductible: u128 = 0u128
+    severity_threshold: u8 = 5u8
+
+  singleton entity InsurancePool
+    pool_name: String = "ZorkShield"
+    oracle_tag: Bytes = "WX-V2"
+    active: Bool = true
+    check_interval: u64 = 60u64
+    last_checked: u64 = 0u64
+    total_premiums: u128 = 0u128
+    total_payouts: u128 = 0u128
+    claim_count: u64 = 0u64
+    last_severity: u8 = 0u8
+    policy_coverage: Dict<Address, Dict<u64, u128>>
+    claims_paid: Dict<Address, Dict<u64, u128>>
+
+  resource RiskToken
+    owner: Address
+    amount: Amount<u128, decimals: 6>
+
+  event PolicyPurchased(holder: indexed Address, policy_id: indexed u64, coverage: u128, premium: u128)
+  event ClaimSettled(holder: indexed Address, policy_id: indexed u64, payout: u128, severity: u8)
+  event UpkeepTriggered(claim_count: indexed u64, last_checked: u64)
+  event CollateralMinted(underwriter: indexed Address, amount: Amount<u128, decimals: 6>)
+  event CollateralTransferred(from: indexed Address, to: indexed Address, amount: Amount<u128, decimals: 6>)
+  event CollateralBurned(underwriter: indexed Address, amount: Amount<u128, decimals: 6>)
+  event PoolStatusChanged(active: Bool)
+
+  invariant premiums_non_negative
+    pool.total_premiums >= 0
+
+  invariant payouts_non_negative
+    pool.total_payouts >= 0
+
+  helper half_payout(coverage: u128) -> u128
+    let half = coverage / 2
+    return half
+
+  init(pool: mut InsurancePool, check_interval: u64)
+    requires check_interval > 0
+    does
+      pool.active = true
+      pool.check_interval = check_interval
+      pool.last_checked = 0u64
+      pool.total_premiums = 0u128
+      pool.total_payouts = 0u128
+      pool.claim_count = 0u64
+      pool.last_severity = 0u8
+
+  view get_pool_name(pool: InsurancePool) -> String
+    return pool.pool_name
+
+  view get_oracle_tag(pool: InsurancePool) -> Bytes
+    return pool.oracle_tag
+
+  view get_coverage(pool: InsurancePool, holder: Address, policy_id: u64) -> u128
+    return pool.policy_coverage[holder][policy_id]
+
+  view get_claim_paid(pool: InsurancePool, holder: Address, policy_id: u64) -> u128
+    return pool.claims_paid[holder][policy_id]
+
+  view get_total_premiums(pool: InsurancePool) -> u128
+    return pool.total_premiums
+
+  view risk_balance(vault: RiskToken) -> Amount<u128, decimals: 6>
+    return vault.amount
+
+  action buy_policy(pool: mut InsurancePool, policy_id: u64, coverage: u128, premium: u128) -> u128
+    by caller
+    requires pool.active
+    requires coverage > 0
+    requires premium > 0
+    does
+      pool.policy_coverage[caller][policy_id] = coverage
+      let next_prem = pool.total_premiums + premium
+      pool.total_premiums = next_prem
+      return coverage
+    ensures pool.total_premiums >= old(pool.total_premiums)
+    emits PolicyPurchased(caller, policy_id, coverage, premium)
+
+  action settle_claim(pool: mut InsurancePool, holder: Address, policy_id: u64, severity: u8) -> u128
+    by owner
+    requires pool.active
+    requires holder != 0
+    requires severity > 0
+    does
+      let cov = pool.policy_coverage[holder][policy_id]
+      let mut payout = 0u128
+      if severity >= 8u8
+        payout = cov
+      else
+        let half = cov / 2
+        payout = half
+      pool.claims_paid[holder][policy_id] = payout
+      pool.last_severity = severity
+      let next_payouts = pool.total_payouts + payout
+      pool.total_payouts = next_payouts
+      let next_claims = pool.claim_count + 1u64
+      pool.claim_count = next_claims
+      return payout
+    emits ClaimSettled(holder, policy_id, payout, severity)
+
+  action run_oracle_check(pool: mut InsurancePool, ts: u64) -> u64
+    by anyone
+    automated every pool.check_interval when pool.active
+    requires pool.active
+    does
+      pool.last_checked = ts
+      let next_claims = pool.claim_count + 1u64
+      pool.claim_count = next_claims
+      return next_claims
+    emits UpkeepTriggered(next_claims, ts)
+
+  action mint_collateral(pool: InsurancePool, vault: mut RiskToken, amount: Amount<u128, decimals: 6>) -> Bool
+    by owner
+    requires pool.active
+    requires amount > 0
+    does
+      vault.owner = caller
+      mint amount to vault
+      return true
+    emits CollateralMinted(caller, amount)
+
+  action transfer_collateral(src: mut RiskToken, dst: mut RiskToken, amount: Amount<u128, decimals: 6>) -> Bool
+    by src.owner
+    requires amount > 0
+    requires src.amount >= amount
+    does
+      transfer amount from src to dst
+      return true
+    emits CollateralTransferred(src.owner, dst.owner, amount)
+
+  action burn_collateral(pool: InsurancePool, vault: mut RiskToken, amount: Amount<u128, decimals: 6>) -> Bool
+    by owner
+    requires amount > 0
+    requires vault.amount >= amount
+    does
+      burn amount from vault
+      return true
+    emits CollateralBurned(caller, amount)
+
+  action set_pool_active(pool: mut InsurancePool, active: Bool) -> Bool
+    by owner
+    does
+      pool.active = active
+      return active
+    emits PoolStatusChanged(active)

@@ -932,4 +932,258 @@ mod tests {
         });
         assert_eq!(verify_module(&m), VerifyOutcome::Proved);
     }
+
+    #[test]
+    fn nested_dict_unsigned_value_bounds_prevent_spurious_counterexample() {
+        let m = ZirModule {
+            name: "NestedDictPool".into(),
+            version: 1,
+            entities: vec![ZirRecord {
+                name: "Pool".into(),
+                is_resource: false,
+                fields: vec![
+                    ZirField {
+                        name: "total_payouts".into(),
+                        ty: "u128".into(),
+                        decimals: None,
+                        default: Some("0".into()),
+                    },
+                    ZirField {
+                        name: "coverage".into(),
+                        ty: "Dict<Address, Dict<u64, u128>>".into(),
+                        decimals: None,
+                        default: None,
+                    },
+                ],
+            }],
+            resources: vec![],
+            init: Some(ZirInit {
+                params: vec![ZirParam {
+                    name: "pool".into(),
+                    ty: "Pool".into(),
+                    is_mut: true,
+                    is_resource: false,
+                }],
+                requires: vec![],
+                effects: vec![ZirInstr::Assign {
+                    target: "pool.total_payouts".into(),
+                    expr: "0".into(),
+                }],
+            }),
+            actions: vec![ZirAction {
+                name: "settle".into(),
+                auth: "owner".into(),
+                params: vec![
+                    ZirParam {
+                        name: "pool".into(),
+                        ty: "Pool".into(),
+                        is_mut: true,
+                        is_resource: false,
+                    },
+                    ZirParam {
+                        name: "holder".into(),
+                        ty: "Address".into(),
+                        is_mut: false,
+                        is_resource: false,
+                    },
+                    ZirParam {
+                        name: "policy_id".into(),
+                        ty: "u64".into(),
+                        is_mut: false,
+                        is_resource: false,
+                    },
+                ],
+                requires: vec!["holder != 0".into()],
+                effects: vec![
+                    ZirInstr::Let {
+                        name: "cov".into(),
+                        expr: "pool.coverage[holder][policy_id]".into(),
+                    },
+                    ZirInstr::Assign {
+                        target: "pool.total_payouts".into(),
+                        expr: "pool.total_payouts + cov".into(),
+                    },
+                ],
+                emits: vec![],
+            }],
+            events: vec![],
+            invariants: vec![ZirInvariant {
+                name: "payouts_non_negative".into(),
+                condition: "pool.total_payouts >= 0".into(),
+            }],
+        };
+        assert_eq!(verify_module(&m), VerifyOutcome::Proved);
+    }
+
+    #[test]
+    fn nested_dict_write_negative_then_read_is_not_falsely_proved() {
+        let m = ZirModule {
+            name: "NestedDictUnsoundWrite".into(),
+            version: 1,
+            entities: vec![ZirRecord {
+                name: "Pool".into(),
+                is_resource: false,
+                fields: vec![
+                    ZirField {
+                        name: "total_payouts".into(),
+                        ty: "i64".into(),
+                        decimals: None,
+                        default: Some("0".into()),
+                    },
+                    ZirField {
+                        name: "coverage".into(),
+                        ty: "Dict<Address, Dict<u64, i64>>".into(),
+                        decimals: None,
+                        default: None,
+                    },
+                ],
+            }],
+            resources: vec![],
+            init: Some(ZirInit {
+                params: vec![ZirParam {
+                    name: "pool".into(),
+                    ty: "Pool".into(),
+                    is_mut: true,
+                    is_resource: false,
+                }],
+                requires: vec![],
+                effects: vec![ZirInstr::Assign {
+                    target: "pool.total_payouts".into(),
+                    expr: "0".into(),
+                }],
+            }),
+            actions: vec![ZirAction {
+                name: "corrupt".into(),
+                auth: "owner".into(),
+                params: vec![
+                    ZirParam {
+                        name: "pool".into(),
+                        ty: "Pool".into(),
+                        is_mut: true,
+                        is_resource: false,
+                    },
+                    ZirParam {
+                        name: "holder".into(),
+                        ty: "Address".into(),
+                        is_mut: false,
+                        is_resource: false,
+                    },
+                    ZirParam {
+                        name: "policy_id".into(),
+                        ty: "u64".into(),
+                        is_mut: false,
+                        is_resource: false,
+                    },
+                ],
+                requires: vec!["holder != 0".into()],
+                effects: vec![
+                    ZirInstr::Assign {
+                        target: "pool.coverage[holder][policy_id]".into(),
+                        expr: "-2".into(),
+                    },
+                    ZirInstr::Let {
+                        name: "cov".into(),
+                        expr: "pool.coverage[holder][policy_id]".into(),
+                    },
+                    ZirInstr::Assign {
+                        target: "pool.total_payouts".into(),
+                        expr: "pool.total_payouts + cov".into(),
+                    },
+                ],
+                emits: vec![],
+            }],
+            events: vec![],
+            invariants: vec![ZirInvariant {
+                name: "payouts_non_negative".into(),
+                condition: "pool.total_payouts >= 0".into(),
+            }],
+        };
+        let outcome = verify_module(&m);
+        assert!(
+            matches!(outcome, VerifyOutcome::Counterexample { .. }),
+            "writing -2 into nested i64 dict and reading it back must NOT be falsely proved, got: {outcome:?}"
+        );
+    }
+
+    #[test]
+    fn nested_dict_signed_value_bounds_in_precondition_and_effect() {
+        let m = ZirModule {
+            name: "NestedSignedDict".into(),
+            version: 1,
+            entities: vec![ZirRecord {
+                name: "Ledger".into(),
+                is_resource: false,
+                fields: vec![
+                    ZirField {
+                        name: "delta".into(),
+                        ty: "i64".into(),
+                        decimals: None,
+                        default: Some("0".into()),
+                    },
+                    ZirField {
+                        name: "readings".into(),
+                        ty: "Dict<Address, Dict<u64, i64>>".into(),
+                        decimals: None,
+                        default: None,
+                    },
+                ],
+            }],
+            resources: vec![],
+            init: Some(ZirInit {
+                params: vec![ZirParam {
+                    name: "l".into(),
+                    ty: "Ledger".into(),
+                    is_mut: true,
+                    is_resource: false,
+                }],
+                requires: vec![],
+                effects: vec![ZirInstr::Assign {
+                    target: "l.delta".into(),
+                    expr: "0".into(),
+                }],
+            }),
+            actions: vec![ZirAction {
+                name: "record".into(),
+                auth: "owner".into(),
+                params: vec![
+                    ZirParam {
+                        name: "l".into(),
+                        ty: "Ledger".into(),
+                        is_mut: true,
+                        is_resource: false,
+                    },
+                    ZirParam {
+                        name: "node".into(),
+                        ty: "Address".into(),
+                        is_mut: false,
+                        is_resource: false,
+                    },
+                    ZirParam {
+                        name: "seq".into(),
+                        ty: "u64".into(),
+                        is_mut: false,
+                        is_resource: false,
+                    },
+                ],
+                requires: vec!["l.readings[node][seq] >= 0".into()],
+                effects: vec![
+                    ZirInstr::Let {
+                        name: "r".into(),
+                        expr: "l.readings[node][seq]".into(),
+                    },
+                    ZirInstr::Assign {
+                        target: "l.delta".into(),
+                        expr: "r".into(),
+                    },
+                ],
+                emits: vec![],
+            }],
+            events: vec![],
+            invariants: vec![ZirInvariant {
+                name: "delta_non_negative".into(),
+                condition: "l.delta >= 0".into(),
+            }],
+        };
+        assert_eq!(verify_module(&m), VerifyOutcome::Proved);
+    }
 }

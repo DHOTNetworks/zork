@@ -1,0 +1,17 @@
+# Shared policy constants and terms for Parametric Insurance Suite.
+
+contract InsurancePolicies
+  version 1
+
+  const MAX_SEVERITY: u8 = 10u8
+  const MIN_PREMIUM: u128 = 100u128
+  const DEFAULT_INTERVAL: u64 = 60u64
+
+  struct PolicyTerms
+    coverage: u128 = 0u128
+    deductible: u128 = 0u128
+    severity_threshold: u8 = 5u8
+
+  error PoolInactive("insurance pool is not active")
+  error InsufficientCollateral("underwriter collateral too low")
+  error NoActivePolicy("no active policy found")
